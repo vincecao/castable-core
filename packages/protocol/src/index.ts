@@ -143,8 +143,8 @@ export type NameError = "empty" | "tooLong";
 /** The HTTP port a receiver asks for first. Mirrors `castable_net::PREFERRED_PORT`. */
 export const PREFERRED_PORT = 49494;
 
-/** The speeds a screen may set (the core refuses others). Mirrors `RATES`. */
-export const RATE_RANGE = { min: 0.25, max: 4 } as const;
+/** The speeds a screen may set (the core refuses others). Mirrors `castable_core::keys::SPEEDS`. */
+export const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3] as const;
 
 /**
  * What a press on the receiver's own screen asks for: what a phone can ask,

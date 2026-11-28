@@ -25,5 +25,12 @@ pub mod spec;
 mod vlc;
 
 pub use external::External;
+
+/// Whether a request header may go to a player: one with a line break in its
+/// name or value would smuggle more headers in. Every way headers reach a
+/// player (arguments, mpv's IPC) filters through this.
+pub fn header_is_safe(name: &str, value: &str) -> bool {
+    !(name.contains(['\r', '\n']) || value.contains(['\r', '\n']))
+}
 pub use settings::{config_dir, settings_file, LogFormat, Settings};
 pub use spec::{user_file, Control, PlayerSpec, Registry};

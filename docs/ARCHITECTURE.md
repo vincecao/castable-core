@@ -192,15 +192,23 @@ sequenceDiagram
 messages over channels; it applies them in order, so there are no locks and no races on state.
 
 **What a sender may ask** (anyone on the network can, unauthenticated):
-- `SetAVTransportURI` takes only `http://` and `https://` URLs with a host (`renderer::is_web_url`);
-  anything else (`file://`, app schemes, a leading `-`) is `InvalidArgs`, since the URL goes to a
-  player and to `open`.
+- `SetAVTransportURI` takes only `http://` and `https://` URLs (any case, trimmed) with a host
+  that isn't this computer (`renderer::web_url`); anything else is `InvalidArgs`, since the URL goes
+  to a player and to `open`: `file://`, app schemes, a leading `-`, and loopback in every spelling a
+  resolver accepts (`localhost`, `*.localhost`, `127.1`, `2130706433`, `[::1]`, `0.0.0.0`), so a
+  phone can't make the player fetch services that listen only locally. A public name that
+  resolves to loopback isn't caught (that would need a lookup). The sender's DIDL-Lite is echoed
+  while its URI is current, also when the same media is loaded again.
+- The screen sets only the offered speeds (`keys::SPEEDS`); the SCPD lists them as UPnP writes
+  them (`1/2` ... `3`), and `CurrentSpeed` reports them that way.
 - A new GENA subscription's CALLBACK must be the subscriber's own address, or it's refused (412):
   NOTIFYs aimed elsewhere would let any host point the receiver at other machines or its own
-  localhost services (CallStranger). At most 32 subscriptions, 8 per address.
+  localhost services (CallStranger). At most 32 subscriptions, 8 per address, counted by the
+  address itself (`192.0.2.20` and `::ffff:192.0.2.20` are one address).
 - NOTIFYs go out per subscriber, in order, each from its own small queue: one slow or unreachable
   phone doesn't delay the others, and three failures in a row (or a full queue) drop it. The
-  initial event waits 200 ms, so it arrives after the SUBSCRIBE reply that carries its SID.
+  initial event waits 200 ms, so it arrives after the SUBSCRIBE reply that carries its SID. A
+  queue's worker lives as long as its subscription: unsubscribing, dropping or expiry ends it.
 
 **The `Player` seam** (`player.rs`) is how anything plays video:
 
@@ -248,8 +256,10 @@ than 25%), so a wobbling bitrate doesn't flood the log.
 
 Placeholders: `{url} {title} {referer} {user_agent} {header} {headers} {ipc} {port} {password}`.
 `{header}` repeats its argument (or group) once per header, so a comma in a value can't split it;
-headers with a line break are left out. mpv's IPC socket sits in a private (0700) folder made per
-run under `$XDG_RUNTIME_DIR` or the temp folder, and is removed when the player closes. An argument
+headers with a line break are left out (`castable_players::header_is_safe`, for arguments and IPC
+alike). mpv's IPC socket sits in a private (0700) folder made per run under `$XDG_RUNTIME_DIR`, or
+the temp folder if that fails; if neither works the cast fails (`io`) rather than use a shared
+folder. The socket is removed when the player closes, and the folder when the receiver stops. An argument
 whose placeholder has no value is left out; a group such as `["-window_title", "{title}"]` is dropped whole. Specs are validated on load
 (unknown placeholder, missing `{url}`, a control that needs `{ipc}` or `{port}`), and errors name
 the player. Users extend or override the list in their own `players.toml` in the config folder.

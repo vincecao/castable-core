@@ -147,20 +147,15 @@ mod tests {
     }
 
     #[test]
-    fn speed_keys_step_from_speeds_not_in_the_list() {
+    fn only_the_listed_speeds_can_be_set() {
         let mut r = playing();
-        let set = |r: &mut Renderer, rate| {
-            r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::SetRate { rate } }).unwrap()
-        };
-        set(&mut r, 4.0);
-        assert_eq!(r.key_action(PlayerKey::Faster), None, "already above the list");
-        assert_eq!(r.key_action(PlayerKey::Slower), Some(ScreenAction::SetRate { rate: 3.0 }));
-        set(&mut r, 0.25);
-        assert_eq!(r.key_action(PlayerKey::Slower), None);
-        assert_eq!(r.key_action(PlayerKey::Faster), Some(ScreenAction::SetRate { rate: 0.5 }));
-        set(&mut r, 1.1);
-        assert_eq!(r.key_action(PlayerKey::Faster), Some(ScreenAction::SetRate { rate: 1.25 }));
-        assert_eq!(r.key_action(PlayerKey::Slower), Some(ScreenAction::SetRate { rate: 1.0 }));
+        for rate in [4.0, 0.25, 1.1] {
+            let e = r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::SetRate { rate } });
+            assert!(e.is_err(), "{rate} isn't offered, so it's refused");
+        }
+        for rate in SPEEDS {
+            r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::SetRate { rate } }).unwrap();
+        }
     }
 
     #[test]

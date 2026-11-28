@@ -62,6 +62,8 @@ impl Callback {
             Some((h, p)) => (h, p.parse().ok()?),
             None => (authority, 80),
         };
+        // An IPv6 literal comes bracketed (`[::1]:4000`); the address is what's inside.
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
         (!host.is_empty()).then(|| Callback { host: host.to_string(), port, path: path.to_string() })
     }
 }
@@ -72,6 +74,9 @@ pub struct Subscription {
     pub service: Service,
     pub callback: Callback,
     pub expires: Instant,
+    /// Who subscribed, canonical (IPv4-mapped IPv6 as IPv4): the per-host cap
+    /// counts by this, not by how the callback spells the address.
+    peer: IpAddr,
     seq: u32,
 }
 
@@ -135,7 +140,8 @@ impl Delivery {
         format!(
             "NOTIFY {path} HTTP/1.1\r\nHOST: {host}:{port}\r\nCONTENT-TYPE: text/xml; charset=\"utf-8\"\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: {sid}\r\nSEQ: {seq}\r\nCONTENT-LENGTH: {len}\r\nCONNECTION: close\r\n\r\n{body}",
             path = self.callback.path,
-            host = self.callback.host,
+            // The Host header brackets an IPv6 address again.
+            host = if self.callback.host.contains(':') { format!("[{}]", self.callback.host) } else { self.callback.host.clone() },
             port = self.callback.port,
             sid = self.sid,
             seq = self.seq,
@@ -148,9 +154,28 @@ impl Delivery {
 #[derive(Debug, Default)]
 pub struct Subscriptions {
     by_sid: HashMap<String, Subscription>,
+    /// SIDs removed since the last `take_ended` (unsubscribed, dropped or
+    /// expired): their delivery workers must end too.
+    ended: Vec<String>,
 }
 
 impl Subscriptions {
+    /// The SIDs that ended since the last call.
+    pub fn take_ended(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ended)
+    }
+
+    fn expire(&mut self, now: Instant) {
+        let ended = &mut self.ended;
+        self.by_sid.retain(|sid, s| {
+            let live = s.expires > now;
+            if !live {
+                ended.push(sid.clone());
+            }
+            live
+        });
+    }
+
     /// Adds a subscription for `peer` (the address the request came from) or
     /// renews one. Returns the SID and granted timeout, or why it was refused.
     pub fn subscribe(
@@ -166,13 +191,13 @@ impl Subscriptions {
                 if callback.host.parse::<IpAddr>().map(|ip| ip.to_canonical()) != Ok(peer) {
                     return Err(Refused::NotYourAddress);
                 }
-                self.by_sid.retain(|_, s| s.expires > now);
-                let from_peer = self.by_sid.values().filter(|s| s.callback.host == callback.host).count();
+                self.expire(now);
+                let from_peer = self.by_sid.values().filter(|s| s.peer == peer).count();
                 if self.by_sid.len() >= MAX_SUBSCRIPTIONS || from_peer >= MAX_PER_HOST {
                     return Err(Refused::TooMany);
                 }
                 let sid = format!("uuid:{}", uuid::Uuid::new_v4());
-                let sub = Subscription { sid: sid.clone(), service, callback, expires: now + timeout, seq: 0 };
+                let sub = Subscription { sid: sid.clone(), service, callback, expires: now + timeout, peer, seq: 0 };
                 self.by_sid.insert(sid.clone(), sub);
                 Ok((sid, timeout))
             }
@@ -189,13 +214,17 @@ impl Subscriptions {
     }
 
     pub fn unsubscribe(&mut self, sid: &str) -> bool {
-        self.by_sid.remove(sid).is_some()
+        let removed = self.by_sid.remove(sid).is_some();
+        if removed {
+            self.ended.push(sid.to_owned());
+        }
+        removed
     }
 
     /// Builds one delivery per live subscriber of `service` (or only `sid`),
     /// dropping expired subscriptions on the way.
     pub fn deliveries(&mut self, service: Service, only: Option<&str>, body: &str, now: Instant) -> Vec<Delivery> {
-        self.by_sid.retain(|_, s| s.expires > now);
+        self.expire(now);
         self.by_sid
             .values_mut()
             .filter(|s| s.service == service && only.is_none_or(|sid| s.sid == sid))
@@ -248,6 +277,36 @@ mod tests {
             assert!(all.subscribe(Service::AvTransport, req, host.parse().unwrap(), t0).is_ok());
         }
         assert_eq!(all.subscribe(Service::AvTransport, new_req(), PEER, t0), Err(Refused::TooMany));
+    }
+
+    #[test]
+    fn every_spelling_of_one_address_shares_its_cap() {
+        let mut subs = Subscriptions::default();
+        let t0 = Instant::now();
+        let spellings = ["192.0.2.20", "[::ffff:192.0.2.20]", "::FFFF:192.0.2.20", "[::ffff:c000:214]"];
+        let mut accepted = 0;
+        for host in spellings.iter().cycle().take(MAX_SUBSCRIPTIONS) {
+            let cb = format!("<http://{host}:4000/>");
+            let req = SubscribeRequest::from_headers(Some(&cb), Some("upnp:event"), None, None).unwrap();
+            if subs.subscribe(Service::AvTransport, req, PEER, t0).is_ok() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, MAX_PER_HOST, "one host gets {MAX_PER_HOST}, however it writes its address");
+    }
+
+    #[test]
+    fn ended_subscriptions_are_reported_once() {
+        let mut subs = Subscriptions::default();
+        let t0 = Instant::now();
+        let (a, _) = subs.subscribe(Service::AvTransport, new_req(), PEER, t0).unwrap();
+        let (b, _) = subs.subscribe(Service::AvTransport, new_req(), PEER, t0).unwrap();
+        assert!(subs.unsubscribe(&a));
+        assert_eq!(subs.take_ended(), vec![a]);
+        assert!(subs.take_ended().is_empty());
+        // Expiry ends one too, the next time the table is looked at.
+        let _ = subs.deliveries(Service::AvTransport, None, "<e/>", t0 + Duration::from_secs(400));
+        assert_eq!(subs.take_ended(), vec![b]);
     }
 
     fn new_req() -> SubscribeRequest {

@@ -82,12 +82,20 @@ impl External {
         if let Some(font) = &self.font {
             vars.insert("font", font.clone());
         }
-        let socket = mpv::endpoint(&format!("{}-{}", std::process::id(), gen.0));
         let remote = vlc::Remote::new();
+        let mut socket = None;
         match self.spec.control {
             Control::MpvIpc => {
-                vars.insert("ipc", socket.display().to_string());
-                self.socket = Some(socket.clone());
+                // No private folder for the socket: refuse rather than put it where others could reach it.
+                let Some(path) = mpv::endpoint(&format!("{}-{}", std::process::id(), gen.0)) else {
+                    let error =
+                        CastError::with_detail(ErrorCode::Io, "no private folder for the player's control socket");
+                    tracing::error!(target: "player", code = %error.code.id(), error = error.code.name(), player = %self.name, "can't control the player: no private folder for its socket (check XDG_RUNTIME_DIR and the temp folder)");
+                    return self.handle.player_event(PlayerEvent::LoadFailed { gen, error });
+                };
+                vars.insert("ipc", path.display().to_string());
+                self.socket = Some(path.clone());
+                socket = Some(path);
             }
             Control::VlcHttp => {
                 vars.insert("port", remote.port.to_string());
@@ -116,7 +124,7 @@ impl External {
             Control::MpvIpc => {
                 let (tx, rx) = unbounded_channel();
                 self.ctl = Some(tx);
-                tokio::spawn(mpv::session(gen, socket, rx, handle, tail));
+                tokio::spawn(mpv::session(gen, socket.expect("set above for mpv-ipc"), rx, handle, tail));
             }
             Control::VlcHttp => {
                 let (tx, rx) = unbounded_channel();
@@ -143,12 +151,8 @@ fn media_vars(media: &MediaDescriptor) -> Vars {
         vars.insert("user_agent", a);
     }
     // A header with a line break would smuggle more headers in: left out.
-    let all: Vec<String> = media
-        .headers
-        .iter()
-        .filter(|(k, v)| !(k.contains(['\r', '\n']) || v.contains(['\r', '\n'])))
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect();
+    let all: Vec<String> =
+        media.headers.iter().filter(|(k, v)| crate::header_is_safe(k, v)).map(|(k, v)| format!("{k}: {v}")).collect();
     if !all.is_empty() {
         vars.insert("headers", all.join(","));
         vars.insert(crate::spec::EACH_HEADER, all.join("\n"));
