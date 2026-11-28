@@ -53,7 +53,7 @@ pub fn load(media: &MediaDescriptor) -> Vec<String> {
         .headers
         .iter()
         .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("referer"))
-        .filter(|(k, v)| !(k.contains(['\r', '\n']) || v.contains(['\r', '\n'])))
+        .filter(|(k, v)| crate::header_is_safe(k, v))
         .map(|(k, v)| format!("{k}: {v}"))
         .collect();
     vec![
@@ -72,41 +72,79 @@ pub fn load(media: &MediaDescriptor) -> Vec<String> {
 }
 
 /// Where a player's IPC endpoint lives: a socket in this run's private
-/// folder ([`private_dir`]), or a named pipe on Windows. Remove the socket
-/// when the player closes (a killed mpv can't).
-pub fn endpoint(session_id: &str) -> PathBuf {
+/// folder ([`private_dir`]), or a named pipe on Windows; `None` when there's
+/// no private folder, and then the player mustn't be controlled over IPC.
+/// Remove the socket when the player closes (a killed mpv can't), and the
+/// folder when the receiver stops ([`remove_private_dir`]).
+pub fn endpoint(session_id: &str) -> Option<PathBuf> {
     if cfg!(windows) {
-        PathBuf::from(format!(r"\\.\pipe\castable-{session_id}-{}", uuid::Uuid::new_v4().simple()))
+        Some(PathBuf::from(format!(r"\\.\pipe\castable-{session_id}-{}", uuid::Uuid::new_v4().simple())))
     } else {
-        private_dir().join(format!("{session_id}.sock"))
+        private_dir().map(|dir| dir.join(format!("{session_id}.sock")))
     }
 }
 
-/// A folder only this user can open (0700), made once per run under
-/// `$XDG_RUNTIME_DIR` or the temp folder, with a random name: another local
-/// user can't guess it, create it first, or put a socket of theirs in it.
 #[cfg(unix)]
-pub fn private_dir() -> PathBuf {
+static PRIVATE_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// A folder only this user can open (0700), made once per run with a random
+/// name, so another local user can't guess it, create it first, or put a
+/// socket of theirs in it: under `$XDG_RUNTIME_DIR`, else (unset, missing or
+/// not ours, as under `su` or cron) the temp folder. `None`, with an error
+/// logged, when neither works: never a shared folder instead.
+#[cfg(unix)]
+pub fn private_dir() -> Option<PathBuf> {
+    PRIVATE_DIR
+        .get_or_init(|| {
+            let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+            make_private_dir(xdg.into_iter().chain([std::env::temp_dir()]))
+        })
+        .clone()
+}
+
+/// The first folder made under `bases`, in order, as [`private_dir`] wants it.
+#[cfg(unix)]
+fn make_private_dir(bases: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        for _ in 0..8 {
+    for base in bases {
+        for _ in 0..4 {
             // Short, so socket paths stay under the 104-byte limit.
             let id = uuid::Uuid::new_v4().simple().to_string();
             let dir = base.join(format!("castable-{}", &id[..12]));
-            if std::fs::DirBuilder::new().mode(0o700).create(&dir).is_ok() {
-                return dir;
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Some(dir),
+                // Taken: try another name. Anything else: this base won't do.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    tracing::warn!(target: "player", folder = %base.display(), error = %e, "can't make a private folder here; trying the next");
+                    break;
+                }
             }
         }
-        base
-    })
-    .clone()
+    }
+    tracing::error!(target: "player", "no private folder for player sockets (XDG_RUNTIME_DIR and the temp folder both failed): players can't be controlled");
+    None
 }
 
 #[cfg(not(unix))]
-pub fn private_dir() -> PathBuf {
-    std::env::temp_dir()
+pub fn private_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Removes this run's private folder and any socket left in it (a player
+/// killed mid-cast), if it was made. Call when the receiver stops.
+pub fn remove_private_dir() {
+    #[cfg(unix)]
+    if let Some(Some(dir)) = PRIVATE_DIR.get() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|e| e == "sock") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 #[cfg(unix)]
@@ -466,11 +504,21 @@ mod tests {
     #[test]
     fn sockets_go_in_a_private_folder() {
         use std::os::unix::fs::PermissionsExt;
-        let socket = endpoint("1-1");
+        let socket = endpoint("1-1").unwrap();
         let dir = socket.parent().unwrap();
         assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(endpoint("1-2").parent(), Some(dir), "one folder per run");
+        assert_eq!(endpoint("1-2").unwrap().parent(), Some(dir), "one folder per run");
         assert!(socket.as_os_str().len() < 104, "{}", socket.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_runtime_folder_falls_back_and_none_works_is_refused() {
+        let missing = std::env::temp_dir().join("castable-test-no-such-folder").join("deeper");
+        let dir = make_private_dir([missing.clone(), std::env::temp_dir()]).expect("falls back to the temp folder");
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(make_private_dir([missing]), None, "never a shared folder instead");
     }
 
     #[test]

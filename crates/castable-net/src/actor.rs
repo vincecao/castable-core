@@ -54,7 +54,7 @@ pub struct Actor {
     logged_state: TransportState,
     subs: Subscriptions,
     commands: mpsc::UnboundedSender<PlayerCommand>,
-    notifier: mpsc::UnboundedSender<Delivery>,
+    notifier: mpsc::UnboundedSender<Outbound>,
     /// The current view as JSON, for an app that draws the receiver's screen.
     views: watch::Sender<Arc<str>>,
     /// To post to itself (the sleep timer's end); weak, so the actor still ends with its senders.
@@ -195,16 +195,19 @@ impl Actor {
                     }
                 }
                 let _ = reply.send(granted.ok());
+                self.end_workers();
             }
             Msg::DropSubscriber { sid } => {
                 if self.subs.unsubscribe(&sid) {
                     tracing::warn!(sid = %sid, "subscriber unreachable; subscription dropped");
                 }
+                self.end_workers();
             }
             Msg::Unsubscribe { sid, reply } => {
                 let removed = self.subs.unsubscribe(&sid);
                 tracing::info!(sid = %sid, removed, "unsubscribed");
                 let _ = reply.send(removed);
+                self.end_workers();
             }
         }
     }
@@ -266,7 +269,16 @@ impl Actor {
     fn notify(&mut self, service: Service, only: Option<&str>) {
         let body = self.renderer.last_change(service);
         for d in self.subs.deliveries(service, only, &body, Instant::now()) {
-            let _ = self.notifier.send(d);
+            let _ = self.notifier.send(Outbound::Deliver(d));
+        }
+        self.end_workers();
+    }
+
+    /// Ends the delivery workers of subscriptions that ended (unsubscribed,
+    /// dropped or expired), so they don't outlive them.
+    fn end_workers(&mut self) {
+        for sid in self.subs.take_ended() {
+            let _ = self.notifier.send(Outbound::End(sid));
         }
     }
 }
@@ -336,11 +348,28 @@ const FAILURES: u32 = 3;
 /// drop an event for a SID they don't know yet).
 const INITIAL_DELAY: Duration = Duration::from_millis(200);
 
+/// What the actor hands the delivery side.
+#[derive(Debug)]
+enum Outbound {
+    /// A NOTIFY for one subscriber.
+    Deliver(Delivery),
+    /// The subscription ended: its worker sends what it has queued and stops.
+    End(String),
+}
+
 /// Hands each NOTIFY to its subscriber's own queue: events reach a subscriber
-/// in order, and a slow or unreachable one doesn't hold up the others.
-async fn deliver_all(mut rx: mpsc::UnboundedReceiver<Delivery>, actor: mpsc::WeakUnboundedSender<Msg>) {
+/// in order, and a slow or unreachable one doesn't hold up the others. A
+/// worker lives exactly as long as its subscription: `End` drops its queue.
+async fn deliver_all(mut rx: mpsc::UnboundedReceiver<Outbound>, actor: mpsc::WeakUnboundedSender<Msg>) {
     let mut queues: HashMap<String, mpsc::Sender<Delivery>> = HashMap::new();
-    while let Some(d) = rx.recv().await {
+    while let Some(out) = rx.recv().await {
+        let d = match out {
+            Outbound::Deliver(d) => d,
+            Outbound::End(sid) => {
+                queues.remove(&sid);
+                continue;
+            }
+        };
         queues.retain(|_, q| !q.is_closed());
         let queue = queues.entry(d.sid.clone()).or_insert_with(|| {
             let (tx, rx) = mpsc::channel(QUEUE);
@@ -354,12 +383,12 @@ async fn deliver_all(mut rx: mpsc::UnboundedReceiver<Delivery>, actor: mpsc::Wea
     }
 }
 
-/// One subscriber's events, in order. Ends when its queue closes or stays
-/// empty for the longest subscription; asks the actor to drop the
-/// subscription after repeated failures.
+/// One subscriber's events, in order. Ends when its queue closes (the
+/// subscription ended); asks the actor to drop the subscription after
+/// repeated failures.
 async fn deliver_to(sid: String, mut rx: mpsc::Receiver<Delivery>, actor: mpsc::WeakUnboundedSender<Msg>) {
     let mut failures = 0;
-    while let Ok(Some(d)) = tokio::time::timeout(Duration::from_secs(7200), rx.recv()).await {
+    while let Some(d) = rx.recv().await {
         if d.seq == 0 {
             tokio::time::sleep(INITIAL_DELAY).await;
         }
@@ -391,4 +420,64 @@ async fn deliver(d: &Delivery) -> std::io::Result<()> {
     let mut buf = [0u8; 256];
     let _ = stream.read(&mut buf).await?; // wait for the subscriber's "200 OK"
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gena::Callback;
+    use tokio::net::TcpListener;
+
+    /// Accepts NOTIFYs and answers 200, counting them.
+    async fn subscriber() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = got.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            }
+        });
+        (port, got)
+    }
+
+    fn delivery(sid: &str, port: u16) -> Outbound {
+        Outbound::Deliver(Delivery {
+            sid: sid.into(),
+            seq: 1,
+            callback: Callback { host: "127.0.0.1".into(), port, path: "/".into() },
+            body: "<e/>".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_worker_ends_with_its_subscription() {
+        let (port, got) = subscriber().await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (actor, _actor_rx) = mpsc::unbounded_channel::<Msg>();
+        tokio::spawn(deliver_all(rx, actor.downgrade()));
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        for i in 0..50 {
+            tx.send(delivery(&format!("uuid:{i}"), port)).unwrap();
+        }
+        while got.load(std::sync::atomic::Ordering::SeqCst) < 50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(metrics.num_alive_tasks() >= before + 50, "one worker per subscriber");
+        for i in 0..50 {
+            tx.send(Outbound::End(format!("uuid:{i}"))).unwrap();
+        }
+        for _ in 0..200 {
+            if metrics.num_alive_tasks() <= before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(metrics.num_alive_tasks() <= before, "ended subscriptions leave no workers");
+    }
 }

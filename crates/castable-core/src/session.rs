@@ -42,9 +42,6 @@ pub struct Cast {
     pub tracks: Vec<MediaTrack>,
 }
 
-/// The speeds a screen may set.
-pub const RATES: std::ops::RangeInclusive<f64> = 0.25..=4.0;
-
 /// What to do once loading finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfterLoad {
@@ -292,7 +289,7 @@ pub enum ScreenAction {
     SetMuted {
         muted: bool,
     },
-    /// Playback speed, within [`RATES`].
+    /// Playback speed, one of [`crate::keys::SPEEDS`].
     SetRate {
         rate: f64,
     },
@@ -597,7 +594,7 @@ impl Phase {
             (Phase::Idle, A::Close) => (Phase::Idle, Ok(vec![])),
             (Phase::Unloaded { .. }, A::Close) => (Phase::Idle, Ok(vec![])),
             (Phase::Loading { .. } | Phase::Loaded { .. }, A::Close) => (Phase::Idle, Ok(vec![PlayerCommand::Stop])),
-            (Phase::Loaded { mut cast, playback }, A::SetRate { rate }) if RATES.contains(&rate) => {
+            (Phase::Loaded { mut cast, playback }, A::SetRate { rate }) if crate::keys::SPEEDS.contains(&rate) => {
                 cast.rate = rate;
                 (Phase::Loaded { cast, playback }, Ok(vec![PlayerCommand::SetRate { rate }]))
             }

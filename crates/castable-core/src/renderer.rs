@@ -7,7 +7,7 @@ use crate::didl::descriptor_from;
 use crate::error::UpnpError;
 use crate::service::{sink_protocol_info, Service};
 use crate::session::{
-    Gen, Input, Phase, Playback, PlayerCommand, PlayerEvent, ScreenAction, ScreenCommand, SenderCommand, Session, View,
+    Input, Phase, Playback, PlayerCommand, PlayerEvent, ScreenAction, ScreenCommand, SenderCommand, Session, View,
 };
 use crate::soap::RawCall;
 use crate::time::{format_hms, parse_hms};
@@ -137,11 +137,12 @@ struct Track {
 #[derive(Debug, Clone)]
 pub struct Renderer {
     session: Session,
-    /// The raw DIDL-Lite a sender gave with a cast, and that cast's generation:
-    /// echoed back only while that cast is the current one, so it goes with
-    /// the cast (a screen Close back to idle clears it). Kept here rather than
-    /// on `Cast` because `SenderCommand::SetUri` is the shared protocol type.
-    metadata: Option<(Gen, String)>,
+    /// The raw DIDL-Lite a sender gave with a URI, and that URI: echoed back
+    /// while it's the current URI, so it goes with the media, not one load of
+    /// it (a replay after a failed load or a closed window keeps it; a screen
+    /// Close back to idle, or a new SetUri, ends it). Kept here rather than on
+    /// `Cast` because `SenderCommand::SetUri` is the shared protocol type.
+    metadata: Option<(String, String)>,
     volume: u8,
     muted: bool,
     /// When the sleep timer stops playback (Unix ms), as the receiver set it.
@@ -203,13 +204,14 @@ impl Renderer {
         Ok(match action {
             A::SetUri { uri, metadata } => {
                 // Only web media: a URL is handed to a player (and `open`), so a
-                // `file://`, an app scheme or a leading `-` (an option) is refused.
-                if !is_web_url(&uri) {
+                // `file://`, an app scheme, a leading `-` (an option) or this
+                // computer itself (`localhost`) is refused.
+                let Some(url) = web_url(&uri) else {
                     return Err(UpnpError::InvalidArgs);
-                }
-                let media = descriptor_from(&uri, Some(&metadata));
+                };
+                let media = descriptor_from(url, Some(&metadata));
                 let reply = sender(self, SenderCommand::SetUri(media))?;
-                self.metadata = self.session.cast().map(|c| (c.gen, metadata));
+                self.metadata = Some((url.to_owned(), metadata));
                 reply
             }
             A::Play => sender(self, SenderCommand::Play)?,
@@ -282,12 +284,12 @@ impl Renderer {
         let s = &self.session;
         let Track { uri, duration, position, count } = self.track();
         let cast = s.cast();
-        let didl = match (&self.metadata, cast) {
-            (Some((gen, didl)), Some(c)) if *gen == c.gen => didl.as_str(),
+        let didl = match &self.metadata {
+            Some((for_uri, didl)) if !uri.is_empty() && *for_uri == uri => didl.as_str(),
             _ => "",
         };
-        // The speed the screen set (shown as a plain number: "1", "1.5").
-        let speed = cast.map_or(1.0, |c| c.rate).to_string();
+        // The speed the screen set, as UPnP writes it ("1", "3/2").
+        let speed = upnp_speed(cast.map_or(1.0, |c| c.rate));
         let o = |pairs: &[(&'static str, &str)]| pairs.iter().map(|(k, v)| (*k, v.to_string())).collect();
         match action {
             A::GetTransportInfo => o(&[
@@ -385,16 +387,72 @@ impl Renderer {
 }
 
 /// An `http://` or `https://` URL with a host: what a cast may point at.
-pub fn is_web_url(uri: &str) -> bool {
-    let lower = uri.trim_start().get(..8).unwrap_or_default().to_ascii_lowercase();
-    let rest = if lower.starts_with("https://") {
-        &uri.trim_start()[8..]
-    } else if lower.starts_with("http://") {
-        &uri.trim_start()[7..]
-    } else {
-        return false;
+/// A speed as UPnP writes it: a whole number or a fraction ("1/2", "3/2").
+pub fn upnp_speed(rate: f64) -> String {
+    for den in [1u32, 2, 4, 8] {
+        let num = rate * f64::from(den);
+        if (num - num.round()).abs() < 1e-9 {
+            let num = num.round() as i64;
+            return if den == 1 { num.to_string() } else { format!("{num}/{den}") };
+        }
+    }
+    rate.to_string()
+}
+
+/// The URL to cast, trimmed, if it's web media a phone may send: `http` or
+/// `https` (any case) with a host that isn't this computer. Loopback in any
+/// spelling a resolver takes (`localhost`, `127.1`, `2130706433`, `[::1]`,
+/// `0.0.0.0`) is refused, so a phone can't point the player at services
+/// listening only locally. (A public name that resolves to loopback isn't
+/// caught: that needs a lookup.)
+pub fn web_url(uri: &str) -> Option<&str> {
+    let url = uri.trim();
+    let rest = ["https://", "http://"].iter().find_map(|scheme| {
+        let n = scheme.len();
+        (url.is_char_boundary(n.min(url.len())) && url.len() >= n && url[..n].eq_ignore_ascii_case(scheme))
+            .then(|| &url[n..])
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
     };
-    rest.chars().next().is_some_and(|c| c != '/')
+    (!host.is_empty() && !is_this_computer(host)).then_some(url)
+}
+
+fn is_this_computer(host: &str) -> bool {
+    use std::net::IpAddr;
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    let ip = host.parse::<IpAddr>().ok().or_else(|| legacy_ipv4(&host).map(IpAddr::V4));
+    ip.map(|ip| ip.to_canonical()).is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// IPv4 as `inet_aton` reads it, which resolvers (and so players) accept:
+/// one to four parts, each decimal, `0x` hex or `0` octal (`127.1`, `0x7f.1`,
+/// `2130706433`).
+fn legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<u64> = host
+        .split('.')
+        .map(|p| {
+            if let Some(hex) = p.strip_prefix("0x") {
+                u64::from_str_radix(hex, 16).ok()
+            } else if p.len() > 1 && p.starts_with('0') {
+                u64::from_str_radix(&p[1..], 8).ok()
+            } else {
+                p.parse().ok()
+            }
+        })
+        .collect::<Option<_>>()?;
+    let (last, head) = parts.split_last()?;
+    if parts.len() > 4 || head.iter().any(|&p| p > 255) || *last >= 1u64 << (8 * (5 - parts.len())) {
+        return None;
+    }
+    let addr = head.iter().enumerate().fold(*last, |acc, (i, &p)| acc | (p << (8 * (3 - i))));
+    Some(std::net::Ipv4Addr::from(addr as u32))
 }
 
 #[cfg(test)]
@@ -420,13 +478,63 @@ mod tests {
             "javascript:alert(1)",
             "http:///nohost",
             "smb://192.0.2.1/x",
+            "http://localhost:8080/admin",
+            "http://LOCALHOST./x",
+            "http://api.localhost/x",
+            "http://127.0.0.1:49494/desc.xml",
+            "http://127.1/x",
+            "http://2130706433/x",
+            "http://0x7f.1/x",
+            "http://0.0.0.0/x",
+            "http://[::1]:8080/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "http://user@127.0.0.1/x",
         ] {
             let e = r.act(Action::SetUri { uri: bad.into(), metadata: String::new() });
             assert!(matches!(e, Err(UpnpError::InvalidArgs)), "{bad} was accepted");
         }
-        assert!(r
-            .act(Action::SetUri { uri: "HTTPS://cdn.example.com/a.m3u8".into(), metadata: String::new() })
-            .is_ok());
+        for good in [
+            "HTTPS://cdn.example.com/a.m3u8",
+            "http://192.0.2.10:8080/a.mp4",
+            "http://[2001:db8::1]/a.mp4",
+            "http://例.example/a.mp4",
+            "http://cafe.example/a.mp4",
+        ] {
+            assert!(r.act(Action::SetUri { uri: good.into(), metadata: String::new() }).is_ok(), "{good} was refused");
+        }
+        // Spaces around the URL are trimmed, and the player gets the trimmed one.
+        let reply = r.act(Action::SetUri { uri: "  http://media.example.com/a.mp4\n".into(), metadata: String::new() });
+        match &reply.unwrap().commands[..] {
+            [PlayerCommand::Load { media, .. }, ..] => assert_eq!(media.url, "http://media.example.com/a.mp4"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_replay_keeps_the_senders_metadata() {
+        let mut r = Renderer::new();
+        let didl = "<DIDL-Lite><item><dc:title>Episode 1</dc:title></item></DIDL-Lite>";
+        r.act(Action::SetUri { uri: "http://media.example.com/e1.mp4".into(), metadata: didl.into() }).unwrap();
+        r.act(Action::Play).unwrap();
+        r.on_player(PlayerEvent::LoadFailed {
+            gen: Gen(1),
+            error: crate::errors::CastError::new(crate::errors::ErrorCode::Network),
+        });
+        // The phone presses Play again: a new load of the same media.
+        r.act(Action::Play).unwrap();
+        let media = r.act(Action::GetMediaInfo).unwrap().out;
+        assert!(media.iter().any(|(k, v)| *k == "CurrentURIMetaData" && v == didl), "{media:?}");
+    }
+
+    #[test]
+    fn the_described_speeds_are_the_ones_reported() {
+        let scpd = Service::AvTransport.scpd();
+        for rate in crate::keys::SPEEDS {
+            let shown = upnp_speed(rate);
+            assert!(scpd.contains(&format!("<allowedValue>{shown}</allowedValue>")), "{shown} isn't in the SCPD");
+        }
+        assert_eq!(upnp_speed(1.0), "1");
+        assert_eq!(upnp_speed(0.75), "3/4");
     }
 
     #[test]
@@ -438,7 +546,7 @@ mod tests {
         r.on_player(PlayerEvent::Loaded { gen: Gen(1), duration: None });
         r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::SetRate { rate: 1.5 } }).unwrap();
         let info = r.act(Action::GetTransportInfo).unwrap().out;
-        assert!(info.iter().any(|(k, v)| *k == "CurrentSpeed" && v == "1.5"), "{info:?}");
+        assert!(info.iter().any(|(k, v)| *k == "CurrentSpeed" && v == "3/2"), "{info:?}");
         let media = r.act(Action::GetMediaInfo).unwrap().out;
         assert!(media.iter().any(|(k, v)| *k == "CurrentURIMetaData" && v == didl));
         // Closed on the screen: back to idle, and the cast's metadata goes with it.

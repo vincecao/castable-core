@@ -107,7 +107,8 @@ const AVT_VARS: &[VarSpec] = &[
         &["STOPPED", "PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT"],
     ),
     VarSpec("TransportStatus", "string", false, &["OK", "ERROR_OCCURRED"]),
-    VarSpec("TransportPlaySpeed", "string", false, &["1"]),
+    // The speeds a screen offers (`keys::SPEEDS`), as UPnP writes them; `CurrentSpeed` reports these.
+    VarSpec("TransportPlaySpeed", "string", false, &["1/2", "3/4", "1", "5/4", "3/2", "7/4", "2", "3"]),
     VarSpec("PlaybackStorageMedium", "string", false, &["NETWORK"]),
     VarSpec("RecordStorageMedium", "string", false, &["NOT_IMPLEMENTED"]),
     VarSpec("PossiblePlaybackStorageMedia", "string", false, &[]),

@@ -326,6 +326,8 @@ async fn main() -> std::io::Result<()> {
         }
     })
     .await;
+    // The players are closed now: their sockets' folder goes too.
+    castable_players::mpv::remove_private_dir();
     Ok(())
 }
 
