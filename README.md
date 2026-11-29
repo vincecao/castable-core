@@ -38,6 +38,16 @@ and pick the name you chose.
 
 ## Everyday use
 
+`pnpm castable` runs from this checkout, not from an installed app: it needs the JS dependencies
+and a built receiver. The Quick start script does both; on a fresh clone without it, run once:
+
+```sh
+pnpm install                                                     # the CLI's dependencies
+cargo build --release -p castable-players --bin castable-receiver  # the receiver (or let `pnpm castable setup` build it)
+```
+
+Then, from the repository folder:
+
 ```sh
 pnpm castable            # start (or set up, the first time)
 pnpm castable setup      # change name, player or port
