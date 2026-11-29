@@ -17,19 +17,27 @@ Download the archive for your computer from the
 | Linux | `castable-<version>-x86_64-unknown-linux-gnu.tar.gz` (or `aarch64-…` on ARM) |
 | Windows | `castable-<version>-x86_64-pc-windows-msvc.zip` |
 
-Unpack it and keep the two programs, `castable` and `castable-receiver`, in the same folder. To
-run `castable` from anywhere, put that folder on your `PATH` (for example, move both into
-`~/.local/bin` or `/usr/local/bin`). Nothing else is needed: no Rust, Node or pnpm.
-
-On macOS, a file downloaded in a browser is quarantined because the builds aren't signed yet.
-Clear that once with `xattr -d com.apple.quarantine castable castable-receiver`, or download with
-`curl -LO` instead.
-
-Then run:
+Then, in a terminal (macOS and Linux):
 
 ```sh
-castable
+cd ~/Downloads/castable-<version>-<target>                # the unpacked folder
+xattr -d com.apple.quarantine castable castable-receiver  # macOS only: the builds aren't signed yet
+./castable                                                # ./ runs it from this folder
 ```
+
+To type just `castable` from any folder, move both programs onto your `PATH` and keep them
+together: `sudo mv castable castable-receiver /usr/local/bin/`. On Windows, run `castable.exe`.
+Nothing else is needed: no Rust, Node or pnpm.
+
+If it doesn't start:
+
+- `command not found`: the folder isn't on your `PATH`. Run `./castable`, or move it as above.
+- `permission denied`: run `chmod +x castable castable-receiver`.
+- `bad CPU type` or `cannot execute binary file`: the archive is for another chip. Check with
+  `uname -m` (`arm64` = Apple silicon, `x86_64` = Intel) and download the matching file. An Intel
+  build also runs on Apple silicon once Rosetta is installed:
+  `softwareupdate --install-rosetta --agree-to-license`.
+- macOS says it "cannot be opened" or "is damaged": run the `xattr` line above.
 
 The first run opens the setup wizard. The wizard is keyboard only: ↑↓ to move, Enter to choose,
 Esc to go back. It asks for:
