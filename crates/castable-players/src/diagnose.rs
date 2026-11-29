@@ -3,8 +3,9 @@
 //! table of phrases covers them; add a row to [`RULES`] for a new phrase.
 //!
 //! The detail a screen shows is [`tidy`]'d into the one shape every player
-//! uses (the phone apps' native players too): `<source>: <reason>`, one short
-//! line, with hosts instead of links, so no token from a URL reaches a screen.
+//! uses (the phone apps' native players too): `<source>[ <native code>]:
+//! <reason>`, one short line, with hosts instead of links, so no token or
+//! password from a URL reaches a screen.
 //! The raw line stays in the debug log.
 
 use castable_net::{CastError, ErrorCode};
@@ -100,7 +101,7 @@ impl Tail {
         let lines = self.lines();
         match lines.iter().rev().find_map(|l| classify(l).map(|code| (code, l))) {
             Some((code, line)) => CastError::with_detail(code, tidy(line)),
-            None => CastError::with_detail(fallback, tidy(&lines.join(" · "))),
+            None => CastError::with_detail(fallback, tidy_lines(&lines)),
         }
     }
 
@@ -116,6 +117,33 @@ impl Tail {
 
 /// How long a detail may be, in characters.
 const MAX_DETAIL: usize = 160;
+
+/// Cuts a detail to [`MAX_DETAIL`] characters, with an ellipsis.
+pub fn cap(detail: &str) -> String {
+    if detail.chars().count() > MAX_DETAIL {
+        format!("{}…", detail.chars().take(MAX_DETAIL - 1).collect::<String>().trim_end())
+    } else {
+        detail.to_owned()
+    }
+}
+
+/// Several lines, none of which names a known error, as one detail: each
+/// [`tidy`]'d on its own, joined oldest first, and the oldest dropped first
+/// when they don't fit, since the newest line is usually the reason.
+fn tidy_lines(lines: &[String]) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut len = 0;
+    for line in lines.iter().rev().map(|l| tidy(l)).filter(|l| !l.is_empty()) {
+        let added = line.chars().count() + if kept.is_empty() { 0 } else { 3 };
+        if !kept.is_empty() && len + added > MAX_DETAIL {
+            break;
+        }
+        len += added;
+        kept.push(line);
+    }
+    kept.reverse();
+    cap(&kept.join(" · "))
+}
 
 /// A player's line as a screen's detail: `<source>: <reason>`. The source is
 /// the line's `[tag]` (`[ffmpeg/demuxer]` is ffmpeg, `[ytdl_hook]` is
@@ -149,14 +177,9 @@ pub fn tidy(line: &str) -> String {
     let words: Vec<String> = text.split_whitespace().filter_map(word).collect();
     let reason = words.join(" ");
     let reason = reason.trim_start_matches([':', ' ']);
-    let detail = match source {
-        Some(source) if !reason.is_empty() => format!("{source}: {reason}"),
-        _ => reason.to_owned(),
-    };
-    if detail.chars().count() > MAX_DETAIL {
-        format!("{}…", detail.chars().take(MAX_DETAIL - 1).collect::<String>().trim_end())
-    } else {
-        detail
+    match source {
+        Some(source) if !reason.is_empty() => cap(&format!("{source}: {reason}")),
+        _ => cap(reason),
     }
 }
 
@@ -165,7 +188,8 @@ fn python_connections(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(at) = rest.find("(host='") {
-        let word_start = rest[..at].rfind(|c: char| c.is_whitespace()).map_or(0, |i| i + 1);
+        // Byte offsets from char-aware trimming: a space may be several bytes (U+00A0, U+3000).
+        let word_start = rest[..at].trim_end_matches(|c: char| !c.is_whitespace()).len();
         let Some(close) = rest[at..].find(')') else { break };
         let inside = &rest[at + 1..at + close];
         let host = inside.split('\'').nth(1).unwrap_or_default();
@@ -182,16 +206,19 @@ fn python_connections(text: &str) -> String {
     out
 }
 
-/// One word of a detail: a link becomes its host, a word with a query string
-/// (a token, often) goes, and the punctuation after either stays.
+/// One word of a detail: a link becomes its host (without any `user:password@`),
+/// a word with a query string (a token, often) goes, and the punctuation after
+/// either stays. A word that only ends in `?` is a question, and stays.
 fn word(w: &str) -> Option<String> {
     let body = w.trim_end_matches([':', ',', '.', ';']);
     let tail = &w[body.len()..];
     if let Some((_, after)) = body.split_once("://") {
-        let host = after.split(['/', '?', '#', '\'', '"']).next().unwrap_or_default();
+        let authority = after.split(['/', '?', '#', '\'', '"']).next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
         return Some(format!("{host}{tail}"));
     }
-    (!body.contains('?')).then(|| w.to_owned())
+    let query = body.split_once('?').is_some_and(|(_, q)| !q.is_empty());
+    (!query).then(|| w.to_owned())
 }
 
 /// A line worth keeping: no terminal colours, no blank or status lines
@@ -266,9 +293,33 @@ mod tests {
             "ffmpeg: hls: Failed to open cdn.example.com."
         );
         assert_eq!(tidy("Failed to recognize file format."), "Failed to recognize file format.");
+        // No password from a link, no panic on a wide space, and a question is a question.
+        assert_eq!(tidy("Failed to open https://user:s3cret@cdn.example.com/a.m3u8"), "Failed to open cdn.example.com");
+        assert_eq!(
+            tidy("Opening\u{a0}HTTPSConnection(host='media.example.com', port=443)"),
+            "Opening media.example.com:443"
+        );
+        assert_eq!(
+            tidy("Opening\u{3000}HTTPSConnection(host='media.example.com', port=443)"),
+            "Opening media.example.com:443"
+        );
+        assert_eq!(tidy("Is this a playlist? no"), "Is this a playlist? no");
         let long = tidy(&"word ".repeat(100));
         assert_eq!(long.chars().count(), MAX_DETAIL);
         assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn unknown_lines_keep_the_newest() {
+        let t = Tail::default();
+        for i in 0..4 {
+            t.push(format!("[ffmpeg] Opening segment {i} of a long list of segments that says nothing useful at all"));
+        }
+        t.push("[cplayer] Exiting: the final line naming the real reason".into());
+        let detail = t.diagnose(ErrorCode::PlayerCrashed).detail.unwrap();
+        assert!(detail.ends_with("cplayer: Exiting: the final line naming the real reason"), "{detail}");
+        assert!(detail.chars().count() <= MAX_DETAIL);
+        assert!(!detail.contains("[ffmpeg]"), "every line loses its tag: {detail}");
     }
 
     #[test]

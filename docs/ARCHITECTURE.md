@@ -366,8 +366,8 @@ unknown. JSON carries `code`, `id` (`E403`), `category` and `detail`; logs carry
 - **Players map, the core names.** Each source turns its own signals into a code: Rust players
   through one table of phrases in `castable-players/src/diagnose.rs` (`HTTP error 403` →
   `forbidden`), the web player from `MediaError` codes, the receiver from I/O errors. The player's
-  own words become `detail`, in one shape for every player: `<source> <native code>: <reason>`,
-  one line of at most 160 characters, hosts instead of links (`diagnose::tidy` for the Rust
+  own words become `detail`, in one shape for every player: `<source>[ <native code>]: <reason>`,
+  one line of at most 160 characters (an exit note included), hosts instead of links, no password (`diagnose::tidy` for the Rust
   players; the phone apps' native players build theirs the same way). The raw line stays in the
   debug log.
 - **Screens translate codes.** A message per category, plus specific ones per code where useful.
