@@ -60,6 +60,8 @@ export interface State {
   draft: Settings;
   /** Choices for the player step: installed players first, then "log". */
   choices: PlayerInfo[];
+  /** The package managers this computer has, so `i` is only offered when it can work. */
+  runners: readonly Runner[];
   error: string | null;
 }
 
@@ -80,12 +82,32 @@ export type InstallEvent =
 /** Lines that mean the installer is compiling from source, which can take hours. */
 const BUILDING = /would build from source|from source|^==> (\.\/configure|make|cmake|meson|ninja|cargo|python3? -m pip)\b/i;
 
-/** Package managers the wizard runs for you: no password prompt, no window. */
-const RUNNERS = ["brew", "winget"];
+/** Package managers the wizard runs for you (no password prompt, no window), and where to get each. */
+export const RUNNERS = {
+  brew: "Homebrew isn't installed: get it from brew.sh",
+  winget: "winget isn't available: install App Installer from the Microsoft Store",
+} as const;
+export type Runner = keyof typeof RUNNERS;
 
-/** The install command the wizard can run itself, or null (a sudo command or a download page: shown to copy). */
-export const runnableInstall = (p: PlayerInfo | undefined): string | null =>
-  p && !p.installed && p.install && RUNNERS.includes(p.install.split(/\s+/)[0] ?? "") ? p.install : null;
+const runnerOf = (p: PlayerInfo | undefined): Runner | null => {
+  const first = p?.install?.split(/\s+/)[0] ?? "";
+  return p && !p.installed && first in RUNNERS ? (first as Runner) : null;
+};
+
+/**
+ * The install command the wizard can run itself, or null: a sudo command or a
+ * download page (shown to copy), or a package manager this computer doesn't have.
+ */
+export const runnableInstall = (p: PlayerInfo | undefined, runners: readonly Runner[]): string | null => {
+  const runner = runnerOf(p);
+  return runner && runners.includes(runner) ? p!.install! : null;
+};
+
+/** Why `i` can't install it: its package manager is missing here. Null when it can, or isn't a package-manager install. */
+export const missingRunner = (p: PlayerInfo | undefined, runners: readonly Runner[]): string | null => {
+  const runner = runnerOf(p);
+  return runner && !runners.includes(runner) ? RUNNERS[runner] : null;
+};
 
 export const LOG_ONLY: PlayerInfo = {
   name: "log",
@@ -116,7 +138,12 @@ function portStep(port: number, prefill: boolean): Step {
   return { kind: "port", cursor: PORTS.findIndex((p) => p.port === -1), typing: prefill ? String(port) : null };
 }
 
-export function initial(players: PlayerInfo[], current: Partial<Settings>, defaultName: string): State {
+export function initial(
+  players: PlayerInfo[],
+  current: Partial<Settings>,
+  defaultName: string,
+  runners: readonly Runner[] = Object.keys(RUNNERS) as Runner[],
+): State {
   const choices = playerChoices(players);
   const draft: Settings = {
     name: current.name ?? defaultName,
@@ -124,16 +151,18 @@ export function initial(players: PlayerInfo[], current: Partial<Settings>, defau
     port: current.port ?? PREFERRED_PORT,
     log: current.log ?? "pretty",
   };
-  return { step: { kind: "name", value: draft.name }, draft, choices, error: null };
+  return { step: { kind: "name", value: draft.name }, draft, choices, runners, error: null };
 }
 
 const REVIEW = ["Save and start", "Save only", "Change something"] as const;
 export const reviewOptions = REVIEW;
 
 /** What to do about a player that isn't installed. */
-export const notInstalled = (p: PlayerInfo): string =>
-  runnableInstall(p)
+export const notInstalled = (p: PlayerInfo, runners: readonly Runner[]): string =>
+  runnableInstall(p, runners)
     ? `${p.name} isn't installed. Press i to install it, or pick another player.`
+    : missingRunner(p, runners)
+    ? `${p.name} isn't installed, and ${missingRunner(p, runners)}. Then run ${p.install}, or pick another player.`
     : p.install
     ? `${p.name} isn't installed. Install it (${p.install}), then run castable setup again, or pick another player.`
     : `${p.name} isn't installed. Install it, then run castable setup again, or pick another player.`;
@@ -178,7 +207,7 @@ export function reduce(state: State, key: Key | InstallEvent): State {
         case "back":
           return go({ kind: "name", value: draft.name });
         case "char": {
-          const command = key.char === "i" ? runnableInstall(choices[step.cursor]) : null;
+          const command = key.char === "i" ? runnableInstall(choices[step.cursor], state.runners) : null;
           if (!command) return state;
           const player = choices[step.cursor]!.name;
           return go({ kind: "install", player, command, cursor: step.cursor, status: "running", last: command, building: false });
@@ -186,7 +215,7 @@ export function reduce(state: State, key: Key | InstallEvent): State {
         case "enter": {
           const choice = choices[step.cursor];
           if (!choice) return state;
-          if (!choice.installed) return fail(notInstalled(choice));
+          if (!choice.installed) return fail(notInstalled(choice, state.runners));
           return go(portStep(draft.port, true), { player: choice.name });
         }
         default:

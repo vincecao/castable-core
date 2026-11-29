@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import type { PlayerInfo, Settings } from "./wizard.ts";
+import { RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
 
 // Set by build-bin.ts when the CLI is compiled into one executable; unset under tsx.
 declare const CASTABLE_STANDALONE: boolean | undefined;
@@ -65,6 +65,18 @@ export function buildReceiver(onLine: (line: string) => void): Promise<boolean> 
     cargo.on("close", (code) => resolve(code === 0));
   });
 }
+
+/** Whether `name` is a program on the PATH (with Windows' .exe/.cmd endings). */
+export function onPath(name: string): boolean {
+  const endings = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+  return (process.env.PATH ?? "")
+    .split(delimiter)
+    .filter(Boolean)
+    .some((dir) => endings.some((end) => existsSync(join(dir, name + end))));
+}
+
+/** The package managers the wizard can run on this computer. */
+export const availableRunners = (): Runner[] => (Object.keys(RUNNERS) as Runner[]).filter(onPath);
 
 export interface Install {
   /** True when the command exited 0; false on any failure, including one to start it. */

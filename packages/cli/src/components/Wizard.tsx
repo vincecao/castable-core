@@ -3,7 +3,7 @@ import { controlText } from "../control.ts";
 import { Box, Text } from "ink";
 import { memo, useEffect, useState } from "react";
 import { MOVE_HINT } from "../theme.ts";
-import { PORTS, reviewOptions, runnableInstall, type State } from "../wizard.ts";
+import { missingRunner, PORTS, reviewOptions, runnableInstall, type State } from "../wizard.ts";
 import Field from "./Field.tsx";
 import Frame from "./Frame.tsx";
 import List from "./List.tsx";
@@ -47,11 +47,12 @@ function useTimes(last: string) {
 
 const QUIET_SECONDS = 60;
 
-function Installing({ step, choices, error }: { step: Extract<State["step"], { kind: "install" }>; choices: State["choices"]; error: string | null }) {
+function Installing({ step, state }: { step: Extract<State["step"], { kind: "install" }>; state: State }) {
+  const { choices, runners, error } = state;
   const { elapsed, quiet } = useTimes(step.last);
   const running = step.status === "running";
   // A prebuilt app (a Homebrew cask) to offer instead when this one is compiling.
-  const prebuilt = choices.find((c) => c.name !== step.player && runnableInstall(c)?.includes("--cask"));
+  const prebuilt = choices.find((c) => c.name !== step.player && runnableInstall(c, runners)?.includes("--cask"));
   return (
     <Frame
       title={`Installing ${step.player}`}
@@ -104,7 +105,7 @@ function Wizard({ state, settingsPath }: { state: State; settingsPath: string })
         <Frame
           title="Which player should play casts?"
           step="2 of 4"
-          hint={runnableInstall(cursorPlayer) ? `i install · ${MOVE_HINT}` : MOVE_HINT}
+          hint={runnableInstall(cursorPlayer, state.runners) ? `i install · ${MOVE_HINT}` : MOVE_HINT}
         >
           <List cursor={step.cursor} items={choices.map((c) => ({ label: c.name, note: playerNote(c), muted: !c.installed }))} />
           <Box marginTop={1} flexDirection="column">
@@ -113,9 +114,14 @@ function Wizard({ state, settingsPath }: { state: State; settingsPath: string })
           </Box>
           {!error && cursorPlayer && !cursorPlayer.installed && cursorPlayer.install && (
             <Box marginTop={1}>
-              {runnableInstall(cursorPlayer) ? (
+              {runnableInstall(cursorPlayer, state.runners) ? (
                 <Text>
                   Press <Text bold>i</Text> to install {cursorPlayer.name} ({cursorPlayer.install}).
+                </Text>
+              ) : missingRunner(cursorPlayer, state.runners) ? (
+                <Text>
+                  Install {cursorPlayer.name}: <Text bold>{cursorPlayer.install}</Text>. {missingRunner(cursorPlayer, state.runners)}{" "}
+                  first.
                 </Text>
               ) : (
                 <Text>
@@ -128,7 +134,7 @@ function Wizard({ state, settingsPath }: { state: State; settingsPath: string })
         </Frame>
       );
     case "install":
-      return <Installing step={step} choices={choices} error={error} />;
+      return <Installing step={step} state={state} />;
     case "port":
       return (
         <Frame title="Which network port?" step="3 of 4" hint={step.typing === null ? MOVE_HINT : "Type digits · Enter next · Esc back"}>

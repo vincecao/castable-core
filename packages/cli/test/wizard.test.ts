@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { initial, reduce, toToml, playerChoices, type Key, type PlayerInfo, type State } from "../src/wizard.ts";
+import { initial, missingRunner, reduce, runnableInstall, toToml, playerChoices, type Key, type PlayerInfo, type State } from "../src/wizard.ts";
 
 const players: PlayerInfo[] = [
   { name: "ffplay", description: "", control: "launch", availableHere: true, installed: true },
@@ -142,4 +142,14 @@ test("Esc stops a running install; compiling from source is noticed", () => {
   assert.match(s.error ?? "", /Stopped brew install mpv/);
   // The killed installer's exit arrives after: ignored.
   assert.equal(reduce(s, { type: "install-finished", ok: false, players: [missing] }), s);
+});
+
+test("without the package manager, i isn't offered and the screen says what to install first", () => {
+  const missing: PlayerInfo = { name: "iina", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install --cask iina" };
+  const s = press(initial([players[0]!, missing], {}, "x", []), enter, { type: "up" });
+  assert.equal(runnableInstall(missing, s.runners), null);
+  assert.match(missingRunner(missing, s.runners) ?? "", /brew\.sh/);
+  assert.equal(press(s, "i").step.kind, "player", "i does nothing");
+  assert.match(press(s, enter).error ?? "", /Homebrew isn't installed: get it from brew\.sh\. Then run brew install --cask iina/);
+  assert.equal(runnableInstall(missing, ["brew"]), "brew install --cask iina");
 });

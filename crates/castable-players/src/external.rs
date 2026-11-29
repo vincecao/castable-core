@@ -25,6 +25,8 @@ pub struct External {
     ctl: Option<UnboundedSender<PlayerCommand>>,
     /// The running mpv's IPC socket, removed on close.
     socket: Option<PathBuf>,
+    /// The mpv-ipc conversation: on close it tells the player to quit, then ends.
+    session: Option<tokio::task::JoinHandle<()>>,
     warned: bool,
 }
 
@@ -50,6 +52,7 @@ impl External {
             gen: None,
             ctl: None,
             socket: None,
+            session: None,
             warned: false,
         })
     }
@@ -124,7 +127,8 @@ impl External {
             Control::MpvIpc => {
                 let (tx, rx) = unbounded_channel();
                 self.ctl = Some(tx);
-                tokio::spawn(mpv::session(gen, socket.expect("set above for mpv-ipc"), rx, handle, tail));
+                self.session =
+                    Some(tokio::spawn(mpv::session(gen, socket.expect("set above for mpv-ipc"), rx, handle, tail)));
             }
             Control::VlcHttp => {
                 let (tx, rx) = unbounded_channel();
@@ -180,9 +184,16 @@ impl Player for External {
     }
 
     async fn close(&mut self) {
-        self.ctl = None;
+        // The process first, so its exit isn't reported as the player closing.
         if let Some(p) = self.proc.take() {
             p.kill().await;
+        }
+        // Then the control channel: the mpv-ipc session sends `quit` on it, which is what
+        // closes a player whose window isn't the process (IINA). Bounded, as the player may
+        // be gone already.
+        self.ctl = None;
+        if let Some(session) = self.session.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), session).await;
         }
         // mpv is killed, so it can't remove its socket.
         if let Some(socket) = self.socket.take() {

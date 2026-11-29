@@ -8,7 +8,7 @@ import { initial, reduce, toToml, type State } from "../wizard.ts";
 function Setup({ bin, onDone }: { bin: string; onDone: (start: boolean) => void }) {
   const path = useRef(sys.settingsPath(bin)).current;
   const [state, dispatch] = useReducer(reduce, undefined, (): State =>
-    initial(sys.listPlayers(bin), sys.readSettings(path), sys.defaultName(bin)),
+    initial(sys.listPlayers(bin), sys.readSettings(path), sys.defaultName(bin), sys.availableRunners()),
   );
   useKeys(dispatch, state.step.kind !== "done");
   // Install the player the wizard asked for, then ask the receiver for players again.

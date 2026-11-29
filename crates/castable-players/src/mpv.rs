@@ -224,7 +224,14 @@ pub async fn session_from(
                         let _ = write.write_all(format!("{msg}\n").as_bytes()).await;
                     }
                 }
-                None => return, // a new load replaced this one
+                None => {
+                    // A new load or a stop replaced this one: ask the player to quit. For mpv
+                    // the process is killed as well; IINA's window belongs to the IINA app,
+                    // not to the `iina-cli` process that is killed, so only this closes it.
+                    let _ = write.write_all(format!("{QUIT}\n").as_bytes()).await;
+                    let _ = write.flush().await;
+                    return;
+                }
             },
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
@@ -246,6 +253,9 @@ pub async fn session_from(
         }
     }
 }
+
+/// Asks mpv (or an mpv front-end such as IINA) to close.
+pub const QUIT: &str = r#"{"command":["quit"]}"#;
 
 /// mpv properties that describe the media, observed with ids from 10.
 const INFO_PROPERTIES: &[(u32, &str)] = &[
