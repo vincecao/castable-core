@@ -32,25 +32,33 @@ function Spinner() {
 
 const clock = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
-/** Seconds since mount, and since `last` last changed: so a silent installer shows as silent. */
-function useTimes(last: string) {
+/** Seconds since this attempt started, and since `last` last changed: so a silent installer shows as silent. */
+function useTimes(last: string, running: boolean) {
   const [now, setNow] = useState(Date.now());
-  const [start] = useState(Date.now());
+  const [start, setStart] = useState(Date.now());
+  // A retry (i) keeps this screen mounted: its clock starts again.
+  useEffect(() => {
+    if (!running) return;
+    const t = Date.now();
+    setStart(t);
+    setNow(t);
+  }, [running]);
   const [changed, setChanged] = useState(Date.now());
   useEffect(() => setChanged(Date.now()), [last]);
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
-  return { elapsed: Math.floor((now - start) / 1000), quiet: Math.floor((now - changed) / 1000) };
+  const seconds = (since: number) => Math.max(0, Math.floor((now - since) / 1000));
+  return { elapsed: seconds(start), quiet: seconds(changed) };
 }
 
 const QUIET_SECONDS = 60;
 
 function Installing({ step, state }: { step: Extract<State["step"], { kind: "install" }>; state: State }) {
   const { choices, runners, error } = state;
-  const { elapsed, quiet } = useTimes(step.last);
   const running = step.status === "running";
+  const { elapsed, quiet } = useTimes(step.last, running);
   // A prebuilt app (a Homebrew cask) to offer instead when this one is compiling.
   const prebuilt = choices.find((c) => c.name !== step.player && runnableInstall(c, runners)?.includes("--cask"));
   return (

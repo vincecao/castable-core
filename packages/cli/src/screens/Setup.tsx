@@ -16,9 +16,13 @@ function Setup({ bin, onDone }: { bin: string; onDone: (start: boolean) => void 
   useEffect(() => {
     if (!installing) return;
     const before = state.choices.filter((c) => c.name !== "log");
-    const install = sys.installPlayer(installing, (line) => dispatch({ type: "install-output", line }));
+    // Once stopped (Esc), this run may still print and exit for a few seconds: none of it may
+    // reach the screen, where a retry with i could already be running.
+    let stopped = false;
+    const install = sys.installPlayer(installing, (line) => !stopped && dispatch({ type: "install-output", line }));
     install.done
       .then(({ ok, reason }) => {
+        if (stopped) return;
         // The receiver can fail to answer (moved, or broken by the install): that's a failed install, not a hang.
         try {
           dispatch({ type: "install-finished", ok, reason, players: sys.listPlayers(bin) });
@@ -27,9 +31,12 @@ function Setup({ bin, onDone }: { bin: string; onDone: (start: boolean) => void 
           dispatch({ type: "install-finished", ok: false, reason: why, players: before });
         }
       })
-      .catch((e) => dispatch({ type: "install-finished", ok: false, reason: String(e), players: before }));
+      .catch((e) => !stopped && dispatch({ type: "install-finished", ok: false, reason: String(e), players: before }));
     // Esc (the step leaves "running") or quitting stops it; after it has exited this does nothing.
-    return install.stop;
+    return () => {
+      stopped = true;
+      install.stop();
+    };
   }, [installing]);
   useEffect(() => {
     if (state.step.kind !== "done") return;
