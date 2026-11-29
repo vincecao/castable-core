@@ -279,7 +279,12 @@ alike). mpv's IPC socket sits in a private (0700) folder made per run under `$XD
 the temp folder if that fails; if neither works the cast fails (`io`) rather than use a shared
 folder. A new cast, a stop or the receiver stopping closes an mpv-ipc player by killing its process
 and then sending `quit` on the socket: IINA's window belongs to the IINA app, not to the `iina-cli`
-process, so only the `quit` closes it. The socket is removed when the player closes, and the folder when the receiver stops. An argument
+process, so only the `quit` closes it. For the same reason an mpv-ipc player's **close is read from
+its socket, not its process** (`OnExit::Socket`): `iina-cli` hands the video to IINA and exits at
+once, and reading that exit as "closed" left the status STOPPED while IINA played. The socket
+closing, or mpv reporting `end-file` with reason `stop` or `quit` (you closed IINA's window, which
+keeps its mpv core and socket, or pressed q), is the close; a failed process exit still fails the
+load. The socket is removed when the player closes, and the folder when the receiver stops. An argument
 whose placeholder has no value is left out; a group such as `["-window_title", "{title}"]` is dropped whole. Specs are validated on load
 (unknown placeholder, missing `{url}`, a control that needs `{ipc}` or `{port}`), and errors name
 the player. Users extend or override the list in their own `players.toml` in the config folder.

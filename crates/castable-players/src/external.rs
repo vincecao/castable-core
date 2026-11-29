@@ -113,7 +113,9 @@ impl External {
         let on_exit = match self.spec.control {
             // `open -a ...` and similar return at once while the app plays on.
             Control::Launch => OnExit::Launcher { grace: Duration::from_secs(3) },
-            _ => OnExit::ClosedOrFailed,
+            // The IPC session reports the close (`iina-cli` exits at once; IINA plays on).
+            Control::MpvIpc => OnExit::Socket,
+            Control::VlcHttp => OnExit::ClosedOrFailed,
         };
         let proc = match Proc::spawn(cmd, gen, self.handle.clone(), on_exit) {
             Ok(p) => p,

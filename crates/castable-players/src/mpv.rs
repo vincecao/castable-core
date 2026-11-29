@@ -258,8 +258,20 @@ async fn run(
                 }
             },
             line = lines.next_line() => {
-                let Ok(Some(line)) = line else { return };
+                let Ok(Some(line)) = line else {
+                    // The player went away (its window closed, or it quit): for a player
+                    // started for this cast, that is the close (its process may have
+                    // exited long ago: iina-cli does at once). A stale one is dropped by gen.
+                    if on_replace == OnReplace::Quit {
+                        handle.player_event(PlayerEvent::Closed { gen });
+                    }
+                    return;
+                };
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                if on_replace == OnReplace::Quit && closed_by_player(&msg) {
+                    handle.player_event(PlayerEvent::Closed { gen });
+                    continue;
+                }
                 if info.observe(&msg) {
                     info_due = Some(tokio::time::Instant::now() + INFO_SETTLE);
                     continue;
@@ -276,6 +288,14 @@ async fn run(
             }
         }
     }
+}
+
+/// The player stopped or quit on its own: you closed its window (IINA keeps
+/// the mpv core and its socket after that, so no end of the socket comes) or
+/// pressed q. Castable never sends `stop` to a player it started, and stops
+/// reading once it sends `quit`, so these are never its own.
+fn closed_by_player(msg: &serde_json::Value) -> bool {
+    msg["event"] == "end-file" && matches!(msg["reason"].as_str(), Some("stop" | "quit"))
 }
 
 /// Asks mpv (or an mpv front-end such as IINA) to close.
@@ -578,6 +598,15 @@ mod tests {
         assert_eq!(msgs[7], json!({"command":["set_property","http-header-fields",["X-Token: abc"]]}));
         assert_eq!(msgs[8], json!({"command":["set_property","force-media-title","Episode 1"]}));
         assert_eq!(msgs[9], json!({"command":["loadfile","https://media.example.com/e1.m3u8","replace"]}));
+    }
+
+    #[test]
+    fn a_window_closed_in_the_player_is_its_close() {
+        assert!(closed_by_player(&json!({"event":"end-file","reason":"stop"})));
+        assert!(closed_by_player(&json!({"event":"end-file","reason":"quit"})));
+        assert!(!closed_by_player(&json!({"event":"end-file","reason":"eof"})), "the end of the video is Ended");
+        assert!(!closed_by_player(&json!({"event":"end-file","reason":"error"})));
+        assert!(!closed_by_player(&json!({"event":"pause"})));
     }
 
     #[test]

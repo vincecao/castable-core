@@ -17,6 +17,10 @@ pub enum OnExit {
     /// A launcher (`open -a ...`) exits at once while the app keeps playing:
     /// an exit within `grace` says nothing; a later one means it closed.
     Launcher { grace: Duration },
+    /// Its control socket says when it closed (mpv-ipc: mpv, IINA), not its
+    /// process: `iina-cli` hands the video to the IINA app and exits at once
+    /// while IINA plays on. A clean exit says nothing; a failed one still fails.
+    Socket,
 }
 
 /// A running player process. Dropping it kills the process.
@@ -51,6 +55,7 @@ impl Proc {
                     let tail = watched;
                     let event = match (on_exit, status) {
                         (OnExit::Launcher { grace }, Ok(s)) if s.success() && started.elapsed() < grace => None,
+                        (OnExit::Socket, Ok(s)) if s.success() => None,
                         // A clean exit that printed a network or media error (VLC exits 0
                         // when it can't open a stream) is a failure, not a close.
                         (_, Ok(s)) if s.success() => match tail.diagnose(ErrorCode::Unknown) {
