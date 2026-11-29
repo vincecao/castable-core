@@ -1,12 +1,35 @@
 name: Release
 
-# Push a tag like v0.0.1 (matching packages/cli/package.json and Cargo.toml,
-# which scripts/build-release.sh checks agree) to publish
-# downloadable `castable` + `castable-receiver` builds for every platform.
+# Builds downloadable `castable` + `castable-receiver` archives for every
+# platform and publishes them as a GitHub release. Runs when:
+#   - "Bump version" (bump.yml) calls it with the tag it just pushed;
+#   - a tag like v0.0.1 is pushed, or a release is published in the GitHub UI
+#     (which creates its tag): the archives are added to that release;
+#   - Run workflow by hand with a tag: publishes that existing tag (for one
+#     "Bump version" made without releasing);
+#   - Run workflow by hand without a tag: builds and checks only, publishes
+#     nothing, whichever branch or tag it is started from.
+# The tag must match packages/cli/package.json and Cargo.toml.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag to publish, e.g. v0.0.2. Leave empty for a dry run.
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to build and publish, e.g. v0.0.2
+        type: string
+        required: true
+
+env:
+  # The tag being released: the input (bump.yml or Run workflow), or a pushed
+  # tag. Empty for a dry run, even when Run workflow is started from a tag.
+  TAG: ${{ inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
 
 permissions:
   contents: read
@@ -28,6 +51,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust }}
@@ -44,10 +69,10 @@ jobs:
           bun-version: 1.4.4
       - run: pnpm install --frozen-lockfile
       - name: The tag matches the version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: env.TAG != ''
         run: |
           version=$(node -p 'require("./packages/cli/package.json").version')
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME but packages/cli is $version"; exit 1; }
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG but packages/cli is $version"; exit 1; }
       - run: sh scripts/build-release.sh ${{ matrix.rust }} ${{ matrix.bun }}
       - name: The executable starts
         if: matrix.rust != 'x86_64-apple-darwin' # cross-built on an arm64 runner
@@ -65,7 +90,7 @@ jobs:
 
   publish:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -75,7 +100,12 @@ jobs:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum * > SHA256SUMS
-      - name: Create the release
+      - name: Create the release, or add the archives to one made in the UI
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes dist/*
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes dist/*
+          fi
