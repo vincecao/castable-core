@@ -54,6 +54,27 @@ pub enum PlayerKey {
 }
 
 impl PlayerKey {
+    /// `SeekBack` → `"seek-back"`, as the control lines and logs name it.
+    pub fn name(self) -> &'static str {
+        use PlayerKey as K;
+        match self {
+            K::PlayPause => "play-pause",
+            K::SeekBack => "seek-back",
+            K::SeekForward => "seek-forward",
+            K::StepBack => "step-back",
+            K::StepForward => "step-forward",
+            K::JumpBack => "jump-back",
+            K::JumpForward => "jump-forward",
+            K::VolumeUp => "volume-up",
+            K::VolumeDown => "volume-down",
+            K::Mute => "mute",
+            K::Slower => "slower",
+            K::Faster => "faster",
+            K::Back => "back",
+            K::Reopen => "reopen",
+        }
+    }
+
     /// `"seek-back"` → `SeekBack`.
     pub fn parse(name: &str) -> Option<Self> {
         use serde::de::IntoDeserializer;
@@ -111,6 +132,31 @@ impl Renderer {
             K::Slower => slower(),
             K::Faster => faster(),
             K::VolumeUp | K::VolumeDown | K::Mute | K::Back | K::Reopen => unreachable!("handled above"),
+        }
+    }
+}
+
+impl Renderer {
+    /// Why `key` does nothing now (when [`Renderer::key_action`] is `None`),
+    /// in words a screen can show as is.
+    pub fn key_refusal(&self, key: PlayerKey) -> &'static str {
+        use PlayerKey as K;
+        let session = self.session();
+        if session.cast().is_none() {
+            return "nothing is playing";
+        }
+        match (key, session.phase()) {
+            (K::Reopen, Phase::Unloaded { .. }) => "can't reopen now",
+            (K::Reopen, _) => "the player is already open",
+            (_, Phase::Unloaded { .. }) => "the player is closed: o opens it again",
+            (_, Phase::Loading { .. }) => "still loading",
+            (K::Slower, _) => "already the slowest speed",
+            (K::Faster, _) => "already the fastest speed",
+            (
+                K::SeekBack | K::SeekForward | K::StepBack | K::StepForward | K::JumpBack | K::JumpForward,
+                Phase::Loaded { cast, .. },
+            ) if cast.media.is_live() => "a live stream can't seek",
+            _ => "does nothing now",
         }
     }
 }
@@ -196,6 +242,23 @@ mod tests {
         r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::Play }).unwrap();
         let loaded = r.on_player(PlayerEvent::Loaded { gen: Gen(2), duration: None });
         assert_eq!(loaded.commands, vec![PlayerCommand::Play]);
+    }
+
+    #[test]
+    fn a_key_that_does_nothing_says_why() {
+        assert_eq!(Renderer::new().key_refusal(PlayerKey::SeekForward), "nothing is playing");
+        let mut r = playing();
+        assert_eq!(r.key_refusal(PlayerKey::Reopen), "the player is already open");
+        for rate in [0.75, 0.5] {
+            r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::SetRate { rate } }).unwrap();
+        }
+        assert_eq!(r.key_action(PlayerKey::Slower), None);
+        assert_eq!(r.key_refusal(PlayerKey::Slower), "already the slowest speed");
+        r.on_player(PlayerEvent::Closed { gen: Gen(1) });
+        assert_eq!(r.key_refusal(PlayerKey::SeekForward), "the player is closed: o opens it again");
+        for key in [PlayerKey::PlayPause, PlayerKey::Reopen, PlayerKey::Faster] {
+            assert_eq!(PlayerKey::parse(key.name()), Some(key), "names round-trip");
+        }
     }
 
     #[test]

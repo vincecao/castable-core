@@ -394,7 +394,11 @@ It has two screens, each a pure reducer with an Ink view:
   successful install is recorded in the ledger, as `players install` does. Saving patches
   `config.toml` (`updateSettings`), keeping keys the wizard doesn't ask about (`font`).
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
-  (`ready`, `transport`, `player command`, `player event`, `control refused`) into a status view.
+  (`ready`, `transport`, `control`, `screen press`, `key does nothing now`, `player command`,
+  `player event`, `control refused`, `screen press refused`) into a status view. Recent lines say
+  where an action came from and what changed: `phone: pause`, `you: volume`, then what the player
+  was told with its value (`→ volume 55`, `→ muted`, `→ speed 1.25×`, `→ subtitles off`;
+  `commandText`), and a key that did nothing says why (`you: faster: nothing is playing`).
   Keys: `q` stop, `o` reopen a closed player (`reopen` on `--control stdin`; the panel shows
   "player closed · press o" while `playerClosed`, until the transport leaves `STOPPED`), `s` setup
   (the receiver stops first, so the port is free; Esc on the wizard's first step comes back), and
@@ -423,11 +427,12 @@ for example `RUST_LOG=castable_net=debug`.
 | `renamed` / `rename refused` | `name` / `reason` (`Empty`, `TooLong`) and `detail` |
 | `control` / `control refused` | `action` (+ `code`, `error`, `category`, `upnp` when refused) |
 | `cast from` | `peer` (the phone's IP), `user_agent` (its app) |
-| `player command` | `command`, plus `gen`, `url`, `title` (decoded), `host`, `format` (hls, mp4…), `kind`, `mime`, `live`, `headers` on load, `to_s` on seek, `volume` |
+| `player command` | `command`, plus `gen`, `url`, `title` (decoded), `host`, `format` (hls, mp4…), `kind`, `mime`, `live`, `headers` on load, `to_s` on seek, `volume`, `muted` on mute, `rate`, `kind` and `id` on track |
 | `media info` | `resolution`, `width`, `height`, `video_codec`, `fps`, `video_bps`, `hdr`, `pixel_format`, `audio_codec`, `sample_rate_hz`, `channels`, `audio_bps`, `container`, `bitrate_bps`, `decoder`, and `summary` (`1080p · 1920×1080 · H.264 · 23.98 fps · 5.2 Mb/s \| AAC · 48 kHz · stereo`) |
 | `player event` | `event` (`loaded`, `load_failed`, `ended`, `closed`), `gen` (+ `code`, `error`, `category`, `detail`, `summary` on a failed load); at trace, `progress` with `position_s`, `duration_s` |
 | `player says` (debug) | `output`: a line the player printed (+ `code`, `error` if it names a known error) |
 | `screen press` / `screen press refused` | `command`, `gen` (+ `code`, `error` when refused) |
+| `key does nothing now` | `key` (its control-line name), `reason` (`Renderer::key_refusal`: "nothing is playing", "already the fastest speed"…) |
 | `transport` | `from`, `to`, `gen` |
 | `subscribed` / `unsubscribed` | `service`, `sid`, `renew`, `timeout_s` |
 | HTTP request (debug) | `peer`, `method`, `path`, `status`, `elapsed_us` |

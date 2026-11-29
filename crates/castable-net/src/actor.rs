@@ -162,7 +162,14 @@ impl Actor {
                 let gen = self.renderer.session().cast().map_or(0, |c| c.gen.0);
                 match self.renderer.key_action(key) {
                     Some(command) => self.handle(Msg::Screen(ScreenCommand { gen: castable_core::Gen(gen), command })),
-                    None => tracing::debug!(key = ?key, "key does nothing now"),
+                    // Info, so a screen can say why nothing happened.
+                    None => {
+                        tracing::info!(
+                            key = key.name(),
+                            reason = self.renderer.key_refusal(key),
+                            "key does nothing now"
+                        )
+                    }
                 }
             }
             Msg::Screen(press) => {
