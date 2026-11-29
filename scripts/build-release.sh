@@ -13,6 +13,12 @@ cd "$(dirname "$0")/.."
 rust_target=${1:-}
 bun_target=${2:-}
 version=$(node -p 'require("./packages/cli/package.json").version')
+# The CLI and the receiver ship together, so they must claim the same version.
+cargo_version=$(cargo metadata --no-deps --format-version 1 |
+  node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).packages.find(p=>p.name==="castable-players").version))')
+if [ "$version" != "$cargo_version" ]; then
+  echo "packages/cli/package.json is $version but Cargo.toml is $cargo_version: bump both." >&2; exit 1
+fi
 case "${rust_target:-$(uname -s)}" in
   *windows*|MINGW*|MSYS*|CYGWIN*) exe=.exe ;;
   *) exe= ;;

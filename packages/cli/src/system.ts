@@ -17,6 +17,11 @@ declare const CASTABLE_VERSION: string | undefined;
 export const standalone = typeof CASTABLE_STANDALONE !== "undefined" && CASTABLE_STANDALONE;
 export const version = typeof CASTABLE_VERSION !== "undefined" ? CASTABLE_VERSION : "dev";
 
+/** The one hint shown when no receiver is found: standalone ships it beside castable; a clone builds it. */
+export const missingReceiver = standalone
+  ? "castable-receiver isn't next to castable. Download the release again and keep both files in one folder."
+  : "castable-receiver isn't built yet: run `castable setup` first.";
+
 /** The castable-core checkout this CLI ships in (only meaningful when not standalone). */
 export const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const EXE = process.platform === "win32" ? ".exe" : "";

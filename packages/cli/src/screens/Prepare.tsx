@@ -15,7 +15,7 @@ function Prepare({ onReady }: { onReady: (bin: string) => void }) {
     const found = sys.findReceiver();
     if (found) return onReady(found);
     if (sys.standalone) {
-      setFailed("castable-receiver isn't next to castable. Download the release again and keep both files in one folder.");
+      setFailed(sys.missingReceiver);
       return;
     }
     if (!sys.hasCargo()) {

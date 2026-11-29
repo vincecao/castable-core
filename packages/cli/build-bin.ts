@@ -6,6 +6,7 @@
 // The executable looks for castable-receiver next to itself (see system.ts),
 // so ship the two side by side.
 
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import pkg from "./package.json" with { type: "json" };
 
@@ -17,7 +18,7 @@ const { values } = parseArgs({
 });
 
 const result = await Bun.build({
-  entrypoints: [new URL("./src/cli.tsx", import.meta.url).pathname],
+  entrypoints: [fileURLToPath(new URL("./src/cli.tsx", import.meta.url))],
   compile: {
     outfile: values.outfile,
     ...(values.target ? { target: values.target as Bun.Build.CompileTarget } : {}),

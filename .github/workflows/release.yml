@@ -1,6 +1,7 @@
 name: Release
 
-# Push a tag like v0.0.1 (matching packages/cli/package.json) to publish
+# Push a tag like v0.0.1 (matching packages/cli/package.json and Cargo.toml,
+# which scripts/build-release.sh checks agree) to publish
 # downloadable `castable` + `castable-receiver` builds for every platform.
 on:
   push:

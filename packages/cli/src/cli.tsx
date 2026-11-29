@@ -18,11 +18,7 @@ const USAGE = "castable [setup | start | players | report [FILE] | --version]";
 function requireReceiver(): string {
   const bin = sys.findReceiver();
   if (bin) return bin;
-  console.error(
-    sys.standalone
-      ? "castable-receiver isn't next to castable: keep both files from the release in one folder."
-      : "castable-receiver isn't built yet: run `castable setup` first.",
-  );
+  console.error(sys.missingReceiver);
   process.exit(1);
 }
 
