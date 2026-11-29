@@ -31,6 +31,7 @@ export async function screens(mode: Mode, run: (after: After) => Promise<number>
     if (info(after).back) {
       await pressEnter("Press Enter to go back to Castable.");
       next = "start";
+      code = 0; // seen and gone back from: castable's exit is the status's, not this command's
     }
   }
   return code;

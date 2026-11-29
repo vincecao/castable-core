@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { COMMANDS, commandsText, parseFlags, statusKeys, USAGE } from "../src/commands/meta.ts";
-import { fallbackPlayer, installPlan, parseLedger, playersText, removeCommand, withInstalled, without } from "../src/players.ts";
+import { fallbackPlayer, installPlan, parseLedger, playersText, removalLine, removalsOf, removalStep, removeCommand, withInstalled, without } from "../src/players.ts";
 import { patchToml, type PlayerInfo } from "../src/wizard.ts";
 
 const players: PlayerInfo[] = [
@@ -18,6 +18,20 @@ test("what Castable installed, it can take back with the matching command", () =
   assert.equal(removeCommand("winget install shinchiro.mpv"), "winget uninstall --id shinchiro.mpv --exact");
   assert.equal(removeCommand("sudo apt install mpv"), null, "Castable never runs sudo: that's yours to remove");
   assert.equal(removeCommand("https://iina.io"), null);
+});
+
+test("a recorded player already removed by hand is forgotten, not removed forever", () => {
+  const [mpv, mystery] = removalsOf([
+    { name: "mpv", install: "brew install mpv", at: "" },
+    { name: "vlc", install: "sudo apt install vlc", at: "" },
+  ]);
+  assert.equal(removalStep(mpv!, players), "run", "installed: run brew uninstall");
+  assert.equal(removalStep({ name: "iina", command: "brew uninstall --cask iina" }, players), "forget", "not installed any more");
+  assert.equal(removalStep(mystery!, players), "forget");
+  assert.equal(removalStep({ name: "ffplay", command: null }, players), "by-hand");
+  assert.equal(removalStep(mpv!, null), "run", "players unknown: try rather than guess");
+  assert.equal(removalLine(mpv!), "uninstall mpv (brew uninstall mpv)");
+  assert.equal(removalLine(mystery!), "uninstall vlc (by hand)");
 });
 
 test("the ledger records one entry per player and survives junk", () => {

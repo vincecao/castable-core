@@ -6,6 +6,7 @@
 
 import { existsSync } from "node:fs";
 import { resetPlan, uninstallPlan, type ResetFacts, type ResetPlan } from "../cleanup.ts";
+import { removalLine, removalsOf } from "../players.ts";
 import { thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
 import { runSteps } from "./firewall.ts";
@@ -29,25 +30,31 @@ function facts(bin: string): ResetFacts | null {
 }
 
 function showReset(plan: ResetPlan) {
-  for (const p of plan.players) console.log(`  · uninstall ${p.name}${p.command ? ` (${p.command})` : " (by hand)"}`);
+  for (const p of plan.players) console.log(`  · ${removalLine(p)}`);
   for (const path of plan.remove) console.log(`  · delete ${path}`);
 }
 
 /**
  * Runs a reset plan: players first (their ledger is in the folder deleted
- * next). A player that couldn't be removed is written back to a fresh ledger,
- * so `castable players -D` can still take it back later. The problems.
+ * next). A player that couldn't be removed is said with its command; reset
+ * (castable stays) writes it back to a fresh ledger so `castable players -D`
+ * can retry, uninstall (castable goes) doesn't, so no folder is left behind.
+ * The problems.
  */
-async function runReset(bin: string, plan: ResetPlan): Promise<string[]> {
+async function runReset(bin: string, plan: ResetPlan, keepRecord: boolean): Promise<string[]> {
   const problems = await removeInstalled(bin, plan.players);
   const left = sys.readLedger(bin);
   for (const path of plan.remove) {
     const failed = sys.removePath(path);
     if (failed) problems.push(`${path}: ${failed}`);
   }
-  if (left.length) {
+  if (!left.length) return problems;
+  if (keepRecord) {
     sys.writeLedger(bin, left);
     problems.push(`kept the record of ${left.map((e) => e.name).join(", ")}: \`castable players -D\` tries again`);
+  } else {
+    const how = removalsOf(left).map((r) => (r.command ? `${r.name} (${r.command})` : r.name));
+    problems.push(`still installed, remove by hand: ${how.join(", ")}`);
   }
   return problems;
 }
@@ -69,7 +76,7 @@ export const reset: Run = async (args) => {
     console.log("Nothing changed.");
     return 0;
   }
-  return report(await runReset(bin, plan), "Reset. Run `castable` to set up again.");
+  return report(await runReset(bin, plan, true), "Reset. Run `castable` to set up again.");
 };
 
 export const uninstall: Run = async (args) => {
@@ -95,7 +102,7 @@ export const uninstall: Run = async (args) => {
     console.log("Nothing changed.");
     return 0;
   }
-  const problems = [...runSteps(plan.firewall, "castable uninstall"), ...(await runReset(bin, plan.reset))];
+  const problems = [...runSteps(plan.firewall, "castable uninstall"), ...(await runReset(bin, plan.reset, false))];
   for (const path of plan.extras) {
     const failed = sys.removePath(path);
     if (failed) problems.push(`${path}: ${failed}`);

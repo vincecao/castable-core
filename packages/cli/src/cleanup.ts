@@ -8,7 +8,7 @@
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { undoFirewallPlan, type Step } from "./firewall.ts";
 import type { Os } from "./help.ts";
-import { removeCommand, type Installed } from "./players.ts";
+import { removalsOf, type Installed, type PlayerRemoval } from "./players.ts";
 
 /** `castable-receiver --print-paths`. */
 export interface Paths {
@@ -29,12 +29,6 @@ export interface ResetFacts {
   list: (dir: string) => string[];
   /** Whether this user owns the path (the temp folder holds other users' too). */
   mine: (path: string) => boolean;
-}
-
-/** A player Castable installed, and the command that removes it (null: remove it by hand). */
-export interface PlayerRemoval {
-  name: string;
-  command: string | null;
 }
 
 export interface ResetPlan {
@@ -71,7 +65,7 @@ export function resetPlan(f: ResetFacts): ResetPlan {
       if (RUNTIME_DIR.test(name) && f.mine(path)) remove.push(path);
     }
   }
-  const players = f.installed.map((e) => ({ name: e.name, command: removeCommand(e.install) }));
+  const players = removalsOf(f.installed);
   const notes = [
     "Players you installed yourself stay; only the ones Castable installed (castable players -D) go.",
     ...players.filter((p) => !p.command).map((p) => `Castable can't remove ${p.name} itself: remove it as you would any app.`),

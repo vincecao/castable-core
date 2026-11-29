@@ -192,11 +192,14 @@ sequenceDiagram
 ```
 
 **Discovery on every network** (`ssdp.rs`): the SSDP socket joins 239.255.255.250 on each of the
-computer's IPv4 addresses (`lan_ipv4s`: not loopback, not link-local), not only the OS's default
+computer's networks (`lan_networks`: per interface, its first IPv4 that is not loopback or link-local), not only the OS's default
 one, and sends each alive/byebye out of each network with that network's address in `LOCATION`. A
 VPN or a virtual adapter (Hyper-V, WSL, Docker, VirtualBox) is often the default, and Windows joins
 "any" only there, so phones on the Wi-Fi never heard the receiver. It rescans every 30 s and
-announces again when a network comes or goes. A search is answered with the address the OS would
+announces again when a network comes or goes. Memberships are tracked per interface, as the OS
+keeps them, so nothing depends on an error code (Windows and Linux report a repeated join
+differently): an address change leaves and rejoins and keeps the network whatever either says, and
+the startup "any" join is left before real interfaces are joined. A search is answered with the address the OS would
 use to reach that phone (`local_ip_for`). What phones need open: UDP 1900 in, and the HTTP port in;
 `castable help` lists the firewall and network steps for each OS (`packages/cli/src/help.ts`).
 
@@ -360,8 +363,11 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
 - **reset** plans from `castable-receiver --print-paths` (the config folder, settings and players
   files, log folder and the temp folders mpv's sockets go in): the ledger's players first (it lives
   in the folder deleted next), then the config folder (only when it is named `castable`), settings or
-  players files set outside it, and this user's `castable-<12 hex>` socket folders. A player whose
-  removal failed is written back to a fresh ledger, so `players -D` can retry.
+  players files set outside it, and this user's `castable-<12 hex>` socket folders. A recorded
+  player that's no longer installed (removed by hand) is forgotten, not run (`removalStep`), so a
+  stale entry can't fail every later run. A player whose removal failed is written back to a fresh
+  ledger, so `players -D` can retry; uninstall doesn't (castable is going), it names the command to
+  run by hand instead, so no folder is left behind.
 - **uninstall** adds the firewall undo before, and after: the released programs, the release
   folder's README and LICENSE, and the folder once empty. Programs retry with sudo when their folder
   isn't writable; nothing else does. Windows can't delete a running `.exe`, so a detached `cmd`

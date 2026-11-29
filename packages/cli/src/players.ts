@@ -48,6 +48,30 @@ export function removeCommand(install: string): string | null {
   return null;
 }
 
+/** A player Castable installed, and the command that removes it (null: remove it by hand). */
+export interface PlayerRemoval {
+  name: string;
+  command: string | null;
+}
+
+/** The removals for ledger entries: one mapping for players -D, reset and uninstall. */
+export const removalsOf = (ledger: readonly Installed[]): PlayerRemoval[] =>
+  ledger.map((e) => ({ name: e.name, command: removeCommand(e.install) }));
+
+/** A removal as the plans list it. */
+export const removalLine = (r: PlayerRemoval): string => `uninstall ${r.name}${r.command ? ` (${r.command})` : " (by hand)"}`;
+
+/**
+ * What to do with one recorded player now: forget it when it's already gone
+ * (removed by hand: running the removal would fail forever), run its command,
+ * or say it's yours to remove.
+ */
+export function removalStep(r: PlayerRemoval, players: readonly PlayerInfo[] | null): "forget" | "run" | "by-hand" {
+  // Unknown (the receiver couldn't list players): try the command rather than guess it's gone.
+  if (players && !players.some((p) => p.name === r.name && p.installed)) return "forget";
+  return r.command ? "run" : "by-hand";
+}
+
 /** What `castable players install NAME` does here. */
 export type InstallPlan =
   | { kind: "unknown"; known: string[] }

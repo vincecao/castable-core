@@ -6,8 +6,15 @@
 // Setup's `i` installs through the same primitives (sys.installPlayer +
 // sys.recordInstalled), and reset removes through `removeInstalled`.
 
-import type { PlayerRemoval } from "../cleanup.ts";
-import { fallbackPlayer, installPlan, playersText, removeCommand } from "../players.ts";
+import {
+  fallbackPlayer,
+  installPlan,
+  playersText,
+  removalLine,
+  removalsOf,
+  removalStep,
+  type PlayerRemoval,
+} from "../players.ts";
 import * as sys from "../system.ts";
 import { missingRunner, playerChoices } from "../wizard.ts";
 import { confirm, receiver, report, runPackage, type Run } from "./io.ts";
@@ -65,8 +72,21 @@ async function install(bin: string, name: string): Promise<number> {
  */
 export async function removeInstalled(bin: string, removals: readonly PlayerRemoval[]): Promise<string[]> {
   const problems: string[] = [];
-  for (const { name, command } of removals) {
-    if (!command) {
+  let players: ReturnType<typeof sys.listPlayers> | null;
+  try {
+    players = sys.listPlayers(bin);
+  } catch {
+    players = null;
+  }
+  for (const r of removals) {
+    const { name, command } = r;
+    const step = removalStep(r, players);
+    if (step === "forget") {
+      console.log(`  ${name} is already gone: forgetting it.`);
+      sys.forgetInstalled(bin, name);
+      continue;
+    }
+    if (step === "by-hand" || !command) {
       problems.push(`${name}: Castable can't remove it itself; remove it as you would any app`);
       continue;
     }
@@ -96,9 +116,9 @@ async function remove(bin: string, names: string[], yes: boolean): Promise<numbe
     if (!names.length) console.log("Castable hasn't installed any players.");
     return unknown.length ? 1 : 0;
   }
-  const removals = chosen.map((e) => ({ name: e.name, command: removeCommand(e.install) }));
+  const removals = removalsOf(chosen);
   console.log("castable players -D will:");
-  for (const r of removals) console.log(`  · uninstall ${r.name}${r.command ? ` (${r.command})` : " (by hand)"}`);
+  for (const r of removals) console.log(`  · ${removalLine(r)}`);
   if (!(await confirm(yes))) {
     console.log("Nothing changed.");
     return 0;
