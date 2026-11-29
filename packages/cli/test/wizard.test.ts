@@ -87,3 +87,14 @@ test("a hand-edited settings file with comments reads back", async () => {
   writeFileSync(file, 'name = "Den \\"TV\\""   # shown on phones\nplayer = "mpv"      # see --players\nport = 49494 # fixed\nlog = "json"\n');
   assert.deepEqual(readSettings(file), { name: 'Den "TV"', player: "mpv", port: 49494, log: "json" });
 });
+
+test("the recommended player is listed first even when missing, and says how to install it", () => {
+  const mpv: PlayerInfo = { name: "mpv", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install mpv" };
+  const list = [players[0]!, mpv];
+  assert.deepEqual(playerChoices(list).map((p) => p.name), ["mpv", "ffplay", "log"]);
+  const s = initial(list, {}, "Castable (mac)");
+  assert.equal(s.draft.player, "ffplay");
+  const onMpv = press(s, enter, { type: "up" }, enter);
+  assert.equal(onMpv.step.kind, "player");
+  assert.match(onMpv.error ?? "", /brew install mpv/);
+});

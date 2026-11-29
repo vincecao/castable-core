@@ -10,10 +10,17 @@ import List from "./List.tsx";
 import Problem from "./Problem.tsx";
 
 const playerNote = (c: State["choices"][number]) =>
-  `${c.name === "log" ? "no player" : !c.installed ? "not installed" : controlText(c.control)} · ${c.description}`;
+  [
+    c.recommended && "recommended",
+    c.name === "log" ? "no player" : !c.installed ? "not installed" : controlText(c.control),
+    c.description,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
 function Wizard({ state, settingsPath }: { state: State; settingsPath: string }) {
   const { step, draft, choices, error } = state;
+  const cursorPlayer = step.kind === "player" ? choices[step.cursor] : undefined;
   switch (step.kind) {
     case "name":
       return (
@@ -27,6 +34,17 @@ function Wizard({ state, settingsPath }: { state: State; settingsPath: string })
       return (
         <Frame title="Which player should play casts?" step="2 of 4" hint={MOVE_HINT}>
           <List cursor={step.cursor} items={choices.map((c) => ({ label: c.name, note: playerNote(c), muted: !c.installed }))} />
+          <Box marginTop={1} flexDirection="column">
+            <Text dimColor>Many streams only play with the headers the phone sent (Referer, User-Agent).</Text>
+            <Text dimColor>mpv, IINA and VLC send them; the others can fail on those streams.</Text>
+          </Box>
+          {!error && cursorPlayer && !cursorPlayer.installed && cursorPlayer.install && (
+            <Box marginTop={1}>
+              <Text>
+                Install {cursorPlayer.name}: <Text bold>{cursorPlayer.install}</Text>, then run castable setup again.
+              </Text>
+            </Box>
+          )}
           <Problem text={error} />
         </Frame>
       );

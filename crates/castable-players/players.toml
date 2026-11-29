@@ -35,12 +35,17 @@
 #                  "vlc-http"  VLC's web remote: the same, by polling
 #                  "launch"    start and stop only; play, pause and seek do nothing
 #   platforms    optional: where it exists, any of "macos", "linux", "windows"
+#   recommended  optional: true to list it first in the setup wizard, marked "recommended"
+#   install      optional: how to get it, per platform, shown when it isn't installed:
+#                  { macos = "brew install x", linux = "sudo apt install x", windows = "..." }
 #
 # A player that speaks a protocol above needs only an entry here. A new
 # protocol is a variant of `Control` in src/spec.rs and a module like src/mpv.rs.
 
 [players.mpv]
-description = "mpv: plays almost anything, full control"
+description = "plays almost anything and sends the stream's headers, so the most casts work"
+recommended = true
+install = { macos = "brew install mpv", linux = "sudo apt install mpv", windows = "download it from mpv.io/installation" }
 program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe"]
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",
         "--force-media-title={title}", "--http-header-fields-append={header}",
@@ -48,7 +53,8 @@ args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-se
 control = "mpv-ipc"
 
 [players.iina]
-description = "IINA (macOS, built on mpv), full control"
+description = "IINA: a Mac app built on mpv, sends the stream's headers"
+install = { macos = "brew install --cask iina" }
 program = ["/Applications/IINA.app/Contents/MacOS/iina-cli", "iina"]
 args = ["--no-stdin", "--mpv-pause", "--mpv-input-ipc-server={ipc}",
         "--mpv-force-media-title={title}", "--mpv-http-header-fields-append={header}",
@@ -57,7 +63,8 @@ control = "mpv-ipc"
 platforms = ["macos"]
 
 [players.vlc]
-description = "VLC, full control through its web remote"
+description = "VLC: sends Referer and User-Agent, controlled through its web remote"
+install = { macos = "brew install --cask vlc", linux = "sudo apt install vlc", windows = "winget install VideoLAN.VLC" }
 program = ["/Applications/VLC.app/Contents/MacOS/VLC", "vlc",
            "C:\\Program Files\\VideoLAN\\VLC\\vlc.exe", "C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe"]
 args = ["--extraintf=http", "--http-host=127.0.0.1", "--http-port={port}", "--http-password={password}",
@@ -67,33 +74,35 @@ args = ["--extraintf=http", "--http-host=127.0.0.1", "--http-port={port}", "--ht
 control = "vlc-http"
 
 [players.quicktime]
-description = "QuickTime Player (macOS), launch only"
+description = "QuickTime Player: no headers, so streams that need them fail"
 program = ["open"]
 args = ["-a", "QuickTime Player", "{url}"]
 control = "launch"
 platforms = ["macos"]
 
 [players.ffplay]
-description = "ffplay (comes with ffmpeg), launch only"
+description = "ffplay (comes with ffmpeg): no headers, so streams that need them fail"
+install = { macos = "brew install ffmpeg", linux = "sudo apt install ffmpeg", windows = "winget install Gyan.FFmpeg" }
 program = ["ffplay"]
 args = ["-autoexit", ["-window_title", "{title}"], "{url}"]
 control = "launch"
 
 [players.browser]
-description = "the default web browser, launch only"
+description = "the default web browser: no headers, so streams that need them fail"
 program = ["open", "xdg-open", "explorer"]
 args = ["{url}"]
 control = "launch"
 
 [players.mpc-hc]
-description = "MPC-HC (Windows), launch only"
+description = "MPC-HC: no headers, so streams that need them fail"
+install = { windows = "winget install clsid2.mpc-hc" }
 program = ["C:\\Program Files\\MPC-HC\\mpc-hc64.exe", "mpc-hc64", "mpc-hc"]
 args = ["{url}"]
 control = "launch"
 platforms = ["windows"]
 
 [players.potplayer]
-description = "PotPlayer (Windows), launch only"
+description = "PotPlayer: no headers, so streams that need them fail"
 program = ["C:\\Program Files\\DAUM\\PotPlayer\\PotPlayerMini64.exe"]
 args = ["{url}"]
 control = "launch"

@@ -43,15 +43,27 @@ The first run opens the setup wizard. The wizard is keyboard only: ↑↓ to mov
 Esc to go back. It asks for:
 
 1. the name phones will show (for example "Living room"; it suggests "Castable (your computer's name)")
-2. the player: installed players first, with full control (mpv, IINA, VLC) before start-only ones
-   (QuickTime, ffplay, MPC-HC, PotPlayer, the browser)
+2. the player: mpv first (recommended), then installed players, with full control (mpv, IINA, VLC)
+   before start-only ones (QuickTime, ffplay, MPC-HC, PotPlayer, the browser)
 3. the network port: 49494 (Castable's own, so the address stays the same), a free one each time,
    or one you type
 
 Then it starts the receiver with a live status screen. Open a cast app on a phone on the same Wi-Fi
 (mconnect or TV Assist on iPhone, BubbleUPnP on Android, or any video app with a DLNA/"TV" button)
-and pick the name you chose. For full control, install a player such as mpv (`brew install mpv`,
-`sudo apt install mpv`), IINA or VLC.
+and pick the name you chose.
+
+**Install mpv first.** Many streams only play when the player sends the headers the phone gave
+(Referer, User-Agent). mpv and IINA send all of them and VLC sends those two, so they play the most
+casts and you can pause and seek from the phone. QuickTime, ffplay and the browser send none, so
+those streams fail there.
+
+| Computer | Install mpv |
+| --- | --- |
+| macOS | `brew install mpv` (or IINA: `brew install --cask iina`) |
+| Linux | `sudo apt install mpv` (or your distribution's package manager) |
+| Windows | download it from [mpv.io/installation](https://mpv.io/installation/) |
+
+Then run `castable setup` and pick it.
 
 ## Everyday use
 

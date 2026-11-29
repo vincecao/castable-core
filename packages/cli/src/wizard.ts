@@ -10,6 +10,10 @@ export interface PlayerInfo {
   control: Exclude<Control, "none">;
   availableHere: boolean;
   installed: boolean;
+  /** Listed first and marked "recommended". */
+  recommended?: boolean;
+  /** How to install it here: a command, or where to download it. */
+  install?: string | null;
 }
 
 export interface Settings {
@@ -62,9 +66,12 @@ export const LOG_ONLY: PlayerInfo = {
   installed: true,
 };
 
-/** Installed players first (full control before launch-only), then log-only. */
+/**
+ * The recommended player first (installed or not, so people see what to get),
+ * then installed players (full control before launch-only), then log-only.
+ */
 export function playerChoices(players: PlayerInfo[]): PlayerInfo[] {
-  const rank = (p: PlayerInfo) => (p.installed ? 0 : 2) + (p.control === "full" ? 0 : 1);
+  const rank = (p: PlayerInfo) => (p.recommended ? -1 : (p.installed ? 0 : 2) + (p.control === "full" ? 0 : 1));
   const usable = players.filter((p) => p.availableHere).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   return [...usable, LOG_ONLY];
 }
@@ -84,7 +91,7 @@ export function initial(players: PlayerInfo[], current: Partial<Settings>, defau
   const choices = playerChoices(players);
   const draft: Settings = {
     name: current.name ?? defaultName,
-    player: current.player ?? choices[0]?.name ?? "log",
+    player: current.player ?? choices.find((c) => c.installed)?.name ?? "log",
     port: current.port ?? PREFERRED_PORT,
     log: current.log ?? "pretty",
   };
@@ -93,6 +100,12 @@ export function initial(players: PlayerInfo[], current: Partial<Settings>, defau
 
 const REVIEW = ["Save and start", "Save only", "Change something"] as const;
 export const reviewOptions = REVIEW;
+
+/** What to do about a player that isn't installed. */
+export const notInstalled = (p: PlayerInfo): string =>
+  p.install
+    ? `${p.name} isn't installed. Install it (${p.install}), then run castable setup again, or pick another player.`
+    : `${p.name} isn't installed. Install it, then run castable setup again, or pick another player.`;
 
 const wrap = (i: number, n: number) => (i + n) % n;
 
@@ -136,7 +149,7 @@ export function reduce(state: State, key: Key): State {
         case "enter": {
           const choice = choices[step.cursor];
           if (!choice) return state;
-          if (!choice.installed) return fail(`${choice.name} isn't installed. Install it, or pick another player.`);
+          if (!choice.installed) return fail(notInstalled(choice));
           return go(portStep(draft.port, true), { player: choice.name });
         }
         default:
