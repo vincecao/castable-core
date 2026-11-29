@@ -1,0 +1,7 @@
+# Tool versions for castable-core, managed by mise (https://mise.jdx.dev).
+# Install them with `mise install`. CI pins the same versions with its own actions.
+[tools]
+node = "22"            # CI uses setup-node 22
+pnpm = "10.28.0"       # matches packageManager in package.json
+rust = "stable"        # CI uses dtolnay/rust-toolchain@stable
+java = "temurin-21"    # the TLA+ model job (models/) runs on Java 21

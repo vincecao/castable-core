@@ -19,6 +19,9 @@ command-line setup; the apps and screens live in `castable-universal`.
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
 
+With [mise](https://mise.jdx.dev), run `mise trust && mise install` first: it installs the
+versions pinned in `.mise.toml` (mise won't read a cloned repo's config until you trust it).
+
 The script installs what's missing (Rust, Node 22, pnpm; a player if you want one), builds the
 receiver, and opens the setup wizard. The wizard is keyboard only: ↑↓ to move, Enter to choose,
 Esc to go back. It asks for:
@@ -220,11 +223,15 @@ Design rules:
 ## Develop
 
 ```sh
+mise trust && mise install                      # optional: node, pnpm, rust, java from .mise.toml
 cargo test                                      # Rust: unit, model, end-to-end, fixtures
 pnpm install && pnpm typecheck && pnpm test     # TypeScript: wire types, CLI reducers
 UPDATE_FIXTURES=1 cargo test --test fixtures    # after changing a shared type
 cargo fmt && cargo clippy --all-targets -- -D warnings
 ```
+
+CI also checks `castable-net` for `aarch64-linux-android` and `aarch64-apple-ios` (add them with
+`rustup target add`) and runs the TLA+ models with Java 21; see `.github/workflows/ci.yml`.
 
 Shell notes: the commands above are for bash/zsh; in fish, `VAR=value cmd` works, and
 `IP=$(...)` is `set IP (...)`. If `cargo` isn't found after installing Rust in fish, run
