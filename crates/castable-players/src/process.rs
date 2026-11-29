@@ -62,7 +62,7 @@ impl Proc {
                         (_, Ok(s)) => {
                             let mut error = tail.diagnose(ErrorCode::PlayerCrashed);
                             let exit = format!("{program} exited with {s}");
-                            error.detail = Some(error.detail.map_or(exit.clone(), |d| format!("{d} ({exit})")));
+                            error.detail = Some(crate::diagnose::with_note(error.detail.as_deref(), &exit));
                             Some(PlayerEvent::LoadFailed { gen, error })
                         }
                         (_, Err(e)) => Some(PlayerEvent::LoadFailed { gen, error: CastError::with_detail(ErrorCode::PlayerCrashed, e.to_string()) }),

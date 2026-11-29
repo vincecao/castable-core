@@ -1,5 +1,5 @@
 //! The player keys every Castable screen shares: the apps' UI (`usePlayerKeys`
-//! in castable-universal) and the CLI's status screen. One table, so a key
+//! in the apps) and the CLI's status screen. One table, so a key
 //! does the same thing everywhere:
 //!
 //! | Key | Does |

@@ -12,5 +12,5 @@
   addresses, made-up app names (`ExampleCast`), English titles. For a real file to play, use
   `scripts/make-sample.sh` (a generated test pattern), never real content.
 - **No UI in this repo.** Screens, player controls, menus, key handling, styling and screen text
-  live in castable-universal (`packages/ui`). Here: the protocol a screen uses (`ScreenAction`, the
+  live in the apps (a separate closed-source product; `packages/ui` there). Here: the protocol a screen uses (`ScreenAction`, the
   view's fields, `packages/protocol` types) and the session's reaction to it, nothing it draws.
