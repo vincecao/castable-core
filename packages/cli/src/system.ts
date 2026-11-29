@@ -66,30 +66,67 @@ export function buildReceiver(onLine: (line: string) => void): Promise<boolean> 
   });
 }
 
+export interface Install {
+  /** True when the command exited 0; false on any failure, including one to start it. */
+  done: Promise<boolean>;
+  /** Stops it (Esc on the install screen). Does nothing once it has exited. */
+  stop: () => void;
+}
+
 /**
  * Runs a player's install command from players.toml (brew or winget; see
  * runnableInstall), streaming its output lines. Never asks anything: stdin is
- * closed and winget is told to accept its agreements.
+ * closed and winget is told to accept its agreements. brew neither updates
+ * itself nor upgrades other packages first, so it installs only what's asked.
  */
-export function installPlayer(command: string, onLine: (line: string) => void): Promise<boolean> {
+export function installPlayer(command: string, onLine: (line: string) => void): Install {
   const [program = "", ...args] = command.split(/\s+/);
   if (program === "winget") args.push("--accept-package-agreements", "--accept-source-agreements");
-  return new Promise((resolve) => {
-    const child = spawn(program, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, NONINTERACTIVE: "1", HOMEBREW_NO_ENV_HINTS: "1" },
-      // No shell, even on Windows (winget is a real executable): the command comes from a
-      // players.toml, and a shell would run anything after a `&` or `|` in it.
-    });
+  let child: ChildProcess | null = null;
+  const done = new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (!settled) resolve(ok);
+      settled = true;
+    };
+    try {
+      child = spawn(program, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          NONINTERACTIVE: "1",
+          HOMEBREW_NO_ENV_HINTS: "1",
+          HOMEBREW_NO_AUTO_UPDATE: "1",
+          HOMEBREW_NO_INSTALL_UPGRADE: "1",
+        },
+        // No shell, even on Windows (winget is a real executable): the command comes from a
+        // players.toml, and a shell would run anything after a `&` or `|` in it.
+      });
+    } catch (e) {
+      onLine(`${program}: ${e instanceof Error ? e.message : String(e)}`);
+      return finish(false);
+    }
+    // Progress bars redraw with \r and no newline: split on both so the screen keeps moving.
     for (const stream of [child.stdout, child.stderr]) {
-      createInterface({ input: stream }).on("line", onLine);
+      stream?.setEncoding("utf8");
+      stream?.on("data", (chunk: string) => chunk.split(/[\r\n]+/).forEach((l) => l.trim() && onLine(l)));
+      stream?.on("error", () => {});
     }
     child.on("error", (e) => {
       onLine(`${program}: ${e.message}`);
-      resolve(false);
+      finish(false);
     });
-    child.on("close", (code) => resolve(code === 0));
+    // "exit", not "close": a process the installer leaves running in the background can keep
+    // its output pipes open, and "close" would then never come.
+    child.on("exit", (code) => finish(code === 0));
   });
+  const stop = () => {
+    const c = child as ChildProcess | null;
+    if (!c || c.exitCode !== null || c.signalCode !== null) return;
+    c.kill(process.platform === "win32" ? undefined : "SIGINT");
+    setTimeout(() => c.exitCode === null && c.signalCode === null && c.kill("SIGKILL"), 3000).unref();
+  };
+  return { done, stop };
 }
 
 const ask = (bin: string, args: string[]) => execFileSync(bin, args, { encoding: "utf8" }).trim();

@@ -236,7 +236,7 @@ Desktop players are **data, not code**. `crates/castable-players/players.toml` l
 ```toml
 [players.mpv]
 description = "plays almost anything and sends the stream's headers, so the most casts work"
-recommended = true    # listed first in the setup wizard
+recommended = ["linux", "windows"]   # listed first in the setup wizard there (true: everywhere)
 install = { macos = "brew install mpv", linux = "sudo apt install mpv" }   # shown when missing
 program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe"]   # first one found is used
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",

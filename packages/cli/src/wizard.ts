@@ -40,8 +40,19 @@ export type Step =
   | { kind: "player"; cursor: number }
   | { kind: "port"; cursor: number; typing: string | null }
   | { kind: "review"; cursor: number }
-  /** Installing a player from the player step: `last` is the installer's latest line. */
-  | { kind: "install"; player: string; command: string; cursor: number; status: "running" | "failed"; last: string }
+  /**
+   * Installing a player from the player step: `last` is the installer's latest line;
+   * `building` once it says it is compiling from source (slow, so the screen says so).
+   */
+  | {
+      kind: "install";
+      player: string;
+      command: string;
+      cursor: number;
+      status: "running" | "failed";
+      last: string;
+      building: boolean;
+    }
   | { kind: "done"; start: boolean };
 
 export interface State {
@@ -65,6 +76,9 @@ export type InstallEvent =
   | { type: "install-output"; line: string }
   /** `players` is the list asked for again, so a fresh install shows as installed. */
   | { type: "install-finished"; ok: boolean; players: PlayerInfo[] };
+
+/** Lines that mean the installer is compiling from source, which can take hours. */
+const BUILDING = /would build from source|from source|^==> (\.\/configure|make|cmake|meson|ninja|cargo|python3? -m pip)\b/i;
 
 /** Package managers the wizard runs for you: no password prompt, no window. */
 const RUNNERS = ["brew", "winget"];
@@ -167,7 +181,7 @@ export function reduce(state: State, key: Key | InstallEvent): State {
           const command = key.char === "i" ? runnableInstall(choices[step.cursor]) : null;
           if (!command) return state;
           const player = choices[step.cursor]!.name;
-          return go({ kind: "install", player, command, cursor: step.cursor, status: "running", last: command });
+          return go({ kind: "install", player, command, cursor: step.cursor, status: "running", last: command, building: false });
         }
         case "enter": {
           const choice = choices[step.cursor];
@@ -230,8 +244,11 @@ export function reduce(state: State, key: Key | InstallEvent): State {
 
     case "install":
       switch (key.type) {
-        case "install-output":
-          return step.status === "running" && key.line.trim() ? go({ ...step, last: key.line.trim() }) : state;
+        case "install-output": {
+          const line = key.line.trim();
+          if (step.status !== "running" || !line) return state;
+          return go({ ...step, last: line, building: step.building || BUILDING.test(line) });
+        }
         case "install-finished": {
           if (step.status !== "running") return state;
           const fresh = playerChoices(key.players);
@@ -249,6 +266,15 @@ export function reduce(state: State, key: Key | InstallEvent): State {
           };
         }
         case "back":
+          // Esc stops a running install (Setup.tsx kills it when the step leaves "running").
+          if (step.status === "running") {
+            return {
+              ...state,
+              step: { kind: "player", cursor: step.cursor },
+              error: `Stopped ${step.command}. Run it in a terminal to see what it's doing, or pick another player.`,
+            };
+          }
+          return go({ kind: "player", cursor: step.cursor });
         case "enter":
           return step.status === "failed" ? go({ kind: "player", cursor: step.cursor }) : state;
         default:

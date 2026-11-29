@@ -102,7 +102,7 @@ test("the recommended player is listed first even when missing, and says how to 
 test("i installs the player under the cursor, then it can be picked", () => {
   const missing: PlayerInfo = { name: "mpv", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install mpv" };
   let s = press(initial([players[0]!, missing], {}, "x"), enter, { type: "up" }, "i");
-  assert.deepEqual(s.step, { kind: "install", player: "mpv", command: "brew install mpv", cursor: 0, status: "running", last: "brew install mpv" });
+  assert.deepEqual(s.step, { kind: "install", player: "mpv", command: "brew install mpv", cursor: 0, status: "running", last: "brew install mpv", building: false });
   s = reduce(s, { type: "install-output", line: "==> Pouring mpv" });
   assert.equal(s.step.kind === "install" && s.step.last, "==> Pouring mpv");
   s = reduce(s, { type: "install-finished", ok: true, players: [players[0]!, { ...missing, installed: true }] });
@@ -128,4 +128,18 @@ test("an install whose player vanished from the list is a failure, not another p
   s = reduce(s, { type: "install-finished", ok: true, players: [players[0]!] });
   assert.equal(s.step.kind === "install" && s.step.status, "failed");
   assert.match(s.error ?? "", /still isn't found/);
+});
+
+test("Esc stops a running install; compiling from source is noticed", () => {
+  const missing: PlayerInfo = { name: "mpv", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install mpv" };
+  let s = press(initial([players[0]!, missing], {}, "x"), enter, { type: "up" }, "i");
+  s = reduce(s, { type: "install-output", line: "==> 52 homebrew/core formulae that would build from source" });
+  assert.equal(s.step.kind === "install" && s.step.building, true);
+  s = reduce(s, { type: "install-output", line: "==> Pouring ncurses--6.6.sonoma.bottle.tar.gz" });
+  assert.equal(s.step.kind === "install" && s.step.building, true, "stays noticed");
+  s = press(s, back);
+  assert.deepEqual(s.step, { kind: "player", cursor: 0 });
+  assert.match(s.error ?? "", /Stopped brew install mpv/);
+  // The killed installer's exit arrives after: ignored.
+  assert.equal(reduce(s, { type: "install-finished", ok: false, players: [missing] }), s);
 });

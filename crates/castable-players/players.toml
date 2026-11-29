@@ -35,7 +35,8 @@
 #                  "vlc-http"  VLC's web remote: the same, by polling
 #                  "launch"    start and stop only; play, pause and seek do nothing
 #   platforms    optional: where it exists, any of "macos", "linux", "windows"
-#   recommended  optional: true to list it first in the setup wizard, marked "recommended"
+#   recommended  optional: list it first in the setup wizard, marked "recommended":
+#                  true everywhere, or where, e.g. ["macos"]
 #   install      optional: how to get it, per platform, shown when it isn't installed:
 #                  { macos = "brew install x", linux = "sudo apt install x", windows = "..." }
 #
@@ -44,7 +45,7 @@
 
 [players.mpv]
 description = "plays almost anything and sends the stream's headers, so the most casts work"
-recommended = true
+recommended = ["linux", "windows"]
 install = { macos = "brew install mpv", linux = "sudo apt install mpv", windows = "download it from mpv.io/installation" }
 program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe"]
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",
@@ -53,7 +54,8 @@ args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-se
 control = "mpv-ipc"
 
 [players.iina]
-description = "IINA: a Mac app built on mpv, sends the stream's headers"
+description = "IINA: a Mac app built on mpv, sends the stream's headers, installs prebuilt"
+recommended = ["macos"]
 install = { macos = "brew install --cask iina" }
 program = ["/Applications/IINA.app/Contents/MacOS/iina-cli", "iina"]
 args = ["--no-stdin", "--mpv-pause", "--mpv-input-ipc-server={ipc}",

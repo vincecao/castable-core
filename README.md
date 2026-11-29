@@ -45,8 +45,9 @@ The first run opens the setup wizard. The wizard is keyboard only: ↑↓ to mov
 Esc to go back. It asks for:
 
 1. the name phones will show (for example "Living room"; it suggests "Castable (your computer's name)")
-2. the player: mpv first (recommended), then installed players, with full control (mpv, IINA, VLC)
-   before start-only ones (QuickTime, ffplay, MPC-HC, PotPlayer, the browser)
+2. the player: the recommended one first (IINA on macOS, mpv on Linux and Windows), then installed
+   players, with full control (mpv, IINA, VLC) before start-only ones (QuickTime, ffplay, MPC-HC,
+   PotPlayer, the browser)
 3. the network port: 49494 (Castable's own, so the address stays the same), a free one each time,
    or one you type
 
@@ -54,20 +55,20 @@ Then it starts the receiver with a live status screen. Open a cast app on a phon
 (mconnect or TV Assist on iPhone, BubbleUPnP on Android, or any video app with a DLNA/"TV" button)
 and pick the name you chose.
 
-**Install mpv first.** Many streams only play when the player sends the headers the phone gave
-(Referer, User-Agent). mpv and IINA send all of them and VLC sends those two, so they play the most
-casts and you can pause and seek from the phone. QuickTime, ffplay and the browser send none, so
-those streams fail there.
+**Install a recommended player first.** Many streams only play when the player sends the headers
+the phone gave (Referer, User-Agent). mpv and IINA send all of them and VLC sends those two, so they
+play the most casts and you can pause and seek from the phone. QuickTime, ffplay and the browser
+send none, so those streams fail there.
 
-| Computer | Install mpv |
-| --- | --- |
-| macOS | `brew install mpv` (or IINA: `brew install --cask iina`) |
-| Linux | `sudo apt install mpv` (or your distribution's package manager) |
-| Windows | download it from [mpv.io/installation](https://mpv.io/installation/) |
+| Computer | Recommended | Install |
+| --- | --- | --- |
+| macOS | IINA (built on mpv; a prebuilt app) | `brew install --cask iina`, or download from [iina.io](https://iina.io) |
+| Linux | mpv | `sudo apt install mpv` (or your distribution's package manager) |
+| Windows | mpv | download it from [mpv.io/installation](https://mpv.io/installation/) |
 
-On macOS with Homebrew, you can also press `i` on mpv in the setup wizard to install it from there
-(on Windows, `i` works for VLC and ffplay through winget). Otherwise run the command, then
-`castable setup` and pick it.
+On macOS, `brew install mpv` works too, but on an Intel Mac Homebrew may build it from source, which
+can take hours. In the setup wizard, press `i` on a player to install it from there: IINA on macOS,
+VLC and ffplay on Windows (winget). On Linux, run the command shown, then `castable setup` again.
 
 ## Everyday use
 

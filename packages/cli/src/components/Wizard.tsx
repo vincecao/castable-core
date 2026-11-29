@@ -30,6 +30,63 @@ function Spinner() {
   return <Text color="cyan">{FRAMES[i]}</Text>;
 }
 
+const clock = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+
+/** Seconds since mount, and since `last` last changed: so a silent installer shows as silent. */
+function useTimes(last: string) {
+  const [now, setNow] = useState(Date.now());
+  const [start] = useState(Date.now());
+  const [changed, setChanged] = useState(Date.now());
+  useEffect(() => setChanged(Date.now()), [last]);
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  return { elapsed: Math.floor((now - start) / 1000), quiet: Math.floor((now - changed) / 1000) };
+}
+
+const QUIET_SECONDS = 60;
+
+function Installing({ step, choices, error }: { step: Extract<State["step"], { kind: "install" }>; choices: State["choices"]; error: string | null }) {
+  const { elapsed, quiet } = useTimes(step.last);
+  const running = step.status === "running";
+  // A prebuilt app (a Homebrew cask) to offer instead when this one is compiling.
+  const prebuilt = choices.find((c) => c.name !== step.player && runnableInstall(c)?.includes("--cask"));
+  return (
+    <Frame
+      title={`Installing ${step.player}`}
+      step="2 of 4"
+      hint={running ? "Esc stop · Ctrl+C quit" : "Enter or Esc back · Ctrl+C quit"}
+    >
+      <Box gap={1}>
+        {running ? <Spinner /> : <Text color="yellow">✗</Text>}
+        <Text bold>{step.command}</Text>
+        {running && <Text dimColor>{clock(elapsed)}</Text>}
+      </Box>
+      <Text dimColor wrap="truncate-end">
+        {step.last}
+      </Text>
+      {running && step.building && (
+        <Box marginTop={1}>
+          <Text color="yellow">
+            It's building from source, which can take an hour or more on this computer. Esc stops it
+            {prebuilt ? `; ${prebuilt.name} is prebuilt (${prebuilt.install}).` : "."}
+          </Text>
+        </Box>
+      )}
+      {running && !step.building && quiet >= QUIET_SECONDS && (
+        <Box marginTop={1}>
+          <Text color="yellow">
+            Nothing new for {clock(quiet)}. It may still be working; Esc stops it, then run {step.command} in a
+            terminal to see.
+          </Text>
+        </Box>
+      )}
+      <Problem text={error} />
+    </Frame>
+  );
+}
+
 function Wizard({ state, settingsPath }: { state: State; settingsPath: string }) {
   const { step, draft, choices, error } = state;
   const cursorPlayer = step.kind === "player" ? choices[step.cursor] : undefined;
@@ -71,22 +128,7 @@ function Wizard({ state, settingsPath }: { state: State; settingsPath: string })
         </Frame>
       );
     case "install":
-      return (
-        <Frame
-          title={`Installing ${step.player}`}
-          step="2 of 4"
-          hint={step.status === "running" ? "This can take a few minutes · Ctrl+C quit" : "Enter or Esc back · Ctrl+C quit"}
-        >
-          <Box gap={1}>
-            {step.status === "running" ? <Spinner /> : <Text color="yellow">✗</Text>}
-            <Text bold>{step.command}</Text>
-          </Box>
-          <Text dimColor wrap="truncate-end">
-            {step.last}
-          </Text>
-          <Problem text={error} />
-        </Frame>
-      );
+      return <Installing step={step} choices={choices} error={error} />;
     case "port":
       return (
         <Frame title="Which network port?" step="3 of 4" hint={step.typing === null ? MOVE_HINT : "Type digits · Enter next · Esc back"}>

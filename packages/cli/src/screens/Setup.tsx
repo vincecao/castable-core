@@ -15,16 +15,22 @@ function Setup({ bin, onDone }: { bin: string; onDone: (start: boolean) => void 
   const installing = state.step.kind === "install" && state.step.status === "running" ? state.step.command : null;
   useEffect(() => {
     if (!installing) return;
-    sys
-      .installPlayer(installing, (line) => dispatch({ type: "install-output", line }))
+    const before = state.choices.filter((c) => c.name !== "log");
+    const install = sys.installPlayer(installing, (line) => dispatch({ type: "install-output", line }));
+    install.done
       .then((ok) => {
         // The receiver can fail to answer (moved, or broken by the install): that's a failed install, not a hang.
+        let players = before;
         try {
-          dispatch({ type: "install-finished", ok, players: sys.listPlayers(bin) });
+          players = sys.listPlayers(bin);
         } catch {
-          dispatch({ type: "install-finished", ok: false, players: state.choices.filter((c) => c.name !== "log") });
+          ok = false;
         }
-      });
+        dispatch({ type: "install-finished", ok, players });
+      })
+      .catch(() => dispatch({ type: "install-finished", ok: false, players: before }));
+    // Esc (the step leaves "running") or quitting stops it; after it has exited this does nothing.
+    return install.stop;
   }, [installing]);
   useEffect(() => {
     if (state.step.kind !== "done") return;
