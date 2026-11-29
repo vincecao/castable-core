@@ -105,9 +105,8 @@ impl MediaDescriptor {
     /// "mp4", "webm", "matroska", "mpegts", "mp3"... `None` if unclear.
     pub fn format(&self) -> Option<&'static str> {
         let mime = self.mime.as_deref().unwrap_or("").to_ascii_lowercase();
-        let path = self.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-        let ext = path.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.contains('/')).unwrap_or("");
-        Some(match (mime.as_str(), ext) {
+        let ext = extension(&self.url);
+        Some(match (mime.as_str(), ext.as_str()) {
             (m, _) if m.contains("mpegurl") => "hls",
             (_, "m3u8") => "hls",
             (m, _) if m.contains("dash") => "dash",
@@ -152,9 +151,18 @@ impl MediaDescriptor {
     }
 }
 
+/// A URL's file extension, lower case: the path's, or the query's end when a
+/// script serves a stream (`.../m.php?data=…&x.m3u8`); "" if there's none.
+pub fn extension(url: &str) -> String {
+    let url = url.split('#').next().unwrap_or_default().to_ascii_lowercase();
+    let ext = |s: &str| s.rsplit_once('.').map(|(_, e)| e.to_owned()).filter(|e| !e.contains(['/', '?', '=', '&']));
+    let stream = ext(&url).filter(|e| e == "m3u8" || e == "mpd");
+    stream.or_else(|| ext(url.split('?').next().unwrap_or_default())).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod title_tests {
-    use super::MediaDescriptor;
+    use super::{extension, MediaDescriptor};
 
     #[test]
     fn a_title_falls_back_to_the_decoded_file_name() {
@@ -175,6 +183,9 @@ mod title_tests {
         assert_eq!((m.host().as_str(), m.format()), ("cdn.example.com:8443", Some("hls")));
         let mut m = MediaDescriptor::video("https://media.example.com/play?id=1");
         assert_eq!(m.format(), None);
+        // A script serving a playlist names it at the query's end.
+        assert_eq!(MediaDescriptor::video("https://media.example.com/m.php?data=x&y.m3u8").format(), Some("hls"));
+        assert_eq!(extension("https://media.example.com/a.mp4?t=1#x"), "mp4");
         m.mime = Some("video/mp4".into());
         assert_eq!(m.format(), Some("mp4"));
     }

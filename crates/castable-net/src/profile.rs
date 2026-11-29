@@ -43,8 +43,14 @@ pub fn legacy_id(name: &str) -> String {
 
 /// The name a fresh install shows to phones.
 pub fn default_name() -> String {
-    match computer_name() {
-        Some(computer) => format!("Castable ({computer})"),
+    name_for(computer_name().as_deref())
+}
+
+/// The default name for a device: "Castable (<device>)", or "Castable". Apps
+/// that know the device's name better (a phone's own) pass it here.
+pub fn name_for(device: Option<&str>) -> String {
+    match device.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(device) => format!("Castable ({device})"),
         None => "Castable".to_owned(),
     }
 }

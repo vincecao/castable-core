@@ -9,8 +9,9 @@
 //! The raw line stays in the debug log.
 
 use castable_net::{CastError, ErrorCode};
+use regex::{Captures, Regex};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Phrases (lower case) that identify an error, checked in order: the first
 /// row with a matching phrase wins, so more specific rows come first.
@@ -118,12 +119,41 @@ impl Tail {
 /// How long a detail may be, in characters.
 const MAX_DETAIL: usize = 160;
 
-/// Cuts a detail to [`MAX_DETAIL`] characters, with an ellipsis.
-pub fn cap(detail: &str) -> String {
-    if detail.chars().count() > MAX_DETAIL {
-        format!("{}…", detail.chars().take(MAX_DETAIL - 1).collect::<String>().trim_end())
-    } else {
-        detail.to_owned()
+/// The source: the line's first `[tag]`, up to any `/` (`[ffmpeg/demuxer]` is ffmpeg).
+static SOURCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\[([^\]/]*)").expect("a valid pattern"));
+/// The leading `[tag]`s and `ERROR:`s.
+static TAGS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:\[[^\]]*\]\s*|ERROR:\s*)+").expect("a valid pattern"));
+/// A link, which becomes its host.
+static LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'"]+"#).expect("a valid pattern"));
+/// What else goes or shrinks, in order.
+static CLEAN: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+    [
+        (r"(?i)\s*\(caused by.*", ""),                             // a Python exception's repeat
+        (r"\[Errno \d+\]\s*", ""),                                 // [Errno 61]
+        (r"\w*Connection\(host='([^']*)', port=(\d+)\)", "$1:$2"), // HTTPSConnection(host='h', port=443)
+        (r"\S*\?\S*=\S*", ""),                                     // a word with a query string: a token, often
+    ]
+    .into_iter()
+    .map(|(pattern, to)| (Regex::new(pattern).expect("a valid pattern"), to))
+    .collect()
+});
+
+/// Cuts a detail to `max` characters, with an ellipsis.
+fn cap(detail: &str, max: usize) -> String {
+    match detail.chars().nth(max) {
+        Some(_) => format!("{}…", detail.chars().take(max.saturating_sub(1)).collect::<String>().trim_end()),
+        None => detail.to_owned(),
+    }
+}
+
+/// `detail (note)`, within [`MAX_DETAIL`]: the detail is cut, so the note
+/// (a crashed player's exit status) always shows.
+pub fn with_note(detail: Option<&str>, note: &str) -> String {
+    match detail {
+        Some(detail) => format!("{} ({note})", cap(detail, MAX_DETAIL.saturating_sub(note.chars().count() + 3).max(1))),
+        None => cap(note, MAX_DETAIL),
     }
 }
 
@@ -142,83 +172,43 @@ fn tidy_lines(lines: &[String]) -> String {
         kept.push(line);
     }
     kept.reverse();
-    cap(&kept.join(" · "))
+    cap(&kept.join(" · "), MAX_DETAIL)
 }
 
 /// A player's line as a screen's detail: `<source>: <reason>`. The source is
-/// the line's `[tag]` (`[ffmpeg/demuxer]` is ffmpeg, `[ytdl_hook]` is
-/// yt-dlp); `ERROR:` and further tags go, as do a Python exception's repeat
-/// (`(caused by …)`), `[Errno 61]` and its `HTTPSConnection(host='h',
-/// port=443)` (just `h:443`); a link becomes its host, a word carrying a query
-/// string goes; and it's cut to [`MAX_DETAIL`] characters.
+/// the line's first `[tag]` (`[ytdl_hook]` is yt-dlp); the leading tags and
+/// `ERROR:` go, as do a Python exception's repeat (`(caused by …)`), `[Errno
+/// 61]` and its `HTTPSConnection(host='h', port=443)` (just `h:443`); a link
+/// becomes its host (no `user:password@`), a word with a query string goes;
+/// and it's cut to [`MAX_DETAIL`] characters.
 pub fn tidy(line: &str) -> String {
-    let line = line.split(" (caused by").next().unwrap_or(line);
-    let mut rest = line.trim();
-    let mut source = None;
-    loop {
-        if let Some(tagged) = rest.strip_prefix('[') {
-            if let Some((tag, after)) = tagged.split_once(']') {
-                let tag = tag.split('/').next().unwrap_or(tag);
-                source.get_or_insert(if tag == "ytdl_hook" { "yt-dlp" } else { tag });
-                rest = after.trim_start();
-                continue;
-            }
-        }
-        match rest.strip_prefix("ERROR:") {
-            Some(after) => rest = after.trim_start(),
-            None => break,
-        }
+    let source = SOURCE.captures(line).map(|c| match &c[1] {
+        "ytdl_hook" => "yt-dlp".to_owned(),
+        tag => tag.to_owned(),
+    });
+    let mut text = TAGS.replace(line, "").into_owned();
+    text = LINK.replace_all(&text, |c: &Captures| host_of(&c[0])).into_owned();
+    for (re, to) in CLEAN.iter() {
+        text = re.replace_all(&text, *to).into_owned();
     }
-    let mut text = python_connections(rest);
-    while let Some(start) = text.find("[Errno ") {
-        let Some(len) = text[start..].find(']') else { break };
-        text.replace_range(start..start + len + 1, "");
-    }
-    let words: Vec<String> = text.split_whitespace().filter_map(word).collect();
-    let reason = words.join(" ");
+    let reason = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let reason = reason.trim_start_matches([':', ' ']);
     match source {
-        Some(source) if !reason.is_empty() => cap(&format!("{source}: {reason}")),
-        _ => cap(reason),
+        Some(source) if !reason.is_empty() => cap(&format!("{source}: {reason}"), MAX_DETAIL),
+        _ => cap(reason, MAX_DETAIL),
     }
 }
 
-/// `HTTPSConnection(host='h', port=443)` (Python's, in yt-dlp's errors) as `h:443`.
-fn python_connections(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("(host='") {
-        // Byte offsets from char-aware trimming: a space may be several bytes (U+00A0, U+3000).
-        let word_start = rest[..at].trim_end_matches(|c: char| !c.is_whitespace()).len();
-        let Some(close) = rest[at..].find(')') else { break };
-        let inside = &rest[at + 1..at + close];
-        let host = inside.split('\'').nth(1).unwrap_or_default();
-        let port = inside.split("port=").nth(1).map(|p| p.trim_matches(|c: char| !c.is_ascii_digit()));
-        out.push_str(&rest[..word_start]);
-        out.push_str(host);
-        if let Some(port) = port.filter(|p| !p.is_empty()) {
-            out.push(':');
-            out.push_str(port);
-        }
-        rest = &rest[at + close + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// One word of a detail: a link becomes its host (without any `user:password@`),
-/// a word with a query string (a token, often) goes, and the punctuation after
-/// either stays. A word that only ends in `?` is a question, and stays.
-fn word(w: &str) -> Option<String> {
-    let body = w.trim_end_matches([':', ',', '.', ';']);
-    let tail = &w[body.len()..];
-    if let Some((_, after)) = body.split_once("://") {
-        let authority = after.split(['/', '?', '#', '\'', '"']).next().unwrap_or_default();
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        return Some(format!("{host}{tail}"));
-    }
-    let query = body.split_once('?').is_some_and(|(_, q)| !q.is_empty());
-    (!query).then(|| w.to_owned())
+/// A link as its host (and port), keeping the punctuation after it.
+fn host_of(link: &str) -> String {
+    let body = link.trim_end_matches([':', ',', '.', ';', ')']);
+    let host = url::Url::parse(body).ok().and_then(|u| {
+        u.host_str().map(|h| match u.port() {
+            Some(port) => format!("{h}:{port}"),
+            None => h.to_owned(),
+        })
+    });
+    format!("{}{}", host.unwrap_or_default(), &link[body.len()..])
 }
 
 /// A line worth keeping: no terminal colours, no blank or status lines
@@ -304,6 +294,11 @@ mod tests {
             "Opening media.example.com:443"
         );
         assert_eq!(tidy("Is this a playlist? no"), "Is this a playlist? no");
+        assert_eq!(tidy("Is this right?!"), "Is this right?!");
+        // A crashed player's exit status always fits.
+        let crashed = with_note(Some(&"word ".repeat(60)), "mpv exited with exit status: 139");
+        assert!(crashed.ends_with("… (mpv exited with exit status: 139)"), "{crashed}");
+        assert_eq!(crashed.chars().count(), MAX_DETAIL);
         let long = tidy(&"word ".repeat(100));
         assert_eq!(long.chars().count(), MAX_DETAIL);
         assert!(long.ends_with('…'));

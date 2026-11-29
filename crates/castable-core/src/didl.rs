@@ -52,10 +52,9 @@ fn kind_from_mime(mime: Option<&str>) -> Option<MediaKind> {
 /// Fills a missing MIME type from the URL's extension.
 fn guess_from_url(mut media: MediaDescriptor) -> MediaDescriptor {
     if media.mime.is_none() {
-        let path = media.url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
-        let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or_default();
-        media.mime = match ext {
+        media.mime = match crate::descriptor::extension(&media.url).as_str() {
             "m3u8" => Some("application/vnd.apple.mpegurl"),
+            "mpd" => Some("application/dash+xml"),
             "mp4" | "m4v" => Some("video/mp4"),
             "mov" => Some("video/quicktime"),
             "mkv" => Some("video/x-matroska"),
