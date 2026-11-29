@@ -4,8 +4,8 @@ How the Castable core is put together and why. **This is a living document.** An
 layer, a shared type, a state or a rule below updates this file in the same PR (see
 [Keeping this current](#keeping-this-current)).
 
-The apps that sit on top of this core (castable-universal, a separate closed-source product) have
-their own architecture document; it isn't linked from here.
+The apps that sit on top of this core are a separate closed-source product with their own
+architecture document; it isn't linked from here.
 
 ## 1. The bigger picture
 
@@ -32,7 +32,7 @@ flowchart LR
 | Repo | Holds |
 | --- | --- |
 | **castable-core** (this repo) | Everything a receiver *decides*: the session, the DLNA/UPnP protocol, discovery and control over the network, desktop players, the setup CLI, and the wire types for TypeScript. No UI. |
-| **castable-universal** | Everything a receiver *shows*: shared React screens, the web video player, and one folder per platform. It includes this repo as the `core/` submodule. |
+| **The apps** (closed source) | Everything a receiver *shows*: shared React screens, the web video player, and one folder per platform. It includes this repo as the `core/` submodule. |
 
 Today the core implements the **DLNA receiver**. The other cast protocols and the sources are
 roadmap; they plug in at the same seams (§4).
