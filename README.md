@@ -266,7 +266,7 @@ from Cargo and `castable`, the CLI compiled into one executable with [bun](https
 (`packages/cli/build-bin.ts`). The compiled CLI looks for the receiver next to itself.
 
 To publish, bump `version` in `packages/cli/package.json` (and `Cargo.toml`), then push a matching
-tag: `git tag v0.2.0 && git push origin v0.2.0`. `.github/workflows/release.yml` builds macOS
+tag: `git tag v0.0.2 && git push origin v0.0.2`. `.github/workflows/release.yml` builds macOS
 (arm64, x64), Linux (x64, arm64) and Windows (x64), checks each starts, and creates the GitHub
 release with the archives and `SHA256SUMS`.
 
