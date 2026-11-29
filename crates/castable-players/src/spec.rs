@@ -27,7 +27,7 @@ impl Control {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
     Macos,
@@ -64,6 +64,12 @@ pub struct PlayerSpec {
     pub control: Control,
     #[serde(default)]
     pub platforms: Vec<Platform>,
+    /// Shown first and marked "recommended" in the setup wizard.
+    #[serde(default)]
+    pub recommended: bool,
+    /// How to install it, per platform: a command, or where to download it.
+    #[serde(default)]
+    pub install: BTreeMap<Platform, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +99,8 @@ impl PlayerSpec {
             args: words.into_iter().map(Arg::One).collect(),
             control: Control::Launch,
             platforms: vec![],
+            recommended: false,
+            install: BTreeMap::new(),
         };
         spec.check("command")?;
         Ok(spec)
@@ -100,6 +108,11 @@ impl PlayerSpec {
 
     pub fn runs_here(&self) -> bool {
         self.platforms.is_empty() || Platform::current().is_some_and(|p| self.platforms.contains(&p))
+    }
+
+    /// How to install it on this computer, if the registry says.
+    pub fn install_here(&self) -> Option<&str> {
+        Platform::current().and_then(|p| self.install.get(&p)).map(String::as_str)
     }
 
     /// The program to start: the first candidate that exists (an absolute

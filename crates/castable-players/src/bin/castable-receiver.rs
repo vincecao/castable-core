@@ -159,6 +159,8 @@ fn list(registry: &Registry, json: bool) {
                 "control": if spec.control.is_full() { "full" } else { "launch" },
                 "availableHere": spec.runs_here(),
                 "installed": spec.runs_here() && spec.resolve_program().is_some(),
+                "recommended": spec.recommended,
+                "install": spec.install_here(),
             })
         })
         .collect();

@@ -235,7 +235,9 @@ Desktop players are **data, not code**. `crates/castable-players/players.toml` l
 
 ```toml
 [players.mpv]
-description = "mpv: plays almost anything, full control"
+description = "plays almost anything and sends the stream's headers, so the most casts work"
+recommended = true    # listed first in the setup wizard
+install = { macos = "brew install mpv", linux = "sudo apt install mpv" }   # shown when missing
 program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe"]   # first one found is used
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",
         "--force-media-title={title}", "--http-header-fields-append={header}", "--", "{url}"]
@@ -305,8 +307,10 @@ releases.
 
 It has two screens, each a pure reducer with an Ink view:
 
-- **Setup wizard** (`wizard.ts`): `Step = name | player | port | review | done`. Arrow keys, Enter
-  and Esc. Writes `config.toml`.
+- **Setup wizard** (`wizard.ts`): `Step = name | player | install | port | review | done`. Arrow
+  keys, Enter and Esc. On the player step, `i` runs the player's `install` command when it is a
+  brew or winget one (no password prompt; a `sudo` command is shown to copy instead); `Setup.tsx`
+  streams its output into the reducer and asks the receiver for players again. Writes `config.toml`.
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
   (`ready`, `transport`, `player command`, `player event`, `control refused`) into a status view.
   Keys: `q` stop, `l` open the log file (its path comes in the `ready` line), `r` write a report
