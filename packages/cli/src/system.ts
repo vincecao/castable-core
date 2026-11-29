@@ -7,6 +7,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync,
 import { dirname, join, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import { WIN_RULES } from "./firewall.ts";
 import type { Paths } from "./uninstall.ts";
 import { RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
 
@@ -221,7 +222,8 @@ export type PlayerKey =
   | "mute"
   | "slower"
   | "faster"
-  | "back";
+  | "back"
+  | "reopen";
 
 /** Presses a player key on the running receiver; it acts on what it shows now. */
 export function sendKey(child: ChildProcess, key: PlayerKey): void {
@@ -277,7 +279,7 @@ export function windowsNetworkLines(): string[] {
   const script = [
     "$ErrorActionPreference = 'SilentlyContinue'",
     'Get-NetConnectionProfile | ForEach-Object { "profile $($_.InterfaceAlias)=$($_.NetworkCategory)" }',
-    "Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule |",
+    `${WIN_RULES} |`,
     '  ForEach-Object { "rule $($_.Action) $($_.Enabled) $($_.Profile)" }',
   ].join("\n");
   try {
@@ -293,8 +295,27 @@ export function windowsNetworkLines(): string[] {
   }
 }
 
-/** Every file and folder Castable keeps on this OS, from the receiver. */
-export const receiverPaths = (bin: string): Paths => JSON.parse(ask(bin, ["--print-paths"])) as Paths;
+/** The saved port, if the receiver can say where settings are. */
+export function savedPort(bin: string | null): number | undefined {
+  try {
+    return bin ? readSettings(settingsPath(bin)).port : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Every file and folder Castable keeps on this OS, from the receiver. Null
+ * when it can't say: a receiver older than `--print-paths` (a stale build in a
+ * clone, an old copy on the PATH or in $CASTABLE_RECEIVER).
+ */
+export function receiverPaths(bin: string): Paths | null {
+  try {
+    return JSON.parse(ask(bin, ["--print-paths"])) as Paths;
+  } catch {
+    return null;
+  }
+}
 
 export const listDir = (dir: string): string[] => {
   try {

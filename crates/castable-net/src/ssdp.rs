@@ -74,8 +74,18 @@ impl Groups {
     /// Joins the group on networks that appeared and leaves ones that went.
     /// True when something changed.
     fn sync(&mut self, socket: &UdpSocket) -> bool {
+        self.sync_to(socket, lan_ipv4s())
+    }
+
+    /// [`Groups::sync`] against a given address list.
+    ///
+    /// The OS keeps memberships per interface, but this tracks addresses. When
+    /// a network's address changes (a new DHCP lease), leaving by the old
+    /// address fails (it's gone) and joining by the new one says "already a
+    /// member": that interface is in the group, so it counts as joined, and
+    /// so does an interface the startup "any" join already covered.
+    fn sync_to(&mut self, socket: &UdpSocket, now: BTreeSet<Ipv4Addr>) -> bool {
         let sock = SockRef::from(socket);
-        let now = lan_ipv4s();
         let mut changed = false;
         for gone in self.joined.difference(&now).copied().collect::<Vec<_>>() {
             let _ = sock.leave_multicast_v4(&MULTICAST, &gone);
@@ -84,7 +94,11 @@ impl Groups {
             changed = true;
         }
         for ip in now.difference(&self.joined).copied().collect::<Vec<_>>() {
-            match sock.join_multicast_v4(&MULTICAST, &ip) {
+            let joined = match sock.join_multicast_v4(&MULTICAST, &ip) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Ok(()),
+                other => other,
+            };
+            match joined {
                 Ok(()) => {
                     self.joined.insert(ip);
                     tracing::info!(%ip, "ssdp: listening on network");
@@ -194,5 +208,24 @@ pub async fn run(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A network whose address changed, or one the "any" join already covered,
+    /// is still in the group: it must count as joined, not be retried forever.
+    #[tokio::test]
+    async fn an_interface_already_in_the_group_counts_as_joined() {
+        let Some(ip) = lan_ipv4s().into_iter().next() else { return }; // no network here
+        let socket = bind(0).unwrap();
+        assert!(Groups::new().sync_to(&socket, [ip].into()));
+        // State that lost track of it (the address came back after a lease change).
+        let mut groups = Groups::new();
+        assert!(groups.sync_to(&socket, [ip].into()));
+        assert!(groups.joined.contains(&ip));
+        assert!(!groups.sync_to(&socket, [ip].into()), "nothing changed the second time");
     }
 }

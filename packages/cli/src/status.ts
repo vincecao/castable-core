@@ -63,6 +63,8 @@ export interface Status {
   recent: Recent[];
   /** The last warning or error, until the next cast. */
   problem: string | null;
+  /** The player's window was closed with a cast still on: `o` opens it again where it was. */
+  playerClosed: boolean;
 }
 
 export const initialStatus: Status = {
@@ -74,6 +76,7 @@ export const initialStatus: Status = {
   sender: null,
   recent: [],
   problem: null,
+  playerClosed: false,
 };
 
 type Line = Record<string, unknown>;
@@ -124,7 +127,11 @@ const HANDLERS: Record<string, Handler> = {
   note: (_s, l, say) =>
     l.level === "WARN" ? say(str(l.text), { problem: str(l.text) }, "warn") : say(str(l.text)),
   "cast from": (s, l) => ({ ...s, sender: { ip: str(l.peer), app: appOf(str(l.user_agent)) } }),
-  transport: (_s, l, say) => say(`${str(l.from)} → ${str(l.to)}`, { state: str(l.to) as TransportState }),
+  // Leaving STOPPED (playing again, loading a new cast) means the player is open again.
+  transport: (s, l, say) => {
+    const state = str(l.to) as TransportState;
+    return say(`${str(l.from)} → ${str(l.to)}`, { state, playerClosed: s.playerClosed && state === "STOPPED" });
+  },
   "player command": (s, l, say) => {
     if (l.command !== "load") {
       const to = num(l.to_s);
@@ -138,7 +145,7 @@ const HANDLERS: Record<string, Handler> = {
       live: l.live === true,
       from: s.sender,
     };
-    return say(`cast: ${now.title}`, { now, quality: null, position: null, sender: null, problem: null });
+    return say(`cast: ${now.title}`, { now, quality: null, position: null, sender: null, problem: null, playerClosed: false });
   },
   "media info": (s, l, say) => {
     const quality = { summary: str(l.summary), decoder: str(l.decoder) };
@@ -153,7 +160,7 @@ const HANDLERS: Record<string, Handler> = {
         return say(`failed: ${text}`, { problem: text }, "warn");
       }
       case "closed":
-        return say("player closed: Play opens it again");
+        return say("player closed: press o (or space) to open it again where it was", { playerClosed: true });
       default:
         return s;
     }

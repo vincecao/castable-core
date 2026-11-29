@@ -35,12 +35,16 @@ const psQuote = (s: string) => `'${s.replaceAll("'", "''")}'`;
 /** What `-EncodedCommand` takes: the script in UTF-16LE, base64. */
 export const encodePs = (script: string) => Buffer.from(script, "utf16le").toString("base64");
 
+/** A step as someone would type it in a shell (for `castable help`). */
+export const shellLine = (step: Step): string =>
+  [step.program, ...step.args].map((a) => (/[\s'"$`\\]/.test(a) ? `"${a.replace(/(["$`\\])/g, "\\$1")}"` : a)).join(" ");
+
 /** Exit codes of the Windows step. */
 export const WIN_DECLINED = 2;
 
-/** Removes every firewall rule for castable-receiver.exe, any copy. */
-const REMOVE_WIN_RULES =
-  "Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule | Remove-NetFirewallRule";
+/** Every Windows Firewall rule for castable-receiver.exe, any copy (help.ts / system.ts read them too). */
+export const WIN_RULES = "Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule";
+const REMOVE_WIN_RULES = `${WIN_RULES} | Remove-NetFirewallRule`;
 
 /** Runs `body` as administrator (one UAC prompt); exit 0 done, 1 failed, WIN_DECLINED when the prompt is declined. */
 function windowsElevated(say: string, body: string[]): Step {

@@ -16,22 +16,25 @@ import { render } from "ink";
 import { existsSync } from "node:fs";
 import { firewallPlan, WIN_DECLINED, type Step } from "./firewall.ts";
 import { helpText, osName, publicNetworks, thisOs as os, USAGE, windowsWarnings } from "./help.ts";
-import App, { type Mode } from "./screens/App.tsx";
+import App, { type After, type Mode } from "./screens/App.tsx";
 import * as sys from "./system.ts";
 import { uninstallPlan } from "./uninstall.ts";
 
-/** The saved port, if the receiver can say where settings are. */
-function savedPort(receiver: string | null): number | undefined {
-  try {
-    return receiver ? sys.readSettings(sys.settingsPath(receiver)).port : undefined;
-  } catch {
-    return undefined;
-  }
+/** A readline on stdin that keeps the process alive: after the screens close, Ink has unref'd stdin. */
+function ask() {
+  (process.stdin as { ref?: () => void }).ref?.();
+  return createInterface({ input: process.stdin, output: process.stdout });
+}
+
+async function pressEnter(prompt: string): Promise<void> {
+  const rl = ask();
+  await rl.question(prompt);
+  rl.close();
 }
 
 async function askYes(question: string): Promise<boolean> {
   if (!process.stdin.isTTY) return false;
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const rl = ask();
   const answer = (await rl.question(`${question} [y/N] `)).trim().toLowerCase();
   rl.close();
   return answer === "y" || answer === "yes";
@@ -51,12 +54,23 @@ function runStep(step: Step, again: string): string | null {
 /** Undoes `castable firewall`, deletes Castable's folder and leftovers, then the programs. */
 async function uninstall(args: string[]) {
   const receiver = requireReceiver();
+  const paths = sys.receiverPaths(receiver);
+  if (!paths) {
+    console.error(
+      `${receiver} is older than this castable and can't say where Castable keeps its files, so nothing was removed. ` +
+        (sys.standalone
+          ? "Download the release again, keep both files together, and run its `castable uninstall`."
+          : "Rebuild it (`cargo build --release -p castable-players --bin castable-receiver`), or unset $CASTABLE_RECEIVER, then try again."),
+    );
+    process.exitCode = 1;
+    return;
+  }
   const plan = uninstallPlan({
     os,
     receiver,
     cli: sys.standalone ? process.execPath : null,
-    paths: sys.receiverPaths(receiver),
-    port: savedPort(receiver),
+    paths,
+    port: sys.savedPort(receiver),
     has: sys.onPath,
     exists: existsSync,
     list: sys.listDir,
@@ -66,6 +80,8 @@ async function uninstall(args: string[]) {
   for (const step of plan.firewall) console.log(`  · ${step.say.replace(/^\w/, (c) => c.toLowerCase())}`);
   for (const path of [...plan.remove, ...plan.programs]) console.log(`  · delete ${path}`);
   if (plan.folder) console.log(`  · delete ${plan.folder} once it's empty`);
+  // Before the question: a note can change the answer (Linux rules are by port, so another app loses UDP 1900 too).
+  for (const note of plan.notes) console.log(`  note: ${note}`);
   if (!args.includes("--yes") && !(await askYes("Go ahead?"))) {
     console.log("Nothing changed.");
     return;
@@ -88,10 +104,10 @@ async function uninstall(args: string[]) {
     }
     if (plan.folder) sys.removeIfEmpty(plan.folder);
   }
-  for (const note of plan.notes) console.log(`  · ${note}`);
   if (problems.length) {
     console.error(`Not everything was removed:\n${problems.map((p) => `  ! ${p}`).join("\n")}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
   console.log(
     os === "win32" && plan.programs.length
@@ -112,12 +128,13 @@ async function firewall(args: string[]) {
       makePrivate = await askYes("Set it to Private too? Only do this on a home or work network you trust.");
     }
   }
-  const plan = firewallPlan({ os, receiver, port: savedPort(receiver), has: sys.onPath, makePrivate });
+  const plan = firewallPlan({ os, receiver, port: sys.savedPort(receiver), has: sys.onPath, makePrivate });
   for (const step of plan.steps) {
     const failed = runStep(step, "castable firewall");
     if (failed) {
       console.error(`${failed} \`castable help\` shows the commands to run by hand.`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
   }
   if (plan.steps.length) console.log("Done. Phones on this network can find the receiver now: no restart needed.");
@@ -126,7 +143,7 @@ async function firewall(args: string[]) {
 
 function help() {
   const receiver = sys.findReceiver();
-  const port = savedPort(receiver);
+  const port = sys.savedPort(receiver);
   const warnings = windowsWarnings(sys.windowsNetworkLines());
   if (warnings.length) {
     console.log(`Found on this ${osName(os)} computer:\n${warnings.map((w) => `  ! ${w}`).join("\n")}\n`);
@@ -173,13 +190,27 @@ async function screens(mode: Mode) {
     console.error("castable needs a terminal for its keyboard screens: run it directly, not piped.");
     process.exit(1);
   }
-  let saved = false;
-  // Ctrl+C is handled by the screens, so the receiver can say goodbye first.
-  const app = render(<App mode={mode} onSaved={() => (saved = true)} />, { exitOnCtrlC: mode === "setup" });
-  await app.waitUntilExit();
-  if (saved) {
-    console.log(" Saved. Run `castable start` when you want phones to find this computer.");
-    console.log(" If phones can't find it, run `castable firewall`.");
+  // `f` and `u` in the live status close the screens; their command runs here, in the plain
+  // terminal (sudo and the yes/no question need it), then firewall goes back to the status.
+  for (let next: Mode | null = mode; next; ) {
+    let saved = false;
+    let after: After | null = null;
+    // Ctrl+C is handled by the screens, so the receiver can say goodbye first.
+    const app = render(<App mode={next} onSaved={() => (saved = true)} onAfter={(a) => (after = a)} />, { exitOnCtrlC: false });
+    await app.waitUntilExit();
+    next = null;
+    if (saved) {
+      console.log(" Saved. Run `castable start` when you want phones to find this computer.");
+      console.log(" If phones can't find it, run `castable firewall`.");
+    }
+    if (after) console.log(""); // the last frame stays on screen: start below it
+    if (after === "firewall") {
+      await firewall([]);
+      await pressEnter("Press Enter to go back to Castable.");
+      next = "start";
+    } else if (after === "uninstall") {
+      await uninstall([]);
+    }
   }
 }
 

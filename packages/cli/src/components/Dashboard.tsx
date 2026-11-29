@@ -25,7 +25,13 @@ function Dashboard({ status, hint }: { status: Status; hint: string }) {
       </Text>
       {!status.now && <Text dimColor>{notFoundHint(thisOs)}</Text>}
       <Text> </Text>
-      <NowPlaying state={status.state} now={status.now} quality={status.quality} position={status.position} />
+      <NowPlaying
+        state={status.state}
+        now={status.now}
+        quality={status.quality}
+        position={status.position}
+        playerClosed={status.playerClosed}
+      />
       <Problem text={status.problem} />
       <Recent lines={status.recent} />
     </Frame>

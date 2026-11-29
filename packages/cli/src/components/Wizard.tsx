@@ -107,13 +107,13 @@ function Installing({ step, state }: { step: Extract<State["step"], { kind: "ins
   );
 }
 
-function Wizard({ state, settingsPath }: { state: State; settingsPath: string }) {
+function Wizard({ state, settingsPath, canCancel = false }: { state: State; settingsPath: string; canCancel?: boolean }) {
   const { step, draft, choices, error } = state;
   const cursorPlayer = step.kind === "player" ? choices[step.cursor] : undefined;
   switch (step.kind) {
     case "name":
       return (
-        <Frame title="What should phones call this computer?" step="1 of 4" hint="Type a name · Enter next · Ctrl+C quit">
+        <Frame title="What should phones call this computer?" step="1 of 4" hint={`Type a name · Enter next · ${canCancel ? "Esc back to status" : "Ctrl+C quit"}`}>
           <Field value={step.value} />
           <Text dimColor>It shows in the cast list on phones, like a TV's name.</Text>
           <Problem text={error} />

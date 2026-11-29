@@ -2,6 +2,9 @@
 // this computer, for this OS. Pure text from a few facts, so it can be tested
 // on any OS; the README's "Phones can't find it" says the same for all of them.
 
+import { firewallPlan, shellLine, windowsAdminLines } from "./firewall.ts";
+import type { PlayerInfo } from "./wizard.ts";
+
 export type Os = "win32" | "darwin" | "linux";
 
 /** This computer's OS; other Unixes get the Linux steps. */
@@ -30,7 +33,9 @@ const COMMANDS = `Usage: ${USAGE}
   castable --version       the version
 
 While \`castable start\` runs: space play/pause · ←→ seek 5 s (shift 1 s) · J / L 10 s · ↑↓ volume ·
-m mute · < > speed · esc back to waiting · n rename · l open the log · r write a report · q quit.`;
+m mute · < > speed · o reopen a closed player (where it was) · esc back to waiting · q quit.
+Every command is a key there too: s setup · p players · h help · f firewall · u uninstall ·
+n rename · l open the log · r write a report.`;
 
 /** The OS name as people know it. */
 export const osName = (os: Os): string => ({ win32: "Windows", darwin: "macOS", linux: "Linux" })[os];
@@ -44,6 +49,13 @@ function portText(port: number | undefined): string {
     return "a new TCP port each run (you chose \"a free one each time\"; pick 49494 in `castable setup` so a port rule keeps working)";
   }
   return `TCP ${port ?? 49494}`;
+}
+
+/** `castable firewall`'s own commands, as shell lines: help shows exactly what it runs. */
+function commands(f: Omit<HelpFacts, "receiver"> & { receiver: string }, has: (p: string) => boolean, indent: string): string {
+  return firewallPlan({ ...f, has, makePrivate: false })
+    .steps.map((s) => indent + shellLine(s))
+    .join("\n");
 }
 
 function windows(f: HelpFacts): string {
@@ -63,8 +75,7 @@ function windows(f: HelpFacts): string {
      "Block" rule beats an "Allow" rule), allows this copy, and offers to set Public networks to
      Private (step 1). By hand, the same in PowerShell as administrator:
 
-       Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule | Remove-NetFirewallRule
-       New-NetFirewallRule -DisplayName "Castable receiver" -Direction Inbound -Action Allow -Profile Private -Program "${program}"
+${windowsAdminLines(program, false).map((l) => `       ${l}`).join("\n")}
 
      Another firewall or antivirus (Norton, McAfee, Kaspersky, ESET...) has its own rules: allow
      castable-receiver there too.`;
@@ -78,8 +89,7 @@ function macos(f: HelpFacts): string {
      castable-receiver may accept incoming connections, choose Allow. Or run \`castable firewall\`
      (it asks for your password), which runs:
 
-       sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "${program}"
-       sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "${program}"
+${commands({ os: "darwin", receiver: program, port: f.port }, () => false, "       ")}
 
      "Block all incoming connections" (Firewall › Options) must be off.
 
@@ -94,12 +104,10 @@ function linux(f: HelpFacts): string {
 does it for ufw or firewalld (it asks for your password); by hand:
 
   ufw (Ubuntu, Mint, Debian):
-    sudo ufw allow 1900/udp
-    sudo ufw allow ${port}/tcp
+${commands({ os: "linux", receiver: "", port: f.port }, (p) => p === "ufw", "    ")}
 
   firewalld (Fedora, RHEL, openSUSE):
-    sudo firewall-cmd --permanent --add-service=ssdp --add-port=${port}/tcp
-    sudo firewall-cmd --reload
+${commands({ os: "linux", receiver: "", port: f.port }, (p) => p === "firewall-cmd", "    ")}
 
   Inside WSL 2 on Windows, phones can't reach Linux: run the Windows build instead.`;
 }
@@ -133,6 +141,17 @@ https://github.com/vincecao/castable-core/issues/new`;
 
 export function helpText(f: HelpFacts): string {
   return `${COMMANDS}\n\n${networkHelp(f)}`;
+}
+
+/** The players list as `castable players` prints it, for the live status's `p` panel. */
+export function playersText(players: PlayerInfo[]): string {
+  const here = players.filter((p) => p.availableHere);
+  const rows = here.map((p) => {
+    const state = p.installed ? "installed" : "not installed";
+    const mark = p.recommended ? " (recommended)" : "";
+    return `  ${p.name.padEnd(10)} ${state.padEnd(14)} ${p.control === "full" ? "full control" : "starts only"}${mark}`;
+  });
+  return `${rows.join("\n")}\n\nChange the player with s (setup).`;
 }
 
 /** One line for the live status screen, pointing at the full help. */

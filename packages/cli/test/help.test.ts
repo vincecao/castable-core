@@ -1,21 +1,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { shellLine, windowsAdminLines } from "../src/firewall.ts";
 import { helpText, networkHelp, notFoundHint, windowsWarnings, type Os } from "../src/help.ts";
 
 test("each OS gets its own firewall steps, with the receiver's real path", () => {
   const win = networkHelp({ os: "win32", receiver: "C:\\Castable\\castable-receiver.exe", port: undefined });
   assert.match(win, /Network profile type: Private/);
-  assert.match(win, /New-NetFirewallRule .* -Program "C:\\Castable\\castable-receiver.exe"/);
+  assert.match(win, /New-NetFirewallRule .* -Program 'C:\\Castable\\castable-receiver.exe'/);
   assert.match(win, /UDP 1900/);
   assert.match(win, /TCP 49494/);
 
-  const mac = networkHelp({ os: "darwin", receiver: "/usr/local/bin/castable-receiver", port: 49494 });
-  assert.match(mac, /socketfilterfw --add "\/usr\/local\/bin\/castable-receiver"/);
+  const mac = networkHelp({ os: "darwin", receiver: "/Users/ann/My Apps/castable-receiver", port: 49494 });
+  assert.match(mac, /sudo \/usr\/libexec\/ApplicationFirewall\/socketfilterfw --add "\/Users\/ann\/My Apps\/castable-receiver"/);
+  assert.match(mac, /--unblockapp/);
   assert.match(mac, /Local Network/);
 
   const linux = networkHelp({ os: "linux", receiver: null, port: 50000 });
   assert.match(linux, /sudo ufw allow 50000\/tcp/);
   assert.match(linux, /--add-service=ssdp --add-port=50000\/tcp/);
+});
+
+test("help shows exactly what `castable firewall` runs, so the two can't drift", () => {
+  const win = networkHelp({ os: "win32", receiver: "C:\\$Apps\\castable-receiver.exe", port: undefined });
+  for (const line of windowsAdminLines("C:\\$Apps\\castable-receiver.exe", false)) assert.ok(win.includes(line), line);
+  assert.ok(!win.includes('"C:\\$Apps'), "a $ in the path is never inside PowerShell double quotes");
+  assert.equal(shellLine({ say: "", program: "sudo", args: ["ufw", "allow", "1900/udp"] }), "sudo ufw allow 1900/udp");
 });
 
 test("a port that changes every run is called out", () => {

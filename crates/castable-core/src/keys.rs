@@ -12,6 +12,7 @@
 //! | `mute` (M) | mute or unmute |
 //! | `slower` / `faster` (< >) | the next speed in [`SPEEDS`] |
 //! | `back` (Esc) | leave the video, back to waiting |
+//! | `reopen` (O) | open the player again after it was closed, where it was |
 //!
 //! The UI builds the same actions itself (it shows them ahead of the view);
 //! this is for screens that only send keys.
@@ -47,6 +48,9 @@ pub enum PlayerKey {
     Slower,
     Faster,
     Back,
+    /// Opens the player again when its window was closed (the cast is kept, so
+    /// it reopens where it was). Does nothing while the player is open.
+    Reopen,
 }
 
 impl PlayerKey {
@@ -72,6 +76,7 @@ impl Renderer {
             K::VolumeDown => return Some(ScreenAction::SetVolume { volume: volume.saturating_sub(VOLUME_STEP) }),
             K::Mute => return Some(ScreenAction::SetMuted { muted: !muted }),
             K::Back => return self.session().cast().map(|_| ScreenAction::Close),
+            K::Reopen => return matches!(self.session().phase(), Phase::Unloaded { .. }).then_some(ScreenAction::Play),
             _ => {}
         }
         let Phase::Loaded { cast, playback } = self.session().phase() else {
@@ -105,7 +110,7 @@ impl Renderer {
             K::JumpForward => seek(SEEK_LONG),
             K::Slower => slower(),
             K::Faster => faster(),
-            K::VolumeUp | K::VolumeDown | K::Mute | K::Back => unreachable!("handled above"),
+            K::VolumeUp | K::VolumeDown | K::Mute | K::Back | K::Reopen => unreachable!("handled above"),
         }
     }
 }
@@ -114,7 +119,7 @@ impl Renderer {
 mod tests {
     use super::*;
     use crate::renderer::Action;
-    use crate::session::{Gen, PlayerEvent, ScreenCommand};
+    use crate::session::{Gen, PlayerCommand, PlayerEvent, ScreenCommand};
 
     fn playing() -> Renderer {
         let mut r = Renderer::new();
@@ -167,6 +172,30 @@ mod tests {
             duration: Some(Duration::ZERO),
         });
         assert_eq!(r.key_action(PlayerKey::SeekForward), Some(ScreenAction::Seek { to: Duration::from_secs(35) }));
+    }
+
+    #[test]
+    fn a_closed_player_reopens_where_it_was() {
+        let mut r = playing();
+        r.on_player(PlayerEvent::Progress { gen: Gen(1), position: Duration::from_secs(42), duration: None });
+        assert_eq!(r.key_action(PlayerKey::Reopen), None, "the player is open");
+        r.on_player(PlayerEvent::Closed { gen: Gen(1) });
+        assert_eq!(r.key_action(PlayerKey::Reopen), Some(ScreenAction::Play));
+        let reply = r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::Play }).unwrap();
+        assert!(matches!(reply.commands.as_slice(), [PlayerCommand::Load { gen: Gen(2), .. }]));
+        let loaded = r.on_player(PlayerEvent::Loaded { gen: Gen(2), duration: Some(Duration::from_secs(60)) });
+        assert_eq!(loaded.commands, vec![PlayerCommand::Seek { to: Duration::from_secs(42) }, PlayerCommand::Play]);
+    }
+
+    #[test]
+    fn a_failed_load_retries_from_the_start() {
+        let mut r = playing();
+        r.on_player(PlayerEvent::Progress { gen: Gen(1), position: Duration::from_secs(42), duration: None });
+        let error = crate::CastError::new(crate::ErrorCode::Network);
+        r.on_player(PlayerEvent::LoadFailed { gen: Gen(1), error });
+        r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::Play }).unwrap();
+        let loaded = r.on_player(PlayerEvent::Loaded { gen: Gen(2), duration: None });
+        assert_eq!(loaded.commands, vec![PlayerCommand::Play]);
     }
 
     #[test]

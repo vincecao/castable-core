@@ -68,9 +68,15 @@ test("refusals and notes show in the list", () => {
   assert.equal(s.problem, "couldn't write a report");
 });
 
-test("a closed player says how to get it back", () => {
-  const s = fold(initialStatus, `{"level":"INFO","message":"player event","event":"closed","gen":1}`);
-  assert.equal(s.recent.at(-1)?.text, "player closed: Play opens it again");
+test("a closed player says how to get it back, until it's open again", () => {
+  let s = lines.reduce(fold, initialStatus);
+  s = fold(s, `{"level":"INFO","message":"player event","event":"closed","gen":1}`);
+  s = fold(s, `{"level":"INFO","message":"transport","from":"PLAYING","to":"STOPPED","gen":1}`);
+  assert.equal(s.recent.at(-1)?.text, "PLAYING → STOPPED");
+  assert.ok(s.recent.some((r) => r.text === "player closed: press o (or space) to open it again where it was"));
+  assert.equal(s.playerClosed, true, "still closed while stopped");
+  s = fold(s, `{"level":"INFO","message":"transport","from":"STOPPED","to":"TRANSITIONING","gen":2}`);
+  assert.equal(s.playerClosed, false, "reopening");
 });
 
 test("helpers", () => {

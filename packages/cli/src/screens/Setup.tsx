@@ -5,12 +5,19 @@ import useKeys from "../hooks/useKeys.ts";
 import * as sys from "../system.ts";
 import { initial, reduce, toToml, type State } from "../wizard.ts";
 
-function Setup({ bin, onDone }: { bin: string; onDone: (start: boolean) => void }) {
+interface Props {
+  bin: string;
+  onDone: (start: boolean) => void;
+  /** Esc on the first step: back to where setup was opened from (the live status). */
+  onCancel?: (() => void) | undefined;
+}
+
+function Setup({ bin, onDone, onCancel }: Props) {
   const path = useRef(sys.settingsPath(bin)).current;
   const [state, dispatch] = useReducer(reduce, undefined, (): State =>
     initial(sys.listPlayers(bin), sys.readSettings(path), sys.defaultName(bin), sys.availableRunners()),
   );
-  useKeys(dispatch, state.step.kind !== "done");
+  useKeys((k) => (onCancel && state.step.kind === "name" && k.type === "back" ? onCancel() : dispatch(k)), state.step.kind !== "done");
   // Install the player the wizard asked for, then ask the receiver for players again.
   const installing = state.step.kind === "install" && state.step.status === "running" ? state.step.command : null;
   useEffect(() => {
@@ -43,7 +50,7 @@ function Setup({ bin, onDone }: { bin: string; onDone: (start: boolean) => void 
     sys.writeSettings(path, toToml(state.draft));
     onDone(state.step.start);
   }, [state.step]);
-  return <Wizard state={state} settingsPath={path} />;
+  return <Wizard state={state} settingsPath={path} canCancel={onCancel !== undefined} />;
 }
 
 export default memo(Setup);

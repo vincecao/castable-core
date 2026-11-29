@@ -98,7 +98,14 @@ castable --version
 ```
 
 While `castable start` runs: space play/pause · ←→ seek 5 s (shift 1 s) · J / L 10 s · ↑↓ volume ·
-m mute · < > speed · esc back to waiting · n rename · l open the log · r write a report · q quit.
+m mute · < > speed · o reopen the player · esc back to waiting · q quit.
+
+Every other command is a key there too, so you never have to leave it: `s` setup (change the
+name, player or port; Esc on the first step comes back), `p` players, `h` help, `f` firewall (then
+Enter to come back), `u` uninstall, `n` rename, `l` open the log, `r` write a report.
+
+Closed the player window by accident? The cast is kept: press `o` (or space) and it opens again
+where it was. A phone's Play does the same.
 
 The receiver also runs on its own, with flags that override the settings:
 `castable-receiver --name "My Mac" --player mpv --port 49494`, or any command with

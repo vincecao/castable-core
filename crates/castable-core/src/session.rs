@@ -533,7 +533,16 @@ impl Phase {
                 let commands = if playback == Playback::Playing { vec![] } else { vec![P::Play] };
                 ok((Phase::Loaded { cast, playback: Playback::Playing }, commands))
             }
-            (Phase::Unloaded { cast, .. }, S::Play) => ok(Phase::load(cast.media, AfterLoad::Play, last_gen)),
+            // After the player was closed (you closed its window), it opens again where it was:
+            // the load seeks there once loaded, as for a seek sent while loading.
+            (Phase::Unloaded { cast, why }, S::Play) => {
+                let resume = (why == Unloaded::PlayerClosed && !cast.media.is_live()).then_some(cast.position);
+                let (mut phase, commands) = Phase::load(cast.media, AfterLoad::Play, last_gen);
+                if let (Phase::Loading { cast, .. }, Some(at)) = (&mut phase, resume) {
+                    cast.position = at;
+                }
+                ok((phase, commands))
+            }
 
             // Pause
             (Phase::Loading { cast, .. }, S::Pause) => ok((Phase::Loading { cast, then: AfterLoad::Hold }, vec![])),

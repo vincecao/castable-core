@@ -129,7 +129,8 @@ stopped: the position stays). A newer timer, or `minutes: null`, replaces it.
 
 **Player keys** (`keys.rs`): one table for every screen. `PlayerKey` names a key (`play-pause`,
 `seek-back` 5 s, `step-back` 1 s, `jump-back` 10 s and their `-forward`s, `volume-up`/`-down` ±5,
-`mute`, `slower`/`faster` through `SPEEDS`, `back`), and `Renderer::key_action` turns it into a
+`mute`, `slower`/`faster` through `SPEEDS`, `back`, `reopen`: Play, only while `Unloaded`, for a
+player whose window was closed), and `Renderer::key_action` turns it into a
 `ScreenAction` for what is shown now (nothing when it can't apply: a seek on live media, the
 slowest speed). The apps' UI builds the same actions itself, from the same numbers, because it shows
 them ahead of the view; screens that only send keys use `Handle::key`. The CLI's status screen
@@ -156,7 +157,9 @@ Checked first in TLA+ (`models/cast-session/`), then against the Rust code by an
 Also by design: a **seek while loading** is stored in `cast.position` and applied as `[Seek, Play]`
 once loaded; a **live stream** refuses Seek with `SeekModeNotSupported`; a **mid-play load failure**
 and the **end of a video** both send `Stop`, so whatever was in flight the player ends up still; a
-**closed player** moves to `Unloaded`, where Play loads the video again; a **screen press** carries
+**closed player** moves to `Unloaded`, where Play loads the video again and, for on-demand media,
+seeks back to where it was (the cast's `position`, kept through `Unloaded`; a failed load retries
+from the start, live media from now); a **screen press** carries
 the `gen` of the view it was made on (views carry `gen`), and a stale one is dropped.
 
 These last three were found by the end-to-end model (§11).
@@ -353,7 +356,13 @@ It has two screens, each a pure reducer with an Ink view:
   network, permissions, disk, another install running, unknown package), and `i` tries again. Writes `config.toml`.
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
   (`ready`, `transport`, `player command`, `player event`, `control refused`) into a status view.
-  Keys: `q` stop, `l` open the log file (its path comes in the `ready` line), `r` write a report
+  Keys: `q` stop, `o` reopen a closed player (`reopen` on `--control stdin`; the panel shows
+  "player closed · press o" while `playerClosed`, until the transport leaves `STOPPED`), `s` setup
+  (the receiver stops first, so the port is free; Esc on the wizard's first step comes back), `p`
+  players and `h` help (panels over the status, the receiver keeps running; Esc closes them),
+  `f` firewall and `u` uninstall (the receiver stops and the screens close, `cli.tsx` runs the
+  command in the plain terminal, since sudo and the yes/no question need it; after `f`, Enter comes
+  back to the status), `l` open the log file (its path comes in the `ready` line), `r` write a report
   next to it and open it, `n` rename (type, Enter saves, Esc cancels; sent as `rename NAME` on
   `--control stdin`); keys and the hint line come from one table. Until something plays, a dim
   line says what to check if phones don't see it (`notFoundHint`) and points at `castable help`. The "now playing" panel

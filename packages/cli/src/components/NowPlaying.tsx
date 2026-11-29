@@ -12,6 +12,7 @@ interface Props {
   now: Source | null;
   quality: Quality | null;
   position: Position | null;
+  playerClosed: boolean;
 }
 
 const sourceLine = (now: Source) =>
@@ -19,7 +20,7 @@ const sourceLine = (now: Source) =>
 
 const fromLine = (from: NonNullable<Source["from"]>) => [from.app, from.ip].filter(Boolean).join(" · ");
 
-function NowPlaying({ state, now, quality, position }: Props) {
+function NowPlaying({ state, now, quality, position, playerClosed }: Props) {
   const { word, color } = STATE_WORDS[state];
   return (
     <Box flexDirection="column">
@@ -31,6 +32,11 @@ function NowPlaying({ state, now, quality, position }: Props) {
       </Box>
       {now && (
         <Box flexDirection="column" marginTop={1}>
+          {playerClosed && (
+            <Row label="player">
+              <Text color="yellow">closed · press o to open it again where it was</Text>
+            </Row>
+          )}
           <Row label="source">{sourceLine(now)}</Row>
           {now.from && <Row label="from">{fromLine(now.from)}</Row>}
           <Row label="quality">{quality?.summary || "waiting for the player…"}</Row>
