@@ -5,14 +5,29 @@
 //   castable start      run the receiver with a live status screen
 //   castable players    list the players this computer has
 //   castable report     write a report to attach to an issue
+//   castable help       the commands, and what to check when phones can't find this computer
 //   castable --version  the version
 
 import { execFileSync } from "node:child_process";
 import { render } from "ink";
+import { helpText, osName, thisOs as os, USAGE, windowsWarnings } from "./help.ts";
 import App, { type Mode } from "./screens/App.tsx";
 import * as sys from "./system.ts";
 
-const USAGE = "castable [setup | start | players | report [FILE] | --version]";
+function help() {
+  const receiver = sys.findReceiver();
+  let port: number | undefined;
+  try {
+    port = receiver ? sys.readSettings(sys.settingsPath(receiver)).port : undefined;
+  } catch {
+    port = undefined;
+  }
+  const warnings = windowsWarnings(sys.windowsNetworkLines());
+  if (warnings.length) {
+    console.log(`Found on this ${osName(os)} computer:\n${warnings.map((w) => `  ! ${w}`).join("\n")}\n`);
+  }
+  console.log(helpText({ os, receiver, port }));
+}
 
 /** The built receiver, or a message and exit. */
 function requireReceiver(): string {
@@ -34,6 +49,9 @@ const COMMANDS: Record<string, (args: string[]) => Promise<void> | void> = {
     console.log("Check it, then attach it to an issue: https://github.com/vincecao/castable-core/issues/new");
   },
   "--version": () => console.log(`castable ${sys.version}`),
+  help,
+  "--help": help,
+  "-h": help,
   setup: () => screens("setup"),
   start: () => screens("start"),
   "": () => {
@@ -59,6 +77,6 @@ const [command = "", ...args] = process.argv.slice(2);
 const run = COMMANDS[command];
 if (run) await run(args);
 else {
-  console.log(USAGE);
-  process.exit(command === "help" || command === "--help" ? 0 : 1);
+  console.error(`Unknown command: ${command}\n${USAGE}\nRun \`castable help\` for what each one does.`);
+  process.exit(1);
 }

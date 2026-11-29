@@ -266,3 +266,28 @@ export function stopReceiver(child: ChildProcess): void {
   const force = setTimeout(() => child.kill(process.platform === "win32" ? undefined : "SIGINT"), 3000);
   child.once("exit", () => clearTimeout(force));
 }
+
+/**
+ * Windows only: the network profiles and castable-receiver's firewall rules,
+ * as lines for `windowsWarnings` (help.ts). Empty when PowerShell can't tell.
+ */
+export function windowsNetworkLines(): string[] {
+  if (process.platform !== "win32") return [];
+  const script = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    'Get-NetConnectionProfile | ForEach-Object { "profile $($_.InterfaceAlias)=$($_.NetworkCategory)" }',
+    "Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule |",
+    '  ForEach-Object { "rule $($_.Action) $($_.Enabled) $($_.Profile)" }',
+  ].join("\n");
+  try {
+    const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      timeout: 20_000,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    return out.split(/\r?\n/).filter(Boolean);
+  } catch {
+    return [];
+  }
+}

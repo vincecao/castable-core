@@ -188,6 +188,15 @@ sequenceDiagram
   Actor-->>Phone: NOTIFY LastChange (TransportState=PLAYING)
 ```
 
+**Discovery on every network** (`ssdp.rs`): the SSDP socket joins 239.255.255.250 on each of the
+computer's IPv4 addresses (`lan_ipv4s`: not loopback, not link-local), not only the OS's default
+one, and sends each alive/byebye out of each network with that network's address in `LOCATION`. A
+VPN or a virtual adapter (Hyper-V, WSL, Docker, VirtualBox) is often the default, and Windows joins
+"any" only there, so phones on the Wi-Fi never heard the receiver. It rescans every 30 s and
+announces again when a network comes or goes. A search is answered with the address the OS would
+use to reach that phone (`local_ip_for`). What phones need open: UDP 1900 in, and the HTTP port in;
+`castable help` lists the firewall and network steps for each OS (`packages/cli/src/help.ts`).
+
 **The actor** (`actor.rs`) is the only owner of the `Session`. HTTP handlers and the player send it
 messages over channels; it applies them in order, so there are no locks and no races on state.
 
@@ -308,6 +317,12 @@ and publishes a GitHub release, on a `v*` tag or when `bump.yml` calls it: Actio
 (patch, minor or major) bumps every version with `scripts/bump-version.mjs`, commits, tags, then
 releases.
 
+`castable help` (also `--help`, `-h`) prints the commands and what to check when phones can't find
+the computer, for this OS (`help.ts`, pure text from the OS, the receiver's path and the saved
+port, so the firewall commands name the real program and port). On Windows it first asks PowerShell
+for the network profiles and castable-receiver's firewall rules and warns about a Public network or
+an enabled Block rule. The README's "Phones can't find it" says the same for every OS.
+
 It has two screens, each a pure reducer with an Ink view:
 
 - **Setup wizard** (`wizard.ts`): `Step = name | player | install | port | review | done`. Arrow
@@ -323,7 +338,8 @@ It has two screens, each a pure reducer with an Ink view:
   (`ready`, `transport`, `player command`, `player event`, `control refused`) into a status view.
   Keys: `q` stop, `l` open the log file (its path comes in the `ready` line), `r` write a report
   next to it and open it, `n` rename (type, Enter saves, Esc cancels; sent as `rename NAME` on
-  `--control stdin`); keys and the hint line come from one table. The "now playing" panel
+  `--control stdin`); keys and the hint line come from one table. Until something plays, a dim
+  line says what to check if phones don't see it (`notFoundHint`) and points at `castable help`. The "now playing" panel
   shows the title, source (host, format, live), sender (app, IP), quality (`media info` summary),
   hardware decoder and position; recent lines are timestamped. Components follow the codebase's
   React pattern: one per file, `function` + `export default memo(...)`.

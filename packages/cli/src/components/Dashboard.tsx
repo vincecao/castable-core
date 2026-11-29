@@ -1,5 +1,6 @@
 // The live status screen: a Status, drawn.
 import { controlText } from "../control.ts";
+import { notFoundHint, thisOs } from "../help.ts";
 import { Text } from "ink";
 import { memo } from "react";
 import type { Status } from "../status.ts";
@@ -22,6 +23,7 @@ function Dashboard({ status, hint }: { status: Status; hint: string }) {
       <Text dimColor>
         {ready.control === "none" ? "no player, log only" : `player ${ready.player} (${controlText(ready.control)})`} · {ready.url}
       </Text>
+      {!status.now && <Text dimColor>{notFoundHint(thisOs)}</Text>}
       <Text> </Text>
       <NowPlaying state={status.state} now={status.now} quality={status.quality} position={status.position} />
       <Problem text={status.problem} />

@@ -138,7 +138,8 @@ fn flags() -> Flags {
                 other => fail(bad_arg(format!("--control takes stdin, not {other}"))),
             },
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{USAGE}\n\nPhones find it on UDP 1900 and play through the TCP port (49494 unless --port).");
+                println!("If they can't find it, run `castable help` for the firewall and network steps on this OS.");
                 std::process::exit(0);
             }
             other => fail(bad_arg(format!("unknown argument {other}\n{USAGE}"))),

@@ -28,8 +28,19 @@ xattr -d com.apple.quarantine castable castable-receiver  # macOS only: the buil
 ```
 
 To type just `castable` from any folder, move both programs onto your `PATH` and keep them
-together: `sudo mv castable castable-receiver /usr/local/bin/`. On Windows, run `castable.exe`.
-Nothing else is needed: no Rust, Node or pnpm.
+together: `sudo mv castable castable-receiver /usr/local/bin/`. Nothing else is needed: no Rust,
+Node or pnpm.
+
+On Windows, unzip the archive, open the folder, and run `castable.exe` from PowerShell or Command
+Prompt (`.\castable.exe`). Keep `castable.exe` and `castable-receiver.exe` together, in a folder
+you'll keep (a new folder is a new program to the firewall). If SmartScreen says "Windows protected
+your PC", choose More info › Run anyway: the builds aren't signed yet.
+
+**The first start asks for network access. Allow it, or phones won't find the computer:** on
+Windows, tick "Private networks" and choose Allow (and make sure your Wi-Fi is set to Private); on
+macOS, choose Allow for incoming connections and, if asked, let your terminal app find devices on
+the local network. Linux asks nothing, but a firewall (ufw, firewalld) blocks phones until you
+allow them. Details are in [Phones can't find it](#phones-cant-find-it).
 
 If it doesn't start:
 
@@ -79,6 +90,7 @@ castable setup           # change name, player or port
 castable start           # live status: what's playing, from which phone, quality, position
 castable players         # which players this computer has
 castable report          # write a report to attach to an issue
+castable help            # the commands, and what to check when phones can't find this computer
 castable --version
 ```
 
@@ -92,6 +104,64 @@ The receiver also runs on its own, with flags that override the settings:
 Settings live in `config.toml` in Castable's folder: `~/.config/castable` on macOS and Linux,
 `%APPDATA%\castable` on Windows. Titles and subtitles use a font that also covers Chinese, Japanese
 and Korean; set `font = "Songti SC"` there to pick another, or `font = ""` for the player's own.
+
+## Phones can't find it
+
+A phone finds the receiver by asking the network "who's there?" (SSDP, UDP port 1900), then plays
+through the receiver's TCP port (49494 unless you chose another). Both must reach the computer.
+`castable help` prints the steps below for your OS, with your receiver's real path and port; on
+Windows it also warns when the network is Public or a firewall rule blocks Castable.
+
+**First, on every computer:**
+
+- Phone and computer on the same network: not a guest network, and the phone's VPN off. Their
+  addresses usually share the first three numbers (192.168.1.20 and 192.168.1.35).
+- iPhone: the cast app needs Local Network access (Settings › Privacy & Security › Local Network).
+- Some routers keep devices apart ("AP isolation", "client isolation"): turn it off in the
+  router's settings, or try another network. A VPN on the computer can get in the way too.
+- To tell which part is blocked, open the address `castable start` shows (`http://…/desc.xml`) in
+  the phone's browser. If it loads, the phone reaches the computer and only discovery (UDP 1900) is
+  blocked. If it doesn't, a firewall or the network is in the way.
+
+**Windows.** Two settings block phones most often:
+
+1. The network is Public, and Windows hides the computer on public networks. Settings › Network &
+   internet › Wi-Fi (or Ethernet) › your network › Network profile type: **Private**.
+2. Windows Defender Firewall blocks `castable-receiver.exe`. Windows asks the first time it
+   starts: tick Private networks, Allow. If you chose Cancel, missed the prompt, or moved or updated
+   Castable, open PowerShell **as administrator** and run (use your folder in the second line):
+
+   ```powershell
+   Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule | Remove-NetFirewallRule
+   New-NetFirewallRule -DisplayName "Castable receiver" -Direction Inbound -Action Allow -Profile Private -Program "C:\path\to\castable-receiver.exe"
+   ```
+
+   The first line removes old rules for Castable (a Block rule wins over an Allow rule); the second
+   allows this copy. Another firewall or antivirus (Norton, McAfee, Kaspersky, ESET…) needs
+   Castable allowed in its own settings too.
+
+**macOS.**
+
+1. Firewall (System Settings › Network › Firewall): when asked whether `castable-receiver` may
+   accept incoming connections, choose Allow. To allow it by hand:
+   `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "$(which castable-receiver)"`, then
+   the same with `--unblockapp` (outside your `PATH`, give the file's full path instead). "Block all incoming connections" (Firewall › Options) must be off.
+2. Local Network (macOS 15 and later): when asked whether your terminal app (Terminal, iTerm,
+   VS Code…) may find devices on your local network, choose Allow. To change it later: System
+   Settings › Privacy & Security › Local Network, then quit and reopen the terminal app.
+
+**Linux.** Allow UDP 1900 and the receiver's port if a firewall is on:
+
+```sh
+sudo ufw allow 1900/udp && sudo ufw allow 49494/tcp                                   # ufw (Ubuntu, Mint, Debian)
+sudo firewall-cmd --permanent --add-service=ssdp --add-port=49494/tcp && sudo firewall-cmd --reload   # firewalld (Fedora, RHEL)
+```
+
+Port rules need a fixed port: keep 49494 (or your own) in `castable setup`, not "a free one each
+time". Inside WSL 2 on Windows, phones can't reach Linux: run the Windows build instead.
+
+Castable listens on every network the computer has (Wi-Fi, Ethernet, VPN and virtual adapters such
+as Hyper-V, WSL or Docker), so a virtual adapter doesn't hide it from the Wi-Fi.
 
 ## Players
 
