@@ -8,8 +8,9 @@ import { dirname, join, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { WIN_RULES } from "./firewall.ts";
-import type { Paths } from "./uninstall.ts";
-import { RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
+import type { Paths } from "./cleanup.ts";
+import { LEDGER_FILE, parseLedger, withInstalled, without, type Installed } from "./players.ts";
+import { patchToml, RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
 
 // Set by build-bin.ts when the CLI is compiled into one executable; unset under tsx.
 declare const CASTABLE_STANDALONE: boolean | undefined;
@@ -99,9 +100,16 @@ export interface Install {
  * closed and winget is told to accept its agreements. brew neither updates
  * itself nor upgrades other packages first, so it installs only what's asked.
  */
-export function installPlayer(command: string, onLine: (line: string) => void): Install {
+/**
+ * Runs a package manager command (brew or winget, never through a shell),
+ * streaming its output lines: a player's install, or its removal.
+ */
+export function runPackage(command: string, onLine: (line: string) => void): Install {
   const [program = "", ...args] = command.split(/\s+/);
-  if (program === "winget") args.push("--accept-package-agreements", "--accept-source-agreements");
+  if (program === "winget") {
+    // Never stop to ask: there is no one to answer under the screens.
+    args.push(...(args[0] === "install" ? ["--accept-package-agreements"] : []), "--accept-source-agreements");
+  }
   let child: ChildProcess | null = null;
   const done = new Promise<InstallResult>((resolve) => {
     let settled = false;
@@ -380,4 +388,41 @@ export function removeAfterExit(programs: string[], folder: string | null): void
     windowsHide: true,
     windowsVerbatimArguments: true,
   }).unref();
+}
+
+/** Installs a player: the one install path for setup's `i` and `castable players install`. */
+export const installPlayer = runPackage;
+
+/** Castable's own folder (settings, logs, the ledger), from the receiver. */
+export function castableDir(bin: string): string {
+  return receiverPaths(bin)?.configDir ?? dirname(settingsPath(bin));
+}
+
+const ledgerPath = (bin: string) => join(castableDir(bin), LEDGER_FILE);
+
+/** The players Castable installed on this computer. */
+export function readLedger(bin: string): Installed[] {
+  try {
+    return parseLedger(readFileSync(ledgerPath(bin), "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+export function writeLedger(bin: string, ledger: Installed[]): void {
+  const path = ledgerPath(bin);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(ledger, null, 2)}\n`);
+}
+
+/** Records that Castable installed `name` with `install`, so `players -D` and reset can take it back. */
+export const recordInstalled = (bin: string, name: string, install: string): void =>
+  writeLedger(bin, withInstalled(readLedger(bin), { name, install, at: new Date().toISOString() }));
+
+export const forgetInstalled = (bin: string, name: string): void => writeLedger(bin, without(readLedger(bin), name));
+
+/** Sets some settings, keeping every other line of config.toml (comments, font...). */
+export function updateSettings(bin: string, patch: Partial<Settings>): void {
+  const path = settingsPath(bin);
+  writeSettings(path, patchToml(existsSync(path) ? readFileSync(path, "utf8") : null, patch));
 }

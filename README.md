@@ -86,23 +86,27 @@ Linux, run the command shown, then `castable setup` again.
 ## Everyday use
 
 ```sh
-castable                 # start (or set up, the first time)
-castable setup           # change name, player or port
-castable start           # live status: what's playing, from which phone, quality, position
-castable players         # which players this computer has
-castable report          # write a report to attach to an issue
-castable firewall        # let phones through this computer's firewall (asks for permission)
-castable uninstall       # remove Castable: firewall rules, settings, logs and the programs
-castable help            # the commands, and what to check when phones can't find this computer
-castable --version
+castable                       # start (or set up, the first time)
+castable start                 # live status: what's playing, from which phone, quality, position
+castable setup                 # the quick wizard: name, player (install and switch), port
+castable players               # the players here, the one in use, the ones Castable installed
+castable players install mpv   # install a player (brew or winget) and switch to it
+castable players use vlc       # switch to an installed player
+castable firewall              # let phones through this computer's firewall (asks for permission)
+castable reset                 # start over: settings, logs, temp files, players Castable installed
+castable uninstall             # everything, including the firewall rules and the programs
+castable report                # write a report to attach to an issue
+castable help                  # the commands, and what to check when phones can't find this computer
+castable version
 ```
 
 While `castable start` runs: space play/pause · ←→ seek 5 s (shift 1 s) · J / L 10 s · ↑↓ volume ·
 m mute · < > speed · o reopen the player · esc back to waiting · q quit.
 
 Every other command is a key there too, so you never have to leave it: `s` setup (change the
-name, player or port; Esc on the first step comes back), `p` players, `h` help, `f` firewall (then
-Enter to come back), `u` uninstall, `n` rename, `l` open the log, `r` write a report.
+name, player or port; Esc on the first step comes back), `p` players (then `s` to install or switch),
+`h` help, `f` firewall (then Enter to come back), `x` reset, `u` uninstall, `n` rename, `l` open the
+log, `r` write a report.
 
 Closed the player window by accident? The cast is kept: press `o` (or space) and it opens again
 where it was. A phone's Play does the same.
@@ -179,26 +183,24 @@ time". Inside WSL 2 on Windows, phones can't reach Linux: run the Windows build 
 Castable listens on every network the computer has (Wi-Fi, Ethernet, VPN and virtual adapters such
 as Hyper-V, WSL or Docker), so a virtual adapter doesn't hide it from the Wi-Fi.
 
-## Uninstall
+## Undo, reset, uninstall
 
-```sh
-castable uninstall
-```
+Each command that changes your computer has a reverse, `-D`, and the bigger clean-ups are made of
+them. Each one lists what it will do and asks first (`--yes` skips the question):
 
-It lists what it will remove and asks first (`--yes` skips the question):
+| Command | Does | Reverse |
+| --- | --- | --- |
+| `castable firewall` | allows Castable through the firewall | `castable firewall -D` removes those rules (Windows: every rule for `castable-receiver.exe`, one permission prompt; macOS: the firewall entry; Linux: the ufw / firewalld rules for UDP 1900 and the port, so another app that needs UDP 1900 has to allow it again) |
+| `castable players install NAME` | installs a player with brew or winget and switches to it; setup's `i` does the same | `castable players -D [NAME]` uninstalls players Castable installed (all, or NAME), and switches away from one in use |
+| `castable reset` | `players -D`, then deletes Castable's folder (`~/.config/castable`, or `%APPDATA%\castable`: settings, your `players.toml`, logs, reports) and leftover player sockets in the temp folder | run `castable` to set up again |
+| `castable uninstall` | `firewall -D`, `reset`, then `castable` and `castable-receiver` and the unpacked release folder (on Windows a moment after the command ends; in `/usr/local/bin` it asks for your password) | download it again |
 
-- the firewall rules: every Windows Firewall rule for `castable-receiver.exe` (one permission
-  prompt), the macOS firewall entry, or the ufw / firewalld rules for UDP 1900 and the port
-  (another app that needs UDP 1900 then has to allow it again);
-- Castable's folder (`~/.config/castable`, or `%APPDATA%\castable`): settings, your
-  `players.toml`, logs and reports, plus leftover player sockets in the temp folder;
-- `castable` and `castable-receiver`, and the unpacked release folder with its README and LICENSE.
-  On Windows they're deleted a moment after the command ends; in `/usr/local/bin` it asks for your
-  password.
-
-It leaves the players you installed (mpv, IINA, VLC), the downloaded archive, reports you saved
-elsewhere, and network settings you changed (a network set to Private stays Private). Quit
-`castable start` first. From a clone, the programs stay: delete the clone yourself.
+Castable keeps a list of the players it installed (`installed-players.json` in its folder), so it
+only ever removes those: players you installed yourself stay. A player it can't remove (the
+removal failed) stays on that list, so `castable players -D` can try again. Nothing removes the
+downloaded archive, reports you saved elsewhere, or network settings you changed (a network set to
+Private stays Private). Quit `castable start` first. From a clone, the programs stay: delete the
+clone yourself.
 
 ## Players
 

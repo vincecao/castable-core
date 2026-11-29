@@ -1,0 +1,118 @@
+// castable reset [--yes]       players -D (what Castable installed) + settings, logs, temp files
+// castable uninstall [--yes]   firewall -D + reset + the programs and their release folder
+//
+// Both are compositions of the other commands' primitives: removeInstalled
+// (players), removeSteps/runSteps (firewall), and the plans in ../cleanup.ts.
+
+import { existsSync } from "node:fs";
+import { resetPlan, uninstallPlan, type ResetFacts, type ResetPlan } from "../cleanup.ts";
+import { thisOs as os } from "../help.ts";
+import * as sys from "../system.ts";
+import { runSteps } from "./firewall.ts";
+import { confirm, lower, receiver, report, type Run } from "./io.ts";
+import { parseFlags } from "./meta.ts";
+import { removeInstalled } from "./players.ts";
+
+/** What reset and uninstall need to know, or null (and why) when the receiver can't say. */
+function facts(bin: string): ResetFacts | null {
+  const paths = sys.receiverPaths(bin);
+  if (!paths) {
+    console.error(
+      `${bin} is older than this castable and can't say where Castable keeps its files, so nothing was removed. ` +
+        (sys.standalone
+          ? "Download the release again, keep both files together, and run its castable again."
+          : "Rebuild it (`cargo build --release -p castable-players --bin castable-receiver`), or unset $CASTABLE_RECEIVER, then try again."),
+    );
+    return null;
+  }
+  return { os, paths, installed: sys.readLedger(bin), exists: existsSync, list: sys.listDir, mine: sys.ownedByMe };
+}
+
+function showReset(plan: ResetPlan) {
+  for (const p of plan.players) console.log(`  · uninstall ${p.name}${p.command ? ` (${p.command})` : " (by hand)"}`);
+  for (const path of plan.remove) console.log(`  · delete ${path}`);
+}
+
+/**
+ * Runs a reset plan: players first (their ledger is in the folder deleted
+ * next). A player that couldn't be removed is written back to a fresh ledger,
+ * so `castable players -D` can still take it back later. The problems.
+ */
+async function runReset(bin: string, plan: ResetPlan): Promise<string[]> {
+  const problems = await removeInstalled(bin, plan.players);
+  const left = sys.readLedger(bin);
+  for (const path of plan.remove) {
+    const failed = sys.removePath(path);
+    if (failed) problems.push(`${path}: ${failed}`);
+  }
+  if (left.length) {
+    sys.writeLedger(bin, left);
+    problems.push(`kept the record of ${left.map((e) => e.name).join(", ")}: \`castable players -D\` tries again`);
+  }
+  return problems;
+}
+
+export const reset: Run = async (args) => {
+  const bin = receiver();
+  const f = parseFlags(args);
+  const known = bin && facts(bin);
+  if (!bin || !known) return 1;
+  const plan = resetPlan(known);
+  if (!plan.players.length && !plan.remove.length) {
+    console.log("Nothing to reset: Castable has no settings, logs or players here.");
+    return 0;
+  }
+  console.log("castable reset will:");
+  showReset(plan);
+  for (const note of plan.notes) console.log(`  note: ${note}`);
+  if (!(await confirm(f.yes))) {
+    console.log("Nothing changed.");
+    return 0;
+  }
+  return report(await runReset(bin, plan), "Reset. Run `castable` to set up again.");
+};
+
+export const uninstall: Run = async (args) => {
+  const bin = receiver();
+  const f = parseFlags(args);
+  const known = bin && facts(bin);
+  if (!bin || !known) return 1;
+  const plan = uninstallPlan({
+    ...known,
+    receiver: bin,
+    cli: sys.standalone ? process.execPath : null,
+    port: sys.savedPort(bin),
+    has: sys.onPath,
+  });
+  console.log("castable uninstall will:");
+  for (const step of plan.firewall) console.log(`  · ${lower(step.say)}`);
+  showReset(plan.reset);
+  for (const path of [...plan.extras, ...plan.programs]) console.log(`  · delete ${path}`);
+  if (plan.folder) console.log(`  · delete ${plan.folder} once it's empty`);
+  // Before the question: a note can change the answer (Linux rules are by port, so another app loses UDP 1900 too).
+  for (const note of [...plan.reset.notes, ...plan.notes]) console.log(`  note: ${note}`);
+  if (!(await confirm(f.yes))) {
+    console.log("Nothing changed.");
+    return 0;
+  }
+  const problems = [...runSteps(plan.firewall, "castable uninstall"), ...(await runReset(bin, plan.reset))];
+  for (const path of plan.extras) {
+    const failed = sys.removePath(path);
+    if (failed) problems.push(`${path}: ${failed}`);
+  }
+  if (os === "win32" && plan.programs.length) {
+    sys.removeAfterExit(plan.programs, plan.folder);
+  } else {
+    for (const path of plan.programs) {
+      const failed = sys.removePath(path, true);
+      if (failed) problems.push(`${path}: ${failed}`);
+    }
+    if (plan.folder) sys.removeIfEmpty(plan.folder);
+  }
+  return report(
+    problems,
+    os === "win32" && plan.programs.length
+      ? "Castable is uninstalled. Its programs are deleted a moment after this window's command ends."
+      : "Castable is uninstalled.",
+  );
+};

@@ -304,6 +304,7 @@ the CLI act alike for the people using them:
 | Settings (`name`, `player`, `port`, `log`) | `config.toml` in the config folder; flags override |
 | Install id | `device-id` in the config folder |
 | User players | `players.toml` in the config folder |
+| Players Castable installed | `installed-players.json` in the config folder (name, the install command, when): the CLI's ledger, so it only ever removes what it installed |
 | Config folder | `%APPDATA%\castable` on Windows, else `$XDG_CONFIG_HOME/castable` or `~/.config/castable` |
 | Overrides | `$CASTABLE_CONFIG`, `$CASTABLE_PLAYERS` |
 
@@ -326,22 +327,48 @@ port, so the firewall commands name the real program and port). On Windows it fi
 for the network profiles and castable-receiver's firewall rules and warns about a Public network or
 an enabled Block rule. The README's "Phones can't find it" says the same for every OS.
 
-`castable firewall` runs those firewall steps for this OS (`firewall.ts` plans them, `cli.tsx`
-runs them): on Windows one elevated PowerShell (a UAC prompt via `Start-Process -Verb RunAs`, the
-script passed as `-EncodedCommand`) removes every rule for `castable-receiver.exe` and allows this
-copy on private networks, and, when asked (a prompt, or `--private`), sets Public networks to
-Private; on macOS `sudo socketfilterfw --add/--unblockapp`; on Linux `sudo ufw allow` or
-`firewall-cmd --add-service=ssdp --add-port`. Exit 2 from the Windows step means the prompt was
-declined.
+**The command interface** (`packages/cli/src/commands/`): `meta.ts` is the table of every command
+(name, args, summary, its `-D` reverse, its live-status key and how the status reaches it:
+`screen`, `panel` or `terminal`). The usage line, `castable help`, the dispatcher and the status
+keys are all derived from it, so they can't disagree. `index.ts` maps each name to its runner, one
+module each, and every runner returns an exit code instead of exiting, so the status can run one
+and come back. Flags are parsed once (`parseFlags`: `-D`/`--delete`, `--yes`, `--private`). The
+runners are thin: they gather facts, call a pure planner, show the plan, ask, and run it.
 
-`castable uninstall` (`uninstall.ts`) plans from `castable-receiver --print-paths` (the config
-folder, settings and players files, log folder and the temp folders mpv's sockets go in), shows the
-plan and asks (`--yes` skips). It undoes the firewall (`undoFirewallPlan`), deletes the config folder
-only when it is named `castable`, settings or players files set outside it, this user's
-`castable-<12 hex>` socket folders, then the released programs, the release folder's README and
-LICENSE, and the folder once empty. Programs retry with sudo when their folder isn't writable;
-nothing else does. Windows can't delete a running `.exe`, so a detached `cmd` deletes them after
-`castable` exits. From a clone it deletes no programs.
+| Command | Primitive (pure) | Reverse | Built from |
+| --- | --- | --- | --- |
+| `firewall [--private]` | `firewallPlan` (`firewall.ts`) | `-D`: `undoFirewallPlan` | |
+| `players [install NAME \| use NAME]` | `installPlan`, `playersText` (`players.ts`), `patchToml` | `-D [NAME]`: `removeCommand` over the ledger | |
+| `reset` | `resetPlan` (`cleanup.ts`) | | `players -D` (`removeInstalled`) + deletes |
+| `uninstall` | `uninstallPlan` (`cleanup.ts`) | | `firewall -D` + `reset` + the programs |
+| `setup` | the wizard (`wizard.ts`) | | `sys.installPlayer` + `recordInstalled` + `updateSettings`, as `players install`/`use` |
+
+- **firewall**: on Windows one elevated PowerShell (a UAC prompt via `Start-Process -Verb RunAs`,
+  the script passed as `-EncodedCommand`) removes every rule for `castable-receiver.exe` and allows
+  this copy on private networks, and, when asked (a prompt, or `--private`), sets Public networks to
+  Private; on macOS `sudo socketfilterfw --add/--unblockapp`; on Linux `sudo ufw allow` or
+  `firewall-cmd --add-service=ssdp --add-port`. `-D` takes them out (`--remove`, `ufw delete`,
+  `--remove-service`). Exit 2 from the Windows step means the prompt was declined. `castable help`
+  prints these same steps (`shellLine`), never a copy.
+- **players**: `install` runs the player's `install` from players.toml only when it is brew or
+  winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the
+  ledger, then switches to it; anything else is shown as what to run by hand. `use` sets `player`
+  with `patchToml`, which changes only the keys given and keeps every other line (comments, `font`,
+  tables). `-D` removes only ledger entries, with the matching command (`brew uninstall [--cask]`,
+  `winget uninstall --id … --exact`), forgets them, and switches a player in use to the best one left
+  (`fallbackPlayer`).
+- **reset** plans from `castable-receiver --print-paths` (the config folder, settings and players
+  files, log folder and the temp folders mpv's sockets go in): the ledger's players first (it lives
+  in the folder deleted next), then the config folder (only when it is named `castable`), settings or
+  players files set outside it, and this user's `castable-<12 hex>` socket folders. A player whose
+  removal failed is written back to a fresh ledger, so `players -D` can retry.
+- **uninstall** adds the firewall undo before, and after: the released programs, the release
+  folder's README and LICENSE, and the folder once empty. Programs retry with sudo when their folder
+  isn't writable; nothing else does. Windows can't delete a running `.exe`, so a detached `cmd`
+  deletes them after `castable` exits. From a clone it deletes no programs.
+
+Each shows its plan, with its notes, and asks (`--yes` skips; no terminal means no). A receiver too
+old for `--print-paths` stops reset and uninstall with a message, removing nothing.
 
 It has two screens, each a pure reducer with an Ink view:
 
@@ -353,16 +380,19 @@ It has two screens, each a pure reducer with an Ink view:
   exits (on exit, not on its pipes closing). Esc stops it; the screen shows elapsed time, a note
   after a minute without output, and a warning when it builds from source. A failed install keeps
   the installer's last lines, says how it ended and the likely cause (`installFailure`: cancelled,
-  network, permissions, disk, another install running, unknown package), and `i` tries again. Writes `config.toml`.
+  network, permissions, disk, another install running, unknown package), and `i` tries again. A
+  successful install is recorded in the ledger, as `players install` does. Saving patches
+  `config.toml` (`updateSettings`), keeping keys the wizard doesn't ask about (`font`).
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
   (`ready`, `transport`, `player command`, `player event`, `control refused`) into a status view.
   Keys: `q` stop, `o` reopen a closed player (`reopen` on `--control stdin`; the panel shows
   "player closed · press o" while `playerClosed`, until the transport leaves `STOPPED`), `s` setup
-  (the receiver stops first, so the port is free; Esc on the wizard's first step comes back), `p`
-  players and `h` help (panels over the status, the receiver keeps running; Esc closes them),
-  `f` firewall and `u` uninstall (the receiver stops and the screens close, `cli.tsx` runs the
-  command in the plain terminal, since sudo and the yes/no question need it; after `f`, Enter comes
-  back to the status), `l` open the log file (its path comes in the `ready` line), `r` write a report
+  (the receiver stops first, so the port is free; Esc on the wizard's first step comes back), and
+  every command with a `key` in `meta.ts`, reached as its `from` says: `p` players (then `s` opens
+  setup) and `h` help are panels over the status while the receiver keeps running (Esc closes them);
+  `f` firewall, `x` reset and `u` uninstall stop the receiver and close the screens, and
+  `commands/screens.tsx` runs the command in the plain terminal, since sudo and the yes/no question
+  need it (a `back` command, firewall, returns to the status after Enter); `l` open the log file (its path comes in the `ready` line), `r` write a report
   next to it and open it, `n` rename (type, Enter saves, Esc cancels; sent as `rename NAME` on
   `--control stdin`); keys and the hint line come from one table. Until something plays, a dim
   line says what to check if phones don't see it (`notFoundHint`) and points at `castable help`. The "now playing" panel

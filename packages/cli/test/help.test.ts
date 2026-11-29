@@ -33,7 +33,7 @@ test("a port that changes every run is called out", () => {
 
 test("help lists every command, and every OS has a status-screen hint", () => {
   const text = helpText({ os: "linux", receiver: null, port: undefined });
-  for (const c of ["setup", "start", "players", "report", "help", "--version"]) assert.ok(text.includes(`castable ${c}`), c);
+  for (const c of ["setup", "start", "players", "firewall", "reset", "uninstall", "report", "help", "version"]) assert.ok(text.includes(`castable ${c}`), c);
   for (const os of ["win32", "darwin", "linux"] as Os[]) assert.match(notFoundHint(os), /castable help/);
 });
 

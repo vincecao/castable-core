@@ -2,8 +2,8 @@
 // this computer, for this OS. Pure text from a few facts, so it can be tested
 // on any OS; the README's "Phones can't find it" says the same for all of them.
 
+import { commandsText, statusKeys, USAGE } from "./commands/meta.ts";
 import { firewallPlan, shellLine, windowsAdminLines } from "./firewall.ts";
-import type { PlayerInfo } from "./wizard.ts";
 
 export type Os = "win32" | "darwin" | "linux";
 
@@ -18,24 +18,13 @@ export interface HelpFacts {
   port: number | undefined;
 }
 
-export const USAGE = "castable [setup | start | players | report [FILE] | firewall [--private] | uninstall [--yes] | help | --version]";
+const COMMANDS = () => `Usage: ${USAGE}
 
-const COMMANDS = `Usage: ${USAGE}
-
-  castable                 start (or set up, the first time)
-  castable setup           change the name, player or port
-  castable start           run the receiver with a live status screen
-  castable players         which players this computer has
-  castable report [FILE]   write a report to attach to an issue
-  castable firewall        let phones through this computer's firewall (asks for permission)
-  castable uninstall       undo the firewall rules, delete settings, logs and the programs
-  castable help            this help, and what to check when phones can't find this computer
-  castable --version       the version
+${commandsText()}
 
 While \`castable start\` runs: space play/pause · ←→ seek 5 s (shift 1 s) · J / L 10 s · ↑↓ volume ·
 m mute · < > speed · o reopen a closed player (where it was) · esc back to waiting · q quit.
-Every command is a key there too: s setup · p players · h help · f firewall · u uninstall ·
-n rename · l open the log · r write a report.`;
+Every command is a key there too: ${statusKeys()} · n rename · l open the log · r write a report.`;
 
 /** The OS name as people know it. */
 export const osName = (os: Os): string => ({ win32: "Windows", darwin: "macOS", linux: "Linux" })[os];
@@ -140,18 +129,7 @@ https://github.com/vincecao/castable-core/issues/new`;
 }
 
 export function helpText(f: HelpFacts): string {
-  return `${COMMANDS}\n\n${networkHelp(f)}`;
-}
-
-/** The players list as `castable players` prints it, for the live status's `p` panel. */
-export function playersText(players: PlayerInfo[]): string {
-  const here = players.filter((p) => p.availableHere);
-  const rows = here.map((p) => {
-    const state = p.installed ? "installed" : "not installed";
-    const mark = p.recommended ? " (recommended)" : "";
-    return `  ${p.name.padEnd(10)} ${state.padEnd(14)} ${p.control === "full" ? "full control" : "starts only"}${mark}`;
-  });
-  return `${rows.join("\n")}\n\nChange the player with s (setup).`;
+  return `${COMMANDS()}\n\n${networkHelp(f)}`;
 }
 
 /** One line for the live status screen, pointing at the full help. */

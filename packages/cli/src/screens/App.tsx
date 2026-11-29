@@ -1,15 +1,15 @@
 // Which screen: prepare the receiver, then set up or run. From the live
-// status, `s` opens setup here and comes back to it; `f` and `u` leave the
-// screens so cli.tsx can run that command in the plain terminal.
+// status, `s` opens setup here and comes back to it; the terminal commands
+// (commands/meta.ts) leave the screens so commands/screens.tsx can run them.
 import { useApp, useInput } from "ink";
 import { memo, useEffect, useState } from "react";
 import Prepare from "./Prepare.tsx";
 import Run from "./Run.tsx";
 import Setup from "./Setup.tsx";
 
+import type { After } from "../commands/meta.ts";
+
 export type Mode = "setup" | "start";
-/** Commands the live status hands to the terminal: they may ask for a password or a yes. */
-export type After = "firewall" | "uninstall";
 type Phase = Mode | "saved";
 
 interface Props {

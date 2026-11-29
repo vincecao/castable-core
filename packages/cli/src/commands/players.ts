@@ -1,0 +1,123 @@
+// castable players                 the players here, which one is in use, which Castable installed
+// castable players install NAME    install it (brew or winget), record it, switch to it
+// castable players use NAME        switch to it
+// castable players -D [NAME]       uninstall what Castable installed (all, or NAME)
+//
+// Setup's `i` installs through the same primitives (sys.installPlayer +
+// sys.recordInstalled), and reset removes through `removeInstalled`.
+
+import type { PlayerRemoval } from "../cleanup.ts";
+import { fallbackPlayer, installPlan, playersText, removeCommand } from "../players.ts";
+import * as sys from "../system.ts";
+import { missingRunner, playerChoices } from "../wizard.ts";
+import { confirm, receiver, report, runPackage, type Run } from "./io.ts";
+import { parseFlags } from "./meta.ts";
+
+const current = (bin: string) => sys.readSettings(sys.settingsPath(bin)).player;
+
+/** Switches the receiver to `name` (keeps every other setting). */
+function use(bin: string, name: string): number {
+  const choice = playerChoices(sys.listPlayers(bin)).find((p) => p.name === name);
+  if (!choice) {
+    console.error(`No player called ${name} here. \`castable players\` lists them.`);
+    return 1;
+  }
+  if (!choice.installed) {
+    console.error(`${name} isn't installed: \`castable players install ${name}\` installs it and switches to it.`);
+    return 1;
+  }
+  sys.updateSettings(bin, { player: name });
+  console.log(`Using ${name}. A running \`castable start\` picks it up when restarted (s, then save).`);
+  return 0;
+}
+
+async function install(bin: string, name: string): Promise<number> {
+  const players = sys.listPlayers(bin);
+  const runners = sys.availableRunners();
+  const choice = players.find((p) => p.name === name);
+  const plan = installPlan(players, name, runners, missingRunner(choice, runners));
+  switch (plan.kind) {
+    case "unknown":
+      console.error(`No player called ${name} for this computer. Players here: ${plan.known.join(", ")}.`);
+      return 1;
+    case "installed":
+      console.log(`${name} is already installed.`);
+      return use(bin, name);
+    case "by-hand":
+      console.log(`Castable can't install ${name} itself${plan.why ? ` (${plan.why})` : ""}.`);
+      if (plan.how) console.log(`Install it with: ${plan.how}\nthen run \`castable players use ${name}\`.`);
+      return 1;
+    case "run": {
+      const failed = await runPackage(plan.command);
+      if (failed) {
+        console.error(failed);
+        return 1;
+      }
+      sys.recordInstalled(bin, name, plan.command);
+      return use(bin, name);
+    }
+  }
+}
+
+/**
+ * Uninstalls players Castable installed, and forgets them; a removed player
+ * that was in use is replaced by the best one left. The problems, if any.
+ */
+export async function removeInstalled(bin: string, removals: readonly PlayerRemoval[]): Promise<string[]> {
+  const problems: string[] = [];
+  for (const { name, command } of removals) {
+    if (!command) {
+      problems.push(`${name}: Castable can't remove it itself; remove it as you would any app`);
+      continue;
+    }
+    const failed = await runPackage(command);
+    if (failed) {
+      problems.push(failed);
+      continue;
+    }
+    sys.forgetInstalled(bin, name);
+    if (current(bin) === name) {
+      const next = fallbackPlayer(sys.listPlayers(bin), name);
+      sys.updateSettings(bin, { player: next });
+      console.log(`  ${name} was in use: switched to ${next}.`);
+    }
+  }
+  return problems;
+}
+
+async function remove(bin: string, names: string[], yes: boolean): Promise<number> {
+  const ledger = sys.readLedger(bin);
+  const unknown = names.filter((n) => !ledger.some((e) => e.name === n));
+  for (const n of unknown) {
+    console.log(`Castable didn't install ${n}, so it leaves it: remove it as you would any app.`);
+  }
+  const chosen = ledger.filter((e) => names.length === 0 || names.includes(e.name));
+  if (!chosen.length) {
+    if (!names.length) console.log("Castable hasn't installed any players.");
+    return unknown.length ? 1 : 0;
+  }
+  const removals = chosen.map((e) => ({ name: e.name, command: removeCommand(e.install) }));
+  console.log("castable players -D will:");
+  for (const r of removals) console.log(`  · uninstall ${r.name}${r.command ? ` (${r.command})` : " (by hand)"}`);
+  if (!(await confirm(yes))) {
+    console.log("Nothing changed.");
+    return 0;
+  }
+  return report(await removeInstalled(bin, removals), "Done.");
+}
+
+export const players: Run = async (args) => {
+  const bin = receiver();
+  if (!bin) return 1;
+  const f = parseFlags(args);
+  if (f.undo) return remove(bin, f.rest, f.yes);
+  const [verb, name] = f.rest;
+  if (verb === "install" && name) return install(bin, name);
+  if (verb === "use" && name) return use(bin, name);
+  if (verb) {
+    console.error("Usage: castable players [install NAME | use NAME | -D [NAME]]");
+    return 1;
+  }
+  console.log(playersText(sys.listPlayers(bin), sys.readLedger(bin), current(bin)));
+  return 0;
+};

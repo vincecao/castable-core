@@ -3,7 +3,7 @@ import { memo, useEffect, useReducer, useRef } from "react";
 import Wizard from "../components/Wizard.tsx";
 import useKeys from "../hooks/useKeys.ts";
 import * as sys from "../system.ts";
-import { initial, reduce, toToml, type State } from "../wizard.ts";
+import { initial, reduce, type State } from "../wizard.ts";
 
 interface Props {
   bin: string;
@@ -23,6 +23,7 @@ function Setup({ bin, onDone, onCancel }: Props) {
   useEffect(() => {
     if (!installing) return;
     const before = state.choices.filter((c) => c.name !== "log");
+    const player = state.step.kind === "install" ? state.step.player : null;
     // Once stopped (Esc), this run may still print and exit for a few seconds: none of it may
     // reach the screen, where a retry with i could already be running.
     let stopped = false;
@@ -32,6 +33,8 @@ function Setup({ bin, onDone, onCancel }: Props) {
         if (stopped) return;
         // The receiver can fail to answer (moved, or broken by the install): that's a failed install, not a hang.
         try {
+          // The same record as `castable players install`, so `players -D` and reset can take it back.
+          if (ok && player) sys.recordInstalled(bin, player, installing);
           dispatch({ type: "install-finished", ok, reason, players: sys.listPlayers(bin) });
         } catch (e) {
           const why = `castable-receiver couldn't list players afterwards: ${e instanceof Error ? e.message : e}`;
@@ -47,7 +50,7 @@ function Setup({ bin, onDone, onCancel }: Props) {
   }, [installing]);
   useEffect(() => {
     if (state.step.kind !== "done") return;
-    sys.writeSettings(path, toToml(state.draft));
+    sys.updateSettings(bin, state.draft);
     onDone(state.step.start);
   }, [state.step]);
   return <Wizard state={state} settingsPath={path} canCancel={onCancel !== undefined} />;
