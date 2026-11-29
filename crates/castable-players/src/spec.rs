@@ -46,6 +46,20 @@ impl Platform {
     }
 }
 
+/// Where a player is recommended: `recommended = true`, or `recommended = ["macos"]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Recommended {
+    Everywhere(bool),
+    On(Vec<Platform>),
+}
+
+impl Default for Recommended {
+    fn default() -> Self {
+        Recommended::Everywhere(false)
+    }
+}
+
 /// One argument, or a group that is kept or dropped as a whole.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
@@ -64,12 +78,15 @@ pub struct PlayerSpec {
     pub control: Control,
     #[serde(default)]
     pub platforms: Vec<Platform>,
-    /// Shown first and marked "recommended" in the setup wizard.
+    /// Shown first and marked "recommended" in the setup wizard: everywhere, or on some platforms.
     #[serde(default)]
-    pub recommended: bool,
+    pub recommended: Recommended,
     /// How to install it, per platform: a command, or where to download it.
     #[serde(default)]
     pub install: BTreeMap<Platform, String>,
+    /// A note shown beside `install` on that platform (e.g. who publishes the package).
+    #[serde(default)]
+    pub install_note: BTreeMap<Platform, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,8 +116,9 @@ impl PlayerSpec {
             args: words.into_iter().map(Arg::One).collect(),
             control: Control::Launch,
             platforms: vec![],
-            recommended: false,
+            recommended: Recommended::default(),
             install: BTreeMap::new(),
+            install_note: BTreeMap::new(),
         };
         spec.check("command")?;
         Ok(spec)
@@ -110,9 +128,22 @@ impl PlayerSpec {
         self.platforms.is_empty() || Platform::current().is_some_and(|p| self.platforms.contains(&p))
     }
 
+    /// Whether the setup wizard lists it first, marked "recommended", on this computer.
+    pub fn recommended_here(&self) -> bool {
+        match &self.recommended {
+            Recommended::Everywhere(yes) => *yes,
+            Recommended::On(platforms) => Platform::current().is_some_and(|p| platforms.contains(&p)),
+        }
+    }
+
     /// How to install it on this computer, if the registry says.
     pub fn install_here(&self) -> Option<&str> {
         Platform::current().and_then(|p| self.install.get(&p)).map(String::as_str)
+    }
+
+    /// The note beside `install` on this computer, if any.
+    pub fn install_note_here(&self) -> Option<&str> {
+        Platform::current().and_then(|p| self.install_note.get(&p)).map(String::as_str)
     }
 
     /// The program to start: the first candidate that exists (an absolute
@@ -314,6 +345,46 @@ mod tests {
         .unwrap();
         assert_eq!(r.get("mpv").unwrap().description, "mpv, fullscreen");
         assert!(r.get("potplayer").is_some());
+    }
+
+    #[test]
+    fn recommended_is_true_or_a_list_of_platforms() {
+        let mut r = Registry::built_in();
+        r.merge_str(
+            r#"
+            [players.everywhere]
+            description = "x"
+            program = ["x"]
+            args = ["{url}"]
+            control = "launch"
+            recommended = true
+
+            [players.nowhere]
+            description = "x"
+            program = ["x"]
+            args = ["{url}"]
+            control = "launch"
+            recommended = []
+            "#,
+            "test",
+        )
+        .unwrap();
+        assert!(r.get("everywhere").unwrap().recommended_here());
+        assert!(!r.get("nowhere").unwrap().recommended_here());
+        assert!(!r.get("vlc").unwrap().recommended_here(), "not set means not recommended");
+        // The built-in list: IINA on macOS, mpv elsewhere; exactly one per platform.
+        let here: Vec<&str> = r
+            .players
+            .iter()
+            .filter(|(n, s)| s.recommended_here() && !["everywhere"].contains(&n.as_str()))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let expected: &[&str] = match Platform::current() {
+            Some(Platform::Macos) => &["iina"],
+            Some(_) => &["mpv"],
+            None => &[],
+        };
+        assert_eq!(here, expected);
     }
 
     #[test]

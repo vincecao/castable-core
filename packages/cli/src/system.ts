@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import type { PlayerInfo, Settings } from "./wizard.ts";
+import { RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
 
 // Set by build-bin.ts when the CLI is compiled into one executable; unset under tsx.
 declare const CASTABLE_STANDALONE: boolean | undefined;
@@ -66,30 +66,92 @@ export function buildReceiver(onLine: (line: string) => void): Promise<boolean> 
   });
 }
 
+/** Whether `name` is a program on the PATH (with Windows' .exe/.cmd endings). */
+export function onPath(name: string): boolean {
+  const endings = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+  return (process.env.PATH ?? "")
+    .split(delimiter)
+    .filter(Boolean)
+    .some((dir) => endings.some((end) => existsSync(join(dir, name + end))));
+}
+
+/** The package managers the wizard can run on this computer. */
+export const availableRunners = (): Runner[] => (Object.keys(RUNNERS) as Runner[]).filter(onPath);
+
+/** How an install ended: `reason` says how, when it failed. */
+export interface InstallResult {
+  ok: boolean;
+  reason?: string | undefined;
+}
+
+export interface Install {
+  /** Settles once, on any ending: exit 0, another exit, a signal, or a failure to start it. */
+  done: Promise<InstallResult>;
+  /** Stops it (Esc on the install screen). Does nothing once it has exited. */
+  stop: () => void;
+}
+
 /**
  * Runs a player's install command from players.toml (brew or winget; see
  * runnableInstall), streaming its output lines. Never asks anything: stdin is
- * closed and winget is told to accept its agreements.
+ * closed and winget is told to accept its agreements. brew neither updates
+ * itself nor upgrades other packages first, so it installs only what's asked.
  */
-export function installPlayer(command: string, onLine: (line: string) => void): Promise<boolean> {
+export function installPlayer(command: string, onLine: (line: string) => void): Install {
   const [program = "", ...args] = command.split(/\s+/);
   if (program === "winget") args.push("--accept-package-agreements", "--accept-source-agreements");
-  return new Promise((resolve) => {
-    const child = spawn(program, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, NONINTERACTIVE: "1", HOMEBREW_NO_ENV_HINTS: "1" },
-      // No shell, even on Windows (winget is a real executable): the command comes from a
-      // players.toml, and a shell would run anything after a `&` or `|` in it.
-    });
-    for (const stream of [child.stdout, child.stderr]) {
-      createInterface({ input: stream }).on("line", onLine);
+  let child: ChildProcess | null = null;
+  const done = new Promise<InstallResult>((resolve) => {
+    let settled = false;
+    const finish = (result: InstallResult) => {
+      if (!settled) resolve(result);
+      settled = true;
+    };
+    const cannotStart = (e: unknown) => {
+      const message = e instanceof Error ? e.message : String(e);
+      onLine(`${program}: ${message}`);
+      finish({ ok: false, reason: `couldn't start ${program}: ${message}` });
+    };
+    try {
+      child = spawn(program, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          NONINTERACTIVE: "1",
+          HOMEBREW_NO_ENV_HINTS: "1",
+          HOMEBREW_NO_AUTO_UPDATE: "1",
+          HOMEBREW_NO_INSTALL_UPGRADE: "1",
+        },
+        // No shell, even on Windows (winget is a real executable): the command comes from a
+        // players.toml, and a shell would run anything after a `&` or `|` in it.
+      });
+    } catch (e) {
+      return cannotStart(e);
     }
-    child.on("error", (e) => {
-      onLine(`${program}: ${e.message}`);
-      resolve(false);
-    });
-    child.on("close", (code) => resolve(code === 0));
+    // Progress bars redraw with \r and no newline: split on both so the screen keeps moving.
+    for (const stream of [child.stdout, child.stderr]) {
+      stream?.setEncoding("utf8");
+      stream?.on("data", (chunk: string) => chunk.split(/[\r\n]+/).forEach((l) => l.trim() && onLine(l)));
+      stream?.on("error", () => {});
+    }
+    child.on("error", cannotStart);
+    // "exit", not "close": a process the installer leaves running in the background can keep
+    // its output pipes open, and "close" would then never come.
+    child.on("exit", (code, signal) =>
+      finish(
+        code === 0
+          ? { ok: true }
+          : { ok: false, reason: signal ? `stopped (${signal})` : `exited with ${code ?? "an unknown code"}` },
+      ),
+    );
   });
+  const stop = () => {
+    const c = child as ChildProcess | null;
+    if (!c || c.exitCode !== null || c.signalCode !== null) return;
+    c.kill(process.platform === "win32" ? undefined : "SIGINT");
+    setTimeout(() => c.exitCode === null && c.signalCode === null && c.kill("SIGKILL"), 3000).unref();
+  };
+  return { done, stop };
 }
 
 const ask = (bin: string, args: string[]) => execFileSync(bin, args, { encoding: "utf8" }).trim();

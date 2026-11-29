@@ -157,9 +157,20 @@ async fn connect(path: &std::path::Path) -> std::io::Result<tokio::net::windows:
     tokio::net::windows::named_pipe::ClientOptions::new().open(path)
 }
 
-/// One player's IPC conversation: sends queued commands (they wait until the
-/// endpoint is up, so nothing sent during start-up is lost) and turns mpv's
-/// events into PlayerEvents.
+/// What a session does when its cast is replaced or stopped (its controls close).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnReplace {
+    /// An external player started for this cast: ask it to quit. For mpv the
+    /// process is killed as well; IINA's window belongs to the IINA app, not to
+    /// the `iina-cli` process that is killed, so only this closes it.
+    Quit,
+    /// An embedded mpv that outlives each cast: leave it running for the next.
+    KeepRunning,
+}
+
+/// One external player's IPC conversation: sends queued commands (they wait
+/// until the endpoint is up, so nothing sent during start-up is lost), turns
+/// mpv's events into PlayerEvents, and asks the player to quit when replaced.
 pub async fn session(
     gen: Gen,
     endpoint: PathBuf,
@@ -167,18 +178,31 @@ pub async fn session(
     handle: Handle,
     tail: Tail,
 ) {
-    session_from(gen, endpoint, controls, handle, tail, Vec::new()).await
+    run(gen, endpoint, controls, handle, tail, Vec::new(), OnReplace::Quit).await
 }
 
-/// [`session`], sending `first` once the properties are observed: for an
-/// embedded mpv, the [`load`] of this cast, so no event of it is missed.
+/// [`session`] for an embedded mpv, sending `first` once the properties are
+/// observed (the [`load`] of this cast, so no event of it is missed). The mpv
+/// is shared by every cast, so it is never asked to quit.
 pub async fn session_from(
+    gen: Gen,
+    endpoint: PathBuf,
+    controls: UnboundedReceiver<PlayerCommand>,
+    handle: Handle,
+    tail: Tail,
+    first: Vec<String>,
+) {
+    run(gen, endpoint, controls, handle, tail, first, OnReplace::KeepRunning).await
+}
+
+async fn run(
     gen: Gen,
     endpoint: PathBuf,
     mut controls: UnboundedReceiver<PlayerCommand>,
     handle: Handle,
     tail: Tail,
     first: Vec<String>,
+    on_replace: OnReplace,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let started = Instant::now();
@@ -224,7 +248,14 @@ pub async fn session_from(
                         let _ = write.write_all(format!("{msg}\n").as_bytes()).await;
                     }
                 }
-                None => return, // a new load replaced this one
+                // A new load or a stop replaced this one (see OnReplace).
+                None => {
+                    if on_replace == OnReplace::Quit {
+                        let _ = write.write_all(format!("{QUIT}\n").as_bytes()).await;
+                        let _ = write.flush().await;
+                    }
+                    return;
+                }
             },
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
@@ -246,6 +277,9 @@ pub async fn session_from(
         }
     }
 }
+
+/// Asks mpv (or an mpv front-end such as IINA) to close.
+pub const QUIT: &str = r#"{"command":["quit"]}"#;
 
 /// mpv properties that describe the media, observed with ids from 10.
 const INFO_PROPERTIES: &[(u32, &str)] = &[

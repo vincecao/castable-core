@@ -236,8 +236,9 @@ Desktop players are **data, not code**. `crates/castable-players/players.toml` l
 ```toml
 [players.mpv]
 description = "plays almost anything and sends the stream's headers, so the most casts work"
-recommended = true    # listed first in the setup wizard
-install = { macos = "brew install mpv", linux = "sudo apt install mpv" }   # shown when missing
+recommended = ["linux", "windows"]   # listed first in the setup wizard there (true: everywhere)
+install = { macos = "brew install mpv", linux = "sudo apt install mpv", windows = "winget install shinchiro.mpv" }   # shown when missing
+install_note = { windows = "a third-party repackage of mpv's builds (not from mpv.io); ..." }   # shown beside it
 program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe"]   # first one found is used
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",
         "--force-media-title={title}", "--http-header-fields-append={header}", "--", "{url}"]
@@ -261,7 +262,9 @@ Placeholders: `{url} {title} {referer} {user_agent} {header} {headers} {ipc} {po
 headers with a line break are left out (`castable_players::header_is_safe`, for arguments and IPC
 alike). mpv's IPC socket sits in a private (0700) folder made per run under `$XDG_RUNTIME_DIR`, or
 the temp folder if that fails; if neither works the cast fails (`io`) rather than use a shared
-folder. The socket is removed when the player closes, and the folder when the receiver stops. An argument
+folder. A new cast, a stop or the receiver stopping closes an mpv-ipc player by killing its process
+and then sending `quit` on the socket: IINA's window belongs to the IINA app, not to the `iina-cli`
+process, so only the `quit` closes it. The socket is removed when the player closes, and the folder when the receiver stops. An argument
 whose placeholder has no value is left out; a group such as `["-window_title", "{title}"]` is dropped whole. Specs are validated on load
 (unknown placeholder, missing `{url}`, a control that needs `{ipc}` or `{port}`), and errors name
 the player. Users extend or override the list in their own `players.toml` in the config folder.
@@ -309,8 +312,13 @@ It has two screens, each a pure reducer with an Ink view:
 
 - **Setup wizard** (`wizard.ts`): `Step = name | player | install | port | review | done`. Arrow
   keys, Enter and Esc. On the player step, `i` runs the player's `install` command when it is a
-  brew or winget one (no password prompt; a `sudo` command is shown to copy instead); `Setup.tsx`
-  streams its output into the reducer and asks the receiver for players again. Writes `config.toml`.
+  brew or winget one and that package manager is on the PATH (no password prompt; a `sudo` command,
+  or a missing package manager, is shown as what to do instead). `Setup.tsx` runs it without a
+  shell, streams its output into the reducer, and asks the receiver for players again when it
+  exits (on exit, not on its pipes closing). Esc stops it; the screen shows elapsed time, a note
+  after a minute without output, and a warning when it builds from source. A failed install keeps
+  the installer's last lines, says how it ended and the likely cause (`installFailure`: cancelled,
+  network, permissions, disk, another install running, unknown package), and `i` tries again. Writes `config.toml`.
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
   (`ready`, `transport`, `player command`, `player event`, `control refused`) into a status view.
   Keys: `q` stop, `l` open the log file (its path comes in the `ready` line), `r` write a report

@@ -12,8 +12,16 @@ export interface PlayerInfo {
   installed: boolean;
   /** Listed first and marked "recommended". */
   recommended?: boolean;
-  /** How to install it here: a command, or where to download it. */
+  /**
+   * How to install it here: a command, or where to download it.
+   *
+   * @todo Let people point Castable at a player they already installed somewhere it doesn't
+   * look (for example their own mpv folder), instead of only the registry's program candidates
+   * and the PATH. Until then, an mpv outside those is reached with `--player 'PATH {url}'`.
+   */
   install?: string | null;
+  /** A note beside `install`, such as who publishes the package (shinchiro.mpv on Windows is a third-party repackage). */
+  installNote?: string | null;
 }
 
 export interface Settings {
@@ -40,8 +48,21 @@ export type Step =
   | { kind: "player"; cursor: number }
   | { kind: "port"; cursor: number; typing: string | null }
   | { kind: "review"; cursor: number }
-  /** Installing a player from the player step: `last` is the installer's latest line. */
-  | { kind: "install"; player: string; command: string; cursor: number; status: "running" | "failed"; last: string }
+  /**
+   * Installing a player from the player step: `last` is the installer's latest line;
+   * `building` once it says it is compiling from source (slow, so the screen says so).
+   */
+  | {
+      kind: "install";
+      player: string;
+      command: string;
+      cursor: number;
+      status: "running" | "failed";
+      last: string;
+      /** The installer's last few lines, shown when it fails. */
+      tail: readonly string[];
+      building: boolean;
+    }
   | { kind: "done"; start: boolean };
 
 export interface State {
@@ -49,6 +70,8 @@ export interface State {
   draft: Settings;
   /** Choices for the player step: installed players first, then "log". */
   choices: PlayerInfo[];
+  /** The package managers this computer has, so `i` is only offered when it can work. */
+  runners: readonly Runner[];
   error: string | null;
 }
 
@@ -64,14 +87,81 @@ export type Key =
 export type InstallEvent =
   | { type: "install-output"; line: string }
   /** `players` is the list asked for again, so a fresh install shows as installed. */
-  | { type: "install-finished"; ok: boolean; players: PlayerInfo[] };
+  | {
+      type: "install-finished";
+      ok: boolean;
+      players: PlayerInfo[];
+      /** How it ended when it failed: "exited with 1", "couldn't start: …", "stopped (SIGKILL)". */
+      reason?: string | undefined;
+    };
 
-/** Package managers the wizard runs for you: no password prompt, no window. */
-const RUNNERS = ["brew", "winget"];
+/** Installer lines kept for the failed screen. */
+const TAIL_LINES = 4;
 
-/** The install command the wizard can run itself, or null (a sudo command or a download page: shown to copy). */
-export const runnableInstall = (p: PlayerInfo | undefined): string | null =>
-  p && !p.installed && p.install && RUNNERS.includes(p.install.split(/\s+/)[0] ?? "") ? p.install : null;
+/**
+ * What most likely went wrong, from the installer's last lines and how it ended, and what to
+ * do about it. The same for every package manager: their messages for these cases overlap.
+ */
+const CAUSES: readonly (readonly [RegExp, string])[] = [
+  [
+    /cancel(l)?ed|0x800704c7/i,
+    "It was cancelled (on Windows, the permission prompt was declined). Press i to try again.",
+  ],
+  [
+    /connection (reset|refused)|could not resolve|timed? ?out|curl: \(\d+\)|failed to download|network|0x80072e/i,
+    "A download failed. Check the internet connection, then press i to try again.",
+  ],
+  [
+    /permission denied|operation not permitted|access is denied|0x80070005|administrator|not writable/i,
+    "It wasn't allowed to write where it installs. Run the command in a terminal to see what it needs.",
+  ],
+  [/no space left|disk (is )?full|0x80070070/i, "The disk is full. Free some space, then press i to try again."],
+  [
+    /another .* (is )?(running|in progress)|already locked|acquire (the )?lock/i,
+    "Another install is running. Wait for it to finish, then press i to try again.",
+  ],
+  [
+    /no (formula|cask|package)s? (found|with the name|available)|no available (formula|cask)|no package found/i,
+    "The package manager doesn't know this package. Update it (brew update), or install the player by hand.",
+  ],
+];
+
+/** The message for a failed install: what ran, how it ended, and the likely cause. */
+export function installFailure(command: string, reason: string | undefined, tail: readonly string[]): string {
+  const text = [reason ?? "", ...tail].join("\n");
+  const cause = CAUSES.find(([pattern]) => pattern.test(text))?.[1] ?? "Run it in a terminal to see the whole output, or pick another player.";
+  return `${command} failed${reason ? ` (${reason})` : ""}. ${cause}`;
+}
+
+/** Lines that mean the installer is compiling from source, which can take hours. */
+const BUILDING = /would build from source|from source|^==> (\.\/configure|make|cmake|meson|ninja|cargo|python3? -m pip)\b/i;
+
+/** Package managers the wizard runs for you (no password prompt, no window), and where to get each. */
+export const RUNNERS = {
+  brew: "Homebrew isn't installed: get it from brew.sh",
+  winget: "winget isn't available: install App Installer from the Microsoft Store",
+} as const;
+export type Runner = keyof typeof RUNNERS;
+
+const runnerOf = (p: PlayerInfo | undefined): Runner | null => {
+  const first = p?.install?.split(/\s+/)[0] ?? "";
+  return p && !p.installed && first in RUNNERS ? (first as Runner) : null;
+};
+
+/**
+ * The install command the wizard can run itself, or null: a sudo command or a
+ * download page (shown to copy), or a package manager this computer doesn't have.
+ */
+export const runnableInstall = (p: PlayerInfo | undefined, runners: readonly Runner[]): string | null => {
+  const runner = runnerOf(p);
+  return runner && runners.includes(runner) ? p!.install! : null;
+};
+
+/** Why `i` can't install it: its package manager is missing here. Null when it can, or isn't a package-manager install. */
+export const missingRunner = (p: PlayerInfo | undefined, runners: readonly Runner[]): string | null => {
+  const runner = runnerOf(p);
+  return runner && !runners.includes(runner) ? RUNNERS[runner] : null;
+};
 
 export const LOG_ONLY: PlayerInfo = {
   name: "log",
@@ -102,7 +192,12 @@ function portStep(port: number, prefill: boolean): Step {
   return { kind: "port", cursor: PORTS.findIndex((p) => p.port === -1), typing: prefill ? String(port) : null };
 }
 
-export function initial(players: PlayerInfo[], current: Partial<Settings>, defaultName: string): State {
+export function initial(
+  players: PlayerInfo[],
+  current: Partial<Settings>,
+  defaultName: string,
+  runners: readonly Runner[] = Object.keys(RUNNERS) as Runner[],
+): State {
   const choices = playerChoices(players);
   const draft: Settings = {
     name: current.name ?? defaultName,
@@ -110,16 +205,18 @@ export function initial(players: PlayerInfo[], current: Partial<Settings>, defau
     port: current.port ?? PREFERRED_PORT,
     log: current.log ?? "pretty",
   };
-  return { step: { kind: "name", value: draft.name }, draft, choices, error: null };
+  return { step: { kind: "name", value: draft.name }, draft, choices, runners, error: null };
 }
 
 const REVIEW = ["Save and start", "Save only", "Change something"] as const;
 export const reviewOptions = REVIEW;
 
 /** What to do about a player that isn't installed. */
-export const notInstalled = (p: PlayerInfo): string =>
-  runnableInstall(p)
+export const notInstalled = (p: PlayerInfo, runners: readonly Runner[]): string =>
+  runnableInstall(p, runners)
     ? `${p.name} isn't installed. Press i to install it, or pick another player.`
+    : missingRunner(p, runners)
+    ? `${p.name} isn't installed, and ${missingRunner(p, runners)}. Then run ${p.install}, or pick another player.`
     : p.install
     ? `${p.name} isn't installed. Install it (${p.install}), then run castable setup again, or pick another player.`
     : `${p.name} isn't installed. Install it, then run castable setup again, or pick another player.`;
@@ -164,15 +261,15 @@ export function reduce(state: State, key: Key | InstallEvent): State {
         case "back":
           return go({ kind: "name", value: draft.name });
         case "char": {
-          const command = key.char === "i" ? runnableInstall(choices[step.cursor]) : null;
+          const command = key.char === "i" ? runnableInstall(choices[step.cursor], state.runners) : null;
           if (!command) return state;
           const player = choices[step.cursor]!.name;
-          return go({ kind: "install", player, command, cursor: step.cursor, status: "running", last: command });
+          return go({ kind: "install", player, command, cursor: step.cursor, status: "running", last: command, tail: [], building: false });
         }
         case "enter": {
           const choice = choices[step.cursor];
           if (!choice) return state;
-          if (!choice.installed) return fail(notInstalled(choice));
+          if (!choice.installed) return fail(notInstalled(choice, state.runners));
           return go(portStep(draft.port, true), { player: choice.name });
         }
         default:
@@ -230,8 +327,16 @@ export function reduce(state: State, key: Key | InstallEvent): State {
 
     case "install":
       switch (key.type) {
-        case "install-output":
-          return step.status === "running" && key.line.trim() ? go({ ...step, last: key.line.trim() }) : state;
+        case "install-output": {
+          const line = key.line.trim();
+          if (step.status !== "running" || !line) return state;
+          return go({
+            ...step,
+            last: line,
+            tail: [...step.tail, line].slice(-TAIL_LINES),
+            building: step.building || BUILDING.test(line),
+          });
+        }
         case "install-finished": {
           if (step.status !== "running") return state;
           const fresh = playerChoices(key.players);
@@ -245,12 +350,26 @@ export function reduce(state: State, key: Key | InstallEvent): State {
             step: { ...step, cursor, status: "failed" },
             error: key.ok
               ? `${step.command} finished, but ${step.player} still isn't found. Open a new terminal and run castable setup again.`
-              : `${step.command} didn't finish. Run it yourself to see why, or pick another player.`,
+              : installFailure(step.command, key.reason, step.tail),
           };
         }
         case "back":
+          // Esc stops a running install (Setup.tsx kills it when the step leaves "running").
+          if (step.status === "running") {
+            return {
+              ...state,
+              step: { kind: "player", cursor: step.cursor },
+              error: `Stopped ${step.command}. Run it in a terminal to see what it's doing, or pick another player.`,
+            };
+          }
+          return go({ kind: "player", cursor: step.cursor });
         case "enter":
           return step.status === "failed" ? go({ kind: "player", cursor: step.cursor }) : state;
+        // Try a failed install again.
+        case "char":
+          return step.status === "failed" && key.char === "i"
+            ? go({ ...step, status: "running", last: step.command, tail: [], building: false })
+            : state;
         default:
           return state;
       }
