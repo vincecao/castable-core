@@ -4,8 +4,8 @@ How the Castable core is put together and why. **This is a living document.** An
 layer, a shared type, a state or a rule below updates this file in the same PR (see
 [Keeping this current](#keeping-this-current)).
 
-Related: [`castable-universal/docs/ARCHITECTURE.md`](https://github.com/vincecao/castable-universal/blob/main/docs/ARCHITECTURE.md)
-covers the apps that sit on top of this core.
+The apps that sit on top of this core (castable-universal, a separate closed-source product) have
+their own architecture document; it isn't linked from here.
 
 ## 1. The bigger picture
 
