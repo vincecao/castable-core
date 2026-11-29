@@ -2,11 +2,12 @@
 // ask it for players and the settings path, read and write settings, run it.
 // The receiver is the source of truth for anything OS-specific.
 
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import type { Paths } from "./uninstall.ts";
 import { RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
 
 // Set by build-bin.ts when the CLI is compiled into one executable; unset under tsx.
@@ -290,4 +291,72 @@ export function windowsNetworkLines(): string[] {
   } catch {
     return [];
   }
+}
+
+/** Every file and folder Castable keeps on this OS, from the receiver. */
+export const receiverPaths = (bin: string): Paths => JSON.parse(ask(bin, ["--print-paths"])) as Paths;
+
+export const listDir = (dir: string): string[] => {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
+
+/** Whether this user owns `path` (always true on Windows, which has no uid here). */
+export function ownedByMe(path: string): boolean {
+  if (typeof process.getuid !== "function") return true;
+  try {
+    return lstatSync(path).uid === process.getuid();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deletes a file or folder. With `sudo` (the programs only), retries as root
+ * on Unix when the folder isn't ours to write (say, /usr/local/bin).
+ * The error message, or null when it's gone.
+ */
+export function removePath(path: string, sudo = false): string | null {
+  try {
+    rmSync(path, { recursive: true, force: true });
+    return null;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (sudo && process.platform !== "win32" && (code === "EACCES" || code === "EPERM")) {
+      const r = spawnSync("sudo", ["rm", "-rf", "--", path], { stdio: "inherit" });
+      if (r.status === 0) return null;
+    }
+    return code === "EBUSY" || code === "EPERM" ? `${code}: in use? Quit \`castable start\` and the player, then try again` : String(e);
+  }
+}
+
+/** Removes a folder only if it's empty. */
+export function removeIfEmpty(dir: string): void {
+  try {
+    rmdirSync(dir);
+  } catch {
+    // not empty, or already gone: leave it
+  }
+}
+
+/**
+ * Windows can't delete a running .exe, so a detached cmd waits for castable
+ * to exit, then deletes the programs and the folder (if it's then empty).
+ */
+export function removeAfterExit(programs: string[], folder: string | null): void {
+  const q = (p: string) => `"${p}"`;
+  const script = [
+    "ping -n 3 127.0.0.1 >nul",
+    `del /f /q ${programs.map(q).join(" ")}`,
+    ...(folder ? [`rmdir ${q(folder)}`] : []),
+  ].join(" & ");
+  spawn("cmd.exe", ["/d", "/s", "/c", `"${script}"`], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    windowsVerbatimArguments: true,
+  }).unref();
 }

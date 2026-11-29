@@ -305,7 +305,7 @@ the CLI act alike for the people using them:
 | Overrides | `$CASTABLE_CONFIG`, `$CASTABLE_PLAYERS` |
 
 The receiver binary is the **single source of OS facts**: the CLI asks it for the player list
-(`--players --json`), the settings path (`--print-config-path`) and the default name
+(`--players --json`), the settings path (`--print-config-path`), every path Castable keeps (`--print-paths`, for uninstall) and the default name
 (`--print-default-name`) instead of re-implementing them in TypeScript.
 
 `packages/cli` runs two ways. Released, it is `castable`, one executable compiled with bun
@@ -322,6 +322,23 @@ the computer, for this OS (`help.ts`, pure text from the OS, the receiver's path
 port, so the firewall commands name the real program and port). On Windows it first asks PowerShell
 for the network profiles and castable-receiver's firewall rules and warns about a Public network or
 an enabled Block rule. The README's "Phones can't find it" says the same for every OS.
+
+`castable firewall` runs those firewall steps for this OS (`firewall.ts` plans them, `cli.tsx`
+runs them): on Windows one elevated PowerShell (a UAC prompt via `Start-Process -Verb RunAs`, the
+script passed as `-EncodedCommand`) removes every rule for `castable-receiver.exe` and allows this
+copy on private networks, and, when asked (a prompt, or `--private`), sets Public networks to
+Private; on macOS `sudo socketfilterfw --add/--unblockapp`; on Linux `sudo ufw allow` or
+`firewall-cmd --add-service=ssdp --add-port`. Exit 2 from the Windows step means the prompt was
+declined.
+
+`castable uninstall` (`uninstall.ts`) plans from `castable-receiver --print-paths` (the config
+folder, settings and players files, log folder and the temp folders mpv's sockets go in), shows the
+plan and asks (`--yes` skips). It undoes the firewall (`undoFirewallPlan`), deletes the config folder
+only when it is named `castable`, settings or players files set outside it, this user's
+`castable-<12 hex>` socket folders, then the released programs, the release folder's README and
+LICENSE, and the folder once empty. Programs retry with sudo when their folder isn't writable;
+nothing else does. Windows can't delete a running `.exe`, so a detached `cmd` deletes them after
+`castable` exits. From a clone it deletes no programs.
 
 It has two screens, each a pure reducer with an Ink view:
 

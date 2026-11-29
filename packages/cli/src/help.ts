@@ -15,7 +15,7 @@ export interface HelpFacts {
   port: number | undefined;
 }
 
-export const USAGE = "castable [setup | start | players | report [FILE] | help | --version]";
+export const USAGE = "castable [setup | start | players | report [FILE] | firewall [--private] | uninstall [--yes] | help | --version]";
 
 const COMMANDS = `Usage: ${USAGE}
 
@@ -24,6 +24,8 @@ const COMMANDS = `Usage: ${USAGE}
   castable start           run the receiver with a live status screen
   castable players         which players this computer has
   castable report [FILE]   write a report to attach to an issue
+  castable firewall        let phones through this computer's firewall (asks for permission)
+  castable uninstall       undo the firewall rules, delete settings, logs and the programs
   castable help            this help, and what to check when phones can't find this computer
   castable --version       the version
 
@@ -53,9 +55,13 @@ function windows(f: HelpFacts): string {
 
   2. Windows Defender Firewall blocks castable-receiver. The first time it starts, Windows asks:
      tick "Private networks" and choose Allow. If you chose Cancel, the prompt didn't show, or you
-     moved or updated Castable (a new folder is a new program to Windows), open PowerShell as
-     administrator and run these two commands. The first removes old rules for castable-receiver
-     (a "Block" rule beats an "Allow" rule); the second allows this copy:
+     moved or updated Castable (a new folder is a new program to Windows), run
+
+       castable firewall
+
+     and say Yes when Windows asks for permission. It removes old rules for castable-receiver (a
+     "Block" rule beats an "Allow" rule), allows this copy, and offers to set Public networks to
+     Private (step 1). By hand, the same in PowerShell as administrator:
 
        Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule | Remove-NetFirewallRule
        New-NetFirewallRule -DisplayName "Castable receiver" -Direction Inbound -Action Allow -Profile Private -Program "${program}"
@@ -69,7 +75,8 @@ function macos(f: HelpFacts): string {
   return `On macOS:
 
   1. Firewall (System Settings › Network › Firewall). If it's on and macOS asks whether
-     castable-receiver may accept incoming connections, choose Allow. To allow it by hand:
+     castable-receiver may accept incoming connections, choose Allow. Or run \`castable firewall\`
+     (it asks for your password), which runs:
 
        sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "${program}"
        sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "${program}"
@@ -83,7 +90,8 @@ function macos(f: HelpFacts): string {
 
 function linux(f: HelpFacts): string {
   const port = f.port === 0 ? 49494 : (f.port ?? 49494);
-  return `On Linux, allow UDP 1900 and TCP ${port} in the firewall, if one is on:
+  return `On Linux, allow UDP 1900 and TCP ${port} in the firewall, if one is on. \`castable firewall\`
+does it for ufw or firewalld (it asks for your password); by hand:
 
   ufw (Ubuntu, Mint, Debian):
     sudo ufw allow 1900/udp
@@ -130,11 +138,19 @@ export function helpText(f: HelpFacts): string {
 /** One line for the live status screen, pointing at the full help. */
 export function notFoundHint(os: Os): string {
   const first = {
-    win32: "allow castable-receiver in Windows Firewall and set this Wi-Fi to Private",
-    darwin: "allow castable-receiver in the macOS firewall and your terminal under Local Network",
-    linux: "allow UDP 1900 and the port above in the firewall",
+    win32: "set this Wi-Fi to Private",
+    darwin: "your terminal allowed under Local Network",
+    linux: "UDP 1900 and the port above open",
   }[os];
-  return `Not on your phone? Same Wi-Fi, ${first}. More: \`castable help\``;
+  return `Not on your phone? Same Wi-Fi, ${first}, then \`castable firewall\`. More: \`castable help\``;
+}
+
+/** The Public networks among those lines (`profile <alias>=Public`). */
+export function publicNetworks(lines: string[]): string[] {
+  return lines.flatMap((l) => {
+    const m = /^profile (.+)=Public$/.exec(l.trim());
+    return m ? [m[1]!] : [];
+  });
 }
 
 /**

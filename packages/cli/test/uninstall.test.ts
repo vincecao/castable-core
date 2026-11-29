@@ -1,0 +1,79 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { encodePs, firewallPlan, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
+import { uninstallPlan, type UninstallFacts } from "../src/uninstall.ts";
+
+const none = () => false;
+
+test("Windows firewall: one elevated PowerShell, old rules removed before this copy is allowed", () => {
+  const lines = windowsAdminLines("C:\\Users\\Ann's PC\\castable-receiver.exe", false);
+  assert.match(lines[0]!, /Remove-NetFirewallRule/);
+  assert.match(lines[1]!, /-Program 'C:\\Users\\Ann''s PC\\castable-receiver.exe'/);
+  assert.equal(lines.length, 2);
+  assert.match(windowsAdminLines("C:\\c.exe", true)[2]!, /Set-NetConnectionProfile -NetworkCategory Private/);
+  const [step] = firewallPlan({ os: "win32", receiver: "C:\\c.exe", port: undefined, has: none, makePrivate: false }).steps;
+  assert.equal(step!.program, "powershell.exe");
+  const outer = Buffer.from(step!.args.at(-1)!, "base64").toString("utf16le");
+  assert.match(outer, /Start-Process powershell.exe -Verb RunAs/);
+  assert.ok(outer.includes(encodePs(["$ErrorActionPreference = 'Stop'", "try {", ...windowsAdminLines("C:\\c.exe", false).map((l) => `  ${l}`), "  exit 0", "} catch { exit 1 }"].join("\n"))));
+});
+
+test("macOS and Linux firewall commands, and their undo", () => {
+  const mac = firewallPlan({ os: "darwin", receiver: "/opt/castable-receiver", port: 49494, has: none, makePrivate: false });
+  assert.deepEqual(mac.steps.map((s) => s.args[1]), ["--add", "--unblockapp"]);
+  assert.deepEqual(undoFirewallPlan({ os: "darwin", receiver: "/opt/castable-receiver", port: 49494, has: none })[0]!.args.slice(1), ["--remove", "/opt/castable-receiver"]);
+
+  const ufw = (p: string) => p === "ufw";
+  assert.deepEqual(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: ufw, makePrivate: false }).steps.map((s) => s.args.join(" ")), ["ufw allow 1900/udp", "ufw allow 50000/tcp"]);
+  assert.deepEqual(undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: ufw }).map((s) => s.args.join(" ")), ["ufw delete allow 1900/udp", "ufw delete allow 50000/tcp"]);
+  const fwd = (p: string) => p === "firewall-cmd";
+  assert.match(undoFirewallPlan({ os: "linux", receiver: "r", port: 0, has: fwd })[0]!.args.join(" "), /--remove-service=ssdp$/);
+  assert.equal(firewallPlan({ os: "linux", receiver: "r", port: undefined, has: none, makePrivate: false }).steps.length, 0);
+});
+
+const facts = (over: Partial<UninstallFacts> = {}): UninstallFacts => ({
+  os: "linux",
+  receiver: "/home/ann/Downloads/castable-0.0.4-linux-x64/castable-receiver",
+  cli: "/home/ann/Downloads/castable-0.0.4-linux-x64/castable",
+  paths: {
+    configDir: "/home/ann/.config/castable",
+    settingsFile: "/home/ann/.config/castable/config.toml",
+    playersFile: "/home/ann/.config/castable/players.toml",
+    logDir: "/home/ann/.config/castable/logs",
+    runtimeBases: ["/tmp"],
+  },
+  port: undefined,
+  has: none,
+  exists: () => true,
+  list: () => ["castable-0123456789ab", "castable-ffffffffffff", "castable-notes", "other"],
+  mine: (p) => p !== "/tmp/castable-ffffffffffff",
+  ...over,
+});
+
+test("uninstall removes Castable's folder, its own leftovers and the release folder, nothing else", () => {
+  const plan = uninstallPlan(facts());
+  assert.deepEqual(plan.remove, [
+    "/home/ann/.config/castable",
+    "/tmp/castable-0123456789ab",
+    "/home/ann/Downloads/castable-0.0.4-linux-x64/README.md",
+    "/home/ann/Downloads/castable-0.0.4-linux-x64/LICENSE",
+  ]);
+  assert.deepEqual(plan.programs, [facts().cli, facts().receiver]);
+  assert.equal(plan.folder, "/home/ann/Downloads/castable-0.0.4-linux-x64");
+});
+
+test("a settings file outside the folder goes too; a folder not named castable never does", () => {
+  const plan = uninstallPlan(facts({ paths: { ...facts().paths, configDir: "/home/ann", settingsFile: "/srv/c.toml" } }));
+  assert.ok(!plan.remove.includes("/home/ann"));
+  assert.ok(plan.remove.includes("/srv/c.toml"));
+  assert.ok(plan.remove.includes("/home/ann/.config/castable/players.toml"));
+});
+
+test("from a clone, or installed on the PATH, programs are handled without guessing a folder", () => {
+  const clone = uninstallPlan(facts({ cli: null }));
+  assert.deepEqual(clone.programs, []);
+  assert.match(clone.notes.join(" "), /clone/);
+  const onPath = uninstallPlan(facts({ cli: "/usr/local/bin/castable", receiver: "/usr/local/bin/castable-receiver" }));
+  assert.equal(onPath.folder, null);
+  assert.ok(!onPath.remove.some((p) => p.startsWith("/usr/local/bin")));
+});

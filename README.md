@@ -40,7 +40,8 @@ your PC", choose More info › Run anyway: the builds aren't signed yet.
 Windows, tick "Private networks" and choose Allow (and make sure your Wi-Fi is set to Private); on
 macOS, choose Allow for incoming connections and, if asked, let your terminal app find devices on
 the local network. Linux asks nothing, but a firewall (ufw, firewalld) blocks phones until you
-allow them. Details are in [Phones can't find it](#phones-cant-find-it).
+allow them. Missed it? Run `castable firewall`. Details are in
+[Phones can't find it](#phones-cant-find-it).
 
 If it doesn't start:
 
@@ -90,6 +91,8 @@ castable setup           # change name, player or port
 castable start           # live status: what's playing, from which phone, quality, position
 castable players         # which players this computer has
 castable report          # write a report to attach to an issue
+castable firewall        # let phones through this computer's firewall (asks for permission)
+castable uninstall       # remove Castable: firewall rules, settings, logs and the programs
 castable help            # the commands, and what to check when phones can't find this computer
 castable --version
 ```
@@ -109,8 +112,12 @@ and Korean; set `font = "Songti SC"` there to pick another, or `font = ""` for t
 
 A phone finds the receiver by asking the network "who's there?" (SSDP, UDP port 1900), then plays
 through the receiver's TCP port (49494 unless you chose another). Both must reach the computer.
-`castable help` prints the steps below for your OS, with your receiver's real path and port; on
-Windows it also warns when the network is Public or a firewall rule blocks Castable.
+**The quick fix is `castable firewall`:** it allows Castable through this computer's firewall,
+with the real path and port filled in. Windows asks once for permission (a UAC prompt), macOS and
+Linux for your password. On Windows it also removes old Block rules and, if your network is Public,
+offers to set it to Private (`castable firewall --private` does that without asking).
+`castable help` prints the steps below for your OS; on Windows it also warns when the network is
+Public or a firewall rule blocks Castable.
 
 **First, on every computer:**
 
@@ -129,7 +136,8 @@ Windows it also warns when the network is Public or a firewall rule blocks Casta
    internet › Wi-Fi (or Ethernet) › your network › Network profile type: **Private**.
 2. Windows Defender Firewall blocks `castable-receiver.exe`. Windows asks the first time it
    starts: tick Private networks, Allow. If you chose Cancel, missed the prompt, or moved or updated
-   Castable, open PowerShell **as administrator** and run (use your folder in the second line):
+   Castable, run `castable firewall` and choose Yes. By hand, the same in PowerShell **as
+   administrator** (use your folder in the second line):
 
    ```powershell
    Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule | Remove-NetFirewallRule
@@ -143,14 +151,15 @@ Windows it also warns when the network is Public or a firewall rule blocks Casta
 **macOS.**
 
 1. Firewall (System Settings › Network › Firewall): when asked whether `castable-receiver` may
-   accept incoming connections, choose Allow. To allow it by hand:
+   accept incoming connections, choose Allow, or run `castable firewall`. By hand:
    `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "$(which castable-receiver)"`, then
    the same with `--unblockapp` (outside your `PATH`, give the file's full path instead). "Block all incoming connections" (Firewall › Options) must be off.
 2. Local Network (macOS 15 and later): when asked whether your terminal app (Terminal, iTerm,
    VS Code…) may find devices on your local network, choose Allow. To change it later: System
    Settings › Privacy & Security › Local Network, then quit and reopen the terminal app.
 
-**Linux.** Allow UDP 1900 and the receiver's port if a firewall is on:
+**Linux.** Allow UDP 1900 and the receiver's port if a firewall is on. `castable firewall` does it
+for ufw and firewalld; by hand:
 
 ```sh
 sudo ufw allow 1900/udp && sudo ufw allow 49494/tcp                                   # ufw (Ubuntu, Mint, Debian)
@@ -162,6 +171,27 @@ time". Inside WSL 2 on Windows, phones can't reach Linux: run the Windows build 
 
 Castable listens on every network the computer has (Wi-Fi, Ethernet, VPN and virtual adapters such
 as Hyper-V, WSL or Docker), so a virtual adapter doesn't hide it from the Wi-Fi.
+
+## Uninstall
+
+```sh
+castable uninstall
+```
+
+It lists what it will remove and asks first (`--yes` skips the question):
+
+- the firewall rules: every Windows Firewall rule for `castable-receiver.exe` (one permission
+  prompt), the macOS firewall entry, or the ufw / firewalld rules for UDP 1900 and the port
+  (another app that needs UDP 1900 then has to allow it again);
+- Castable's folder (`~/.config/castable`, or `%APPDATA%\castable`): settings, your
+  `players.toml`, logs and reports, plus leftover player sockets in the temp folder;
+- `castable` and `castable-receiver`, and the unpacked release folder with its README and LICENSE.
+  On Windows they're deleted a moment after the command ends; in `/usr/local/bin` it asks for your
+  password.
+
+It leaves the players you installed (mpv, IINA, VLC), the downloaded archive, reports you saved
+elsewhere, and network settings you changed (a network set to Private stays Private). Quit
+`castable start` first. From a clone, the programs stay: delete the clone yourself.
 
 ## Players
 
