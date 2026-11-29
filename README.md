@@ -270,12 +270,13 @@ To publish, open **Actions → Bump version → Run workflow** on GitHub and pic
 (`scripts/bump-version.mjs`), commits "Release vX.Y.Z" to `main`, tags it, then runs
 `.github/workflows/release.yml`. That builds macOS (arm64, x64), Linux (x64, arm64) and Windows
 (x64), checks each starts, and creates the GitHub release with the archives and `SHA256SUMS`.
-Untick "Also build and publish the release" to only bump and tag.
+Untick "Also build and publish the release" to only bump and tag; to publish that tag later, open
+**Actions → Release → Run workflow** and type it in the "tag" box (for example `v0.0.2`).
 
 The same works by hand: `pnpm bump patch` (or `minor`, `major`, `1.2.3`), `cargo update --workspace`,
 commit, then push a matching tag (`git push origin v0.0.2`). A release published in the GitHub UI
-with a new tag gets its archives added the same way. Release → Run workflow builds and checks every
-platform without publishing.
+with a new tag gets its archives added the same way. Release → Run workflow with the "tag" box left
+empty builds and checks every platform without publishing, whichever branch or tag it runs from.
 
 CI also checks `castable-net` for `aarch64-linux-android` and `aarch64-apple-ios` (add them with
 `rustup target add`) and runs the TLA+ models with Java 21; see `.github/workflows/ci.yml`.

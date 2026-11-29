@@ -5,12 +5,20 @@ name: Release
 #   - "Bump version" (bump.yml) calls it with the tag it just pushed;
 #   - a tag like v0.0.1 is pushed, or a release is published in the GitHub UI
 #     (which creates its tag): the archives are added to that release;
-#   - Run workflow by hand: builds and checks only, publishes nothing.
+#   - Run workflow by hand with a tag: publishes that existing tag (for one
+#     "Bump version" made without releasing);
+#   - Run workflow by hand without a tag: builds and checks only, publishes
+#     nothing, whichever branch or tag it is started from.
 # The tag must match packages/cli/package.json and Cargo.toml.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag to publish, e.g. v0.0.2. Leave empty for a dry run.
+        type: string
+        default: ""
   workflow_call:
     inputs:
       tag:
@@ -19,8 +27,9 @@ on:
         required: true
 
 env:
-  # The tag being released: bump.yml's input, or the pushed tag. Empty for a dry run.
-  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+  # The tag being released: the input (bump.yml or Run workflow), or a pushed
+  # tag. Empty for a dry run, even when Run workflow is started from a tag.
+  TAG: ${{ inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
 
 permissions:
   contents: read
@@ -81,7 +90,7 @@ jobs:
 
   publish:
     needs: build
-    if: inputs.tag || startsWith(github.ref, 'refs/tags/')
+    if: inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     permissions:
       contents: write

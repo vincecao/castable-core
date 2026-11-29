@@ -21,11 +21,17 @@ if (!parts) fail(`${PACKAGES[0]} has version "${current}", not x.y.z`);
 
 const [major, minor, patch] = parts;
 const arg = process.argv[2];
-const next = {
+const bumps = {
   major: `${major + 1}.0.0`,
   minor: `${major}.${minor + 1}.0`,
   patch: `${major}.${minor}.${patch + 1}`,
-}[arg] ?? (SEMVER.test(arg ?? "") ? arg : fail("usage: bump-version.mjs patch | minor | major | x.y.z"));
+};
+// Own keys only: `constructor` or `toString` must not pass as a bump.
+const next = Object.hasOwn(bumps, arg ?? "")
+  ? bumps[arg]
+  : SEMVER.test(arg ?? "")
+    ? arg
+    : fail("usage: bump-version.mjs patch | minor | major | x.y.z");
 
 // Check every file first, then write: a mismatch changes nothing.
 // Only the version string is replaced, so each file keeps its own formatting.
