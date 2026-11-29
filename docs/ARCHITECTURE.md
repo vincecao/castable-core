@@ -294,7 +294,14 @@ The receiver binary is the **single source of OS facts**: the CLI asks it for th
 (`--players --json`), the settings path (`--print-config-path`) and the default name
 (`--print-default-name`) instead of re-implementing them in TypeScript.
 
-`packages/cli` (`pnpm castable`) has two screens, each a pure reducer with an Ink view:
+`packages/cli` runs two ways. Released, it is `castable`, one executable compiled with bun
+(`build-bin.ts`, which sets `CASTABLE_STANDALONE`), shipped beside `castable-receiver`: it finds the
+receiver next to itself (or via `$CASTABLE_RECEIVER` / `PATH`) and never builds it. From a clone,
+`pnpm castable` runs the TypeScript source through tsx and finds (or builds with cargo) the receiver
+in `target/`. `scripts/build-release.sh` packs both into `dist/`; `release.yml` runs it per platform
+on a `v*` tag and publishes a GitHub release.
+
+It has two screens, each a pure reducer with an Ink view:
 
 - **Setup wizard** (`wizard.ts`): `Step = name | player | port | review | done`. Arrow keys, Enter
   and Esc. Writes `config.toml`.
@@ -391,6 +398,7 @@ player programs), `shell-words` (player command lines; on Windows put paths in s
 | TLC on `fixed.cfg` / `naive.cfg` | `fixed` must pass, `naive` must fail (proves the model can catch the bugs) |
 | TLC on `models/system/*.cfg` | The whole system end to end (phone, core, screen, player, queues): `current-*` must pass, `before-fixes-*` must fail |
 | `pnpm typecheck && pnpm test` | Wire types against fixtures, CLI reducers |
+| `bun packages/cli/build-bin.ts` | The CLI still compiles to one executable and starts (`--version`) |
 | `scripts/fake-sender.sh` | Acts as a phone against a running receiver |
 | CI | All of the above on Linux, macOS and Windows |
 
@@ -421,8 +429,8 @@ The current design holds both rules (`current-*.cfg`); the design before the fix
 - Desktop app (Tauri) wiring `castable-net` to `@castable/player-web` and `@castable/ui`.
 - iOS and Android receivers using the same core (iOS needs Apple's multicast entitlement).
 - Other cast protocols (Chromecast, AirPlay) and sources (TVBox bridge) at the same seams.
-- Open: publish `@castable/protocol` to npm instead of the submodule; split the CLI into its own
-  package release.
+- Open: publish `@castable/protocol` to npm instead of the submodule; sign and notarize the macOS
+  builds; an install script or Homebrew tap for the release archives.
 
 ## Keeping this current
 

@@ -14,6 +14,10 @@ function Prepare({ onReady }: { onReady: (bin: string) => void }) {
   useEffect(() => {
     const found = sys.findReceiver();
     if (found) return onReady(found);
+    if (sys.standalone) {
+      setFailed(sys.missingReceiver);
+      return;
+    }
     if (!sys.hasCargo()) {
       setFailed("Rust isn't installed, so the receiver can't be built. Run scripts/setup, then try again.");
       return;

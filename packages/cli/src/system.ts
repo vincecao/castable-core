@@ -9,16 +9,34 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import type { PlayerInfo, Settings } from "./wizard.ts";
 
-/** The castable-core checkout this CLI ships in. */
+// Set by build-bin.ts when the CLI is compiled into one executable; unset under tsx.
+declare const CASTABLE_STANDALONE: boolean | undefined;
+declare const CASTABLE_VERSION: string | undefined;
+
+/** True in the released `castable` executable: no checkout, no cargo, the receiver sits beside it. */
+export const standalone = typeof CASTABLE_STANDALONE !== "undefined" && CASTABLE_STANDALONE;
+export const version = typeof CASTABLE_VERSION !== "undefined" ? CASTABLE_VERSION : "dev";
+
+/** The one hint shown when no receiver is found: standalone ships it beside castable; a clone builds it. */
+export const missingReceiver = standalone
+  ? "castable-receiver isn't next to castable. Download the release again and keep both files in one folder."
+  : "castable-receiver isn't built yet: run `castable setup` first.";
+
+/** The castable-core checkout this CLI ships in (only meaningful when not standalone). */
 export const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const EXE = process.platform === "win32" ? ".exe" : "";
 
-/** $CASTABLE_RECEIVER, then a built copy in this repo, then the PATH. */
+/** $CASTABLE_RECEIVER, then the copy beside the executable (standalone) or built in this repo, then the PATH. */
 export function findReceiver(): string | null {
+  const local = standalone
+    ? [join(dirname(process.execPath), `castable-receiver${EXE}`)]
+    : [
+        join(repoRoot, "target", "release", `castable-receiver${EXE}`),
+        join(repoRoot, "target", "debug", `castable-receiver${EXE}`),
+      ];
   const candidates = [
     process.env.CASTABLE_RECEIVER,
-    join(repoRoot, "target", "release", `castable-receiver${EXE}`),
-    join(repoRoot, "target", "debug", `castable-receiver${EXE}`),
+    ...local,
     ...(process.env.PATH ?? "").split(delimiter).map((d) => join(d, `castable-receiver${EXE}`)),
   ];
   return candidates.find((c): c is string => !!c && existsSync(c)) ?? null;

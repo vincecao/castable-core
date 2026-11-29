@@ -54,6 +54,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: The single-file CLI builds and starts
+        # A compiled binary resolves every import up front, unlike tsx.
+        run: |
+          bun packages/cli/build-bin.ts --outfile "$RUNNER_TEMP/castable"
+          "$RUNNER_TEMP/castable" --version
       - name: The setup wizard starts from any folder
         if: runner.os == 'Linux'
         run: |
