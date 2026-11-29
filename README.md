@@ -65,8 +65,9 @@ those streams fail there.
 | Linux | `sudo apt install mpv` (or your distribution's package manager) |
 | Windows | download it from [mpv.io/installation](https://mpv.io/installation/) |
 
-On macOS (with Homebrew) and Windows, you can also press `i` on mpv in the setup wizard to install
-it from there. Otherwise run the command, then `castable setup` and pick it.
+On macOS with Homebrew, you can also press `i` on mpv in the setup wizard to install it from there
+(on Windows, `i` works for VLC and ffplay through winget). Otherwise run the command, then
+`castable setup` and pick it.
 
 ## Everyday use
 

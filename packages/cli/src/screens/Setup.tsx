@@ -17,7 +17,14 @@ function Setup({ bin, onDone }: { bin: string; onDone: (start: boolean) => void 
     if (!installing) return;
     sys
       .installPlayer(installing, (line) => dispatch({ type: "install-output", line }))
-      .then((ok) => dispatch({ type: "install-finished", ok, players: sys.listPlayers(bin) }));
+      .then((ok) => {
+        // The receiver can fail to answer (moved, or broken by the install): that's a failed install, not a hang.
+        try {
+          dispatch({ type: "install-finished", ok, players: sys.listPlayers(bin) });
+        } catch {
+          dispatch({ type: "install-finished", ok: false, players: state.choices.filter((c) => c.name !== "log") });
+        }
+      });
   }, [installing]);
   useEffect(() => {
     if (state.step.kind !== "done") return;

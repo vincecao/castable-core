@@ -121,3 +121,11 @@ test("a failed install says so and goes back; sudo commands aren't run", () => {
   const apt = { ...missing, install: "sudo apt install mpv" };
   assert.equal(press(initial([apt], {}, "x"), enter, { type: "up" }, "i").step.kind, "player");
 });
+
+test("an install whose player vanished from the list is a failure, not another player's success", () => {
+  const missing: PlayerInfo = { name: "mpv", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install mpv" };
+  let s = press(initial([players[0]!, missing], {}, "x"), enter, { type: "up" }, "i");
+  s = reduce(s, { type: "install-finished", ok: true, players: [players[0]!] });
+  assert.equal(s.step.kind === "install" && s.step.status, "failed");
+  assert.match(s.error ?? "", /still isn't found/);
+});

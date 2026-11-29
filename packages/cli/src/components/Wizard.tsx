@@ -52,7 +52,7 @@ function Wizard({ state, settingsPath }: { state: State; settingsPath: string })
           <List cursor={step.cursor} items={choices.map((c) => ({ label: c.name, note: playerNote(c), muted: !c.installed }))} />
           <Box marginTop={1} flexDirection="column">
             <Text dimColor>Many streams only play with the headers the phone sent (Referer, User-Agent).</Text>
-            <Text dimColor>mpv, IINA and VLC send them; the others can fail on those streams.</Text>
+            <Text dimColor>Pick one whose description says it sends them; the others can fail on those streams.</Text>
           </Box>
           {!error && cursorPlayer && !cursorPlayer.installed && cursorPlayer.install && (
             <Box marginTop={1}>

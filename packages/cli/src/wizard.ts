@@ -235,8 +235,9 @@ export function reduce(state: State, key: Key | InstallEvent): State {
         case "install-finished": {
           if (step.status !== "running") return state;
           const fresh = playerChoices(key.players);
-          const cursor = Math.max(0, fresh.findIndex((c) => c.name === step.player));
-          const installed = fresh[cursor]?.installed === true;
+          const found = fresh.findIndex((c) => c.name === step.player);
+          const cursor = found >= 0 ? found : Math.min(step.cursor, fresh.length - 1);
+          const installed = found >= 0 && fresh[found]!.installed;
           if (key.ok && installed) return { ...state, choices: fresh, step: { kind: "player", cursor }, error: null };
           return {
             ...state,

@@ -73,12 +73,13 @@ export function buildReceiver(onLine: (line: string) => void): Promise<boolean> 
  */
 export function installPlayer(command: string, onLine: (line: string) => void): Promise<boolean> {
   const [program = "", ...args] = command.split(/\s+/);
-  if (program === "winget") args.push("--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity");
+  if (program === "winget") args.push("--accept-package-agreements", "--accept-source-agreements");
   return new Promise((resolve) => {
     const child = spawn(program, args, {
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, NONINTERACTIVE: "1", HOMEBREW_NO_ENV_HINTS: "1" },
-      shell: process.platform === "win32",
+      // No shell, even on Windows (winget is a real executable): the command comes from a
+      // players.toml, and a shell would run anything after a `&` or `|` in it.
     });
     for (const stream of [child.stdout, child.stderr]) {
       createInterface({ input: stream }).on("line", onLine);
