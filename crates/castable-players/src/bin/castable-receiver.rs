@@ -23,14 +23,16 @@
 //! the user's own in the same folder.
 
 use castable_net::{player::assume_loaded, CastError, Config, ErrorCode, Handle, Player, PlayerCommand};
-use castable_players::{report, settings_file, Control, External, LogFormat, PlayerSpec, Registry, Settings};
+use castable_players::{
+    config_dir, report, settings_file, user_file, Control, External, LogFormat, PlayerSpec, Registry, Settings,
+};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
 const USAGE: &str = "castable-receiver [--name NAME] [--player NAME|'COMMAND {url}'|log] [--port PORT]
                   [--log pretty|json] [--log-file PATH | --no-log-file] [--config PATH]
-                  [--players [--json]] [--print-config-path] [--print-default-name]
+                  [--players [--json]] [--print-config-path] [--print-paths] [--print-default-name]
                   [--report [PATH]] [--control stdin]";
 
 /// The chosen player: one from the registry, or none (log only).
@@ -68,6 +70,8 @@ struct Flags {
     list: bool,
     json: bool,
     print_config_path: bool,
+    /// `--print-paths`: every file and folder Castable keeps on this OS, as JSON (for `castable uninstall`).
+    print_paths: bool,
     /// `--print-default-name`: the name a fresh install shows (the setup wizard's suggestion).
     print_default_name: bool,
     /// Where this run's detailed log goes; `None` with `--no-log-file`.
@@ -131,6 +135,7 @@ fn flags() -> Flags {
             "--players" => f.list = true,
             // For the setup wizard: where settings live on this OS, so it never guesses.
             "--print-config-path" => f.print_config_path = true,
+            "--print-paths" => f.print_paths = true,
             "--print-default-name" => f.print_default_name = true,
             "--json" => f.json = true,
             "--control" => match value().as_str() {
@@ -138,7 +143,8 @@ fn flags() -> Flags {
                 other => fail(bad_arg(format!("--control takes stdin, not {other}"))),
             },
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{USAGE}\n\nPhones find it on UDP 1900 and play through the TCP port (49494 unless --port).");
+                println!("If they can't find it, run `castable help` for the firewall and network steps on this OS.");
                 std::process::exit(0);
             }
             other => fail(bad_arg(format!("unknown argument {other}\n{USAGE}"))),
@@ -218,6 +224,7 @@ async fn main() -> std::io::Result<()> {
         list: show_list,
         json,
         print_config_path,
+        print_paths,
         print_default_name,
         log_file,
         report: report_to,
@@ -225,6 +232,24 @@ async fn main() -> std::io::Result<()> {
     } = flags();
     if print_default_name {
         println!("{}", castable_net::profile::default_name());
+        return Ok(());
+    }
+    if print_paths {
+        let show = |p: Option<PathBuf>| p.map(|p| p.display().to_string());
+        let paths = serde_json::json!({
+            "configDir": show(config_dir()),
+            "settingsFile": show(config.clone().or_else(settings_file)),
+            "playersFile": show(user_file()),
+            "logDir": show(report::log_dir()),
+            // Where mpv's control sockets go (a castable-<id> folder per run); Windows uses named pipes.
+            "runtimeBases": if cfg!(unix) {
+                std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).into_iter().chain([std::env::temp_dir()])
+                    .map(|p| p.display().to_string()).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            },
+        });
+        println!("{paths}");
         return Ok(());
     }
     if print_config_path {

@@ -2,12 +2,15 @@
 // ask it for players and the settings path, read and write settings, run it.
 // The receiver is the source of truth for anything OS-specific.
 
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, delimiter } from "node:path";
+import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join, delimiter, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
+import { WIN_RULES } from "./firewall.ts";
+import type { Paths } from "./cleanup.ts";
+import { LEDGER_FILE, parseLedger, withInstalled, without, type Installed } from "./players.ts";
+import { patchToml, RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
 
 // Set by build-bin.ts when the CLI is compiled into one executable; unset under tsx.
 declare const CASTABLE_STANDALONE: boolean | undefined;
@@ -42,6 +45,73 @@ export function findReceiver(): string | null {
   return candidates.find((c): c is string => !!c && existsSync(c)) ?? null;
 }
 
+/** The newest modification time among the receiver's sources (crates/, Cargo.toml, Cargo.lock). */
+function newestSource(): number {
+  let newest = 0;
+  const visit = (path: string) => {
+    let st;
+    try {
+      st = statSync(path);
+    } catch {
+      return;
+    }
+    if (st.isDirectory()) {
+      for (const name of readdirSync(path)) if (name !== "target" && !name.startsWith(".")) visit(join(path, name));
+    } else newest = Math.max(newest, st.mtimeMs);
+  };
+  for (const p of ["crates", "Cargo.toml", "Cargo.lock"]) visit(join(repoRoot, p));
+  return newest;
+}
+
+/**
+ * From a clone: whether `bin` is this checkout's own build (in target/) and
+ * older than its Rust source, as after a `git pull`. A stale receiver lacks
+ * flags this CLI asks for. Never for a release, $CASTABLE_RECEIVER or the PATH.
+ */
+export function staleBuild(bin: string): boolean {
+  if (standalone) return false;
+  const rel = relative(join(repoRoot, "target"), bin);
+  if (rel.startsWith("..") || isAbsolute(rel)) return false;
+  try {
+    return newestSource() > statSync(bin).mtimeMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rebuilds a stale receiver before a terminal command (the screens show it in
+ * Prepare instead). Cargo's own output shows; true when the receiver is fresh.
+ */
+export function freshenReceiver(): boolean {
+  const bin = findReceiver();
+  if (!bin || !staleBuild(bin) || !hasCargo()) return true;
+  console.error("The receiver is older than its source (a pull since it was built): rebuilding it…");
+  const r = spawnSync("cargo", ["build", "--release", "-p", "castable-players", "--bin", "castable-receiver"], {
+    cwd: repoRoot,
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
+  if (r.status === 0) markBuilt();
+  return r.status === 0;
+}
+
+/**
+ * After a successful build: cargo leaves the binary alone when nothing it
+ * tracks changed, so its time is set to now, or the next run would call it
+ * stale again.
+ */
+function markBuilt(): void {
+  const bin = findReceiver();
+  if (!bin) return;
+  try {
+    const now = new Date();
+    utimesSync(bin, now, now);
+  } catch {
+    // read-only: it's rebuilt (a no-op) next time too
+  }
+}
+
 export function hasCargo(): boolean {
   try {
     execFileSync("cargo", ["--version"], { stdio: "ignore" });
@@ -62,7 +132,10 @@ export function buildReceiver(onLine: (line: string) => void): Promise<boolean> 
       createInterface({ input: stream }).on("line", onLine);
     }
     cargo.on("error", () => resolve(false));
-    cargo.on("close", (code) => resolve(code === 0));
+    cargo.on("close", (code) => {
+      if (code === 0) markBuilt();
+      resolve(code === 0);
+    });
   });
 }
 
@@ -97,9 +170,16 @@ export interface Install {
  * closed and winget is told to accept its agreements. brew neither updates
  * itself nor upgrades other packages first, so it installs only what's asked.
  */
-export function installPlayer(command: string, onLine: (line: string) => void): Install {
+/**
+ * Runs a package manager command (brew or winget, never through a shell),
+ * streaming its output lines: a player's install, or its removal.
+ */
+export function runPackage(command: string, onLine: (line: string) => void): Install {
   const [program = "", ...args] = command.split(/\s+/);
-  if (program === "winget") args.push("--accept-package-agreements", "--accept-source-agreements");
+  if (program === "winget") {
+    // Never stop to ask: there is no one to answer under the screens.
+    args.push(...(args[0] === "install" ? ["--accept-package-agreements"] : []), "--accept-source-agreements");
+  }
   let child: ChildProcess | null = null;
   const done = new Promise<InstallResult>((resolve) => {
     let settled = false;
@@ -220,7 +300,8 @@ export type PlayerKey =
   | "mute"
   | "slower"
   | "faster"
-  | "back";
+  | "back"
+  | "reopen";
 
 /** Presses a player key on the running receiver; it acts on what it shows now. */
 export function sendKey(child: ChildProcess, key: PlayerKey): void {
@@ -265,4 +346,153 @@ export function stopReceiver(child: ChildProcess): void {
   child.stdin?.end();
   const force = setTimeout(() => child.kill(process.platform === "win32" ? undefined : "SIGINT"), 3000);
   child.once("exit", () => clearTimeout(force));
+}
+
+/**
+ * Windows only: the network profiles and castable-receiver's firewall rules,
+ * as lines for `windowsWarnings` (help.ts). Empty when PowerShell can't tell.
+ */
+export function windowsNetworkLines(): string[] {
+  if (process.platform !== "win32") return [];
+  const script = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    'Get-NetConnectionProfile | ForEach-Object { "profile $($_.InterfaceAlias)=$($_.NetworkCategory)" }',
+    `${WIN_RULES} |`,
+    '  ForEach-Object { "rule $($_.Action) $($_.Enabled) $($_.Profile)" }',
+  ].join("\n");
+  try {
+    const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      timeout: 20_000,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    return out.split(/\r?\n/).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** The saved port, if the receiver can say where settings are. */
+export function savedPort(bin: string | null): number | undefined {
+  try {
+    return bin ? readSettings(settingsPath(bin)).port : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Every file and folder Castable keeps on this OS, from the receiver. Null
+ * when it can't say: a receiver older than `--print-paths` (a stale build in a
+ * clone, an old copy on the PATH or in $CASTABLE_RECEIVER).
+ */
+export function receiverPaths(bin: string): Paths | null {
+  try {
+    return JSON.parse(ask(bin, ["--print-paths"])) as Paths;
+  } catch {
+    return null;
+  }
+}
+
+export const listDir = (dir: string): string[] => {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
+
+/** Whether this user owns `path` (always true on Windows, which has no uid here). */
+export function ownedByMe(path: string): boolean {
+  if (typeof process.getuid !== "function") return true;
+  try {
+    return lstatSync(path).uid === process.getuid();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deletes a file or folder. With `sudo` (the programs only), retries as root
+ * on Unix when the folder isn't ours to write (say, /usr/local/bin).
+ * The error message, or null when it's gone.
+ */
+export function removePath(path: string, sudo = false): string | null {
+  try {
+    rmSync(path, { recursive: true, force: true });
+    return null;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (sudo && process.platform !== "win32" && (code === "EACCES" || code === "EPERM")) {
+      const r = spawnSync("sudo", ["rm", "-rf", "--", path], { stdio: "inherit" });
+      if (r.status === 0) return null;
+    }
+    return code === "EBUSY" || code === "EPERM" ? `${code}: in use? Quit \`castable start\` and the player, then try again` : String(e);
+  }
+}
+
+/** Removes a folder only if it's empty. */
+export function removeIfEmpty(dir: string): void {
+  try {
+    rmdirSync(dir);
+  } catch {
+    // not empty, or already gone: leave it
+  }
+}
+
+/**
+ * Windows can't delete a running .exe, so a detached cmd waits for castable
+ * to exit, then deletes the programs and the folder (if it's then empty).
+ */
+export function removeAfterExit(programs: string[], folder: string | null): void {
+  const q = (p: string) => `"${p}"`;
+  const script = [
+    "ping -n 3 127.0.0.1 >nul",
+    `del /f /q ${programs.map(q).join(" ")}`,
+    ...(folder ? [`rmdir ${q(folder)}`] : []),
+  ].join(" & ");
+  spawn("cmd.exe", ["/d", "/s", "/c", `"${script}"`], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    windowsVerbatimArguments: true,
+  }).unref();
+}
+
+/** Installs a player: the one install path for setup's `i` and `castable players install`. */
+export const installPlayer = runPackage;
+
+/** Castable's own folder (settings, logs, the ledger), from the receiver. */
+export function castableDir(bin: string): string {
+  return receiverPaths(bin)?.configDir ?? dirname(settingsPath(bin));
+}
+
+const ledgerPath = (bin: string) => join(castableDir(bin), LEDGER_FILE);
+
+/** The players Castable installed on this computer. */
+export function readLedger(bin: string): Installed[] {
+  try {
+    return parseLedger(readFileSync(ledgerPath(bin), "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+export function writeLedger(bin: string, ledger: Installed[]): void {
+  const path = ledgerPath(bin);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(ledger, null, 2)}\n`);
+}
+
+/** Records that Castable installed `name` with `install`, so `players -D` and reset can take it back. */
+export const recordInstalled = (bin: string, name: string, install: string): void =>
+  writeLedger(bin, withInstalled(readLedger(bin), { name, install, at: new Date().toISOString() }));
+
+export const forgetInstalled = (bin: string, name: string): void => writeLedger(bin, without(readLedger(bin), name));
+
+/** Sets some settings, keeping every other line of config.toml (comments, font...). */
+export function updateSettings(bin: string, patch: Partial<Settings>): void {
+  const path = settingsPath(bin);
+  writeSettings(path, patchToml(existsSync(path) ? readFileSync(path, "utf8") : null, patch));
 }

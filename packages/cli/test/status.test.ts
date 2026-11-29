@@ -38,11 +38,49 @@ test("folds a real cast into the status screen", () => {
       "NO_MEDIA_PRESENT → TRANSITIONING",
       "quality: 1080p · 1920×1080 · H.264 · 23.98 fps | AAC · 48 kHz · stereo",
       "TRANSITIONING → PLAYING",
-      "seek to 0:15",
+      "→ seek to 0:15",
     ],
   );
   assert.match(s.recent[0]!.at, /^\d\d:\d\d:\d\d$/);
   assert.equal(s.problem, null);
+});
+
+test("every control action says where it came from and what changed, with its value", () => {
+  const log = (fields: string) => `{${at("21:00:00")},"level":"INFO",${fields}}`;
+  const lines = [
+    log(`"message":"control","action":"Pause"`),
+    log(`"message":"control","action":"SetVolume"`),
+    log(`"message":"player command","command":"volume","volume":30`),
+    log(`"message":"screen press","command":"volume","gen":1`),
+    log(`"message":"player command","command":"volume","volume":35`),
+    log(`"message":"player command","command":"mute","muted":true`),
+    log(`"message":"player command","command":"mute","muted":false`),
+    log(`"message":"player command","command":"rate","rate":1.25`),
+    log(`"message":"player command","command":"track","kind":"Subtitle","id":"none"`),
+    log(`"message":"player command","command":"track","kind":"Audio","id":"2"`),
+    log(`"message":"screen press","command":"sleep_timer","minutes":30`),
+    log(`"message":"key does nothing now","key":"seek-forward","reason":"nothing is playing"`),
+    log(`"message":"screen press refused","command":"seek","code":"E602","error":"transition_not_available","summary":"that can't be done right now"`),
+  ];
+  const texts = (ls: string[]) => ls.reduce(fold, initialStatus).recent.map((r) => r.text);
+  assert.deepEqual(texts(lines.slice(0, 3)), ["phone: pause", "phone: volume", "→ volume 30"]);
+  const s = lines.slice(3).reduce(fold, initialStatus);
+  assert.deepEqual(
+    s.recent.map((r) => r.text),
+    [
+      "you: volume",
+      "→ volume 35",
+      "→ muted",
+      "→ sound on",
+      "→ speed 1.25×",
+      "→ subtitles off",
+      "→ audio: track 2",
+      "you: sleep timer 30 min",
+      "you: seek forward: nothing is playing",
+      "can't seek: E602 transition_not_available: that can't be done right now",
+    ],
+  );
+  assert.equal(s.recent.at(-1)?.tone, "warn");
 });
 
 test("a new cast clears the last one's quality, position and problem", () => {
@@ -68,9 +106,15 @@ test("refusals and notes show in the list", () => {
   assert.equal(s.problem, "couldn't write a report");
 });
 
-test("a closed player says how to get it back", () => {
-  const s = fold(initialStatus, `{"level":"INFO","message":"player event","event":"closed","gen":1}`);
-  assert.equal(s.recent.at(-1)?.text, "player closed: Play opens it again");
+test("a closed player says how to get it back, until it's open again", () => {
+  let s = lines.reduce(fold, initialStatus);
+  s = fold(s, `{"level":"INFO","message":"player event","event":"closed","gen":1}`);
+  s = fold(s, `{"level":"INFO","message":"transport","from":"PLAYING","to":"STOPPED","gen":1}`);
+  assert.equal(s.recent.at(-1)?.text, "PLAYING → STOPPED");
+  assert.ok(s.recent.some((r) => r.text === "player closed: press o (or space) to open it again where it was"));
+  assert.equal(s.playerClosed, true, "still closed while stopped");
+  s = fold(s, `{"level":"INFO","message":"transport","from":"STOPPED","to":"TRANSITIONING","gen":2}`);
+  assert.equal(s.playerClosed, false, "reopening");
 });
 
 test("helpers", () => {

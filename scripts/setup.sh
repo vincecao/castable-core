@@ -50,4 +50,5 @@ say "4/4 The receiver"
 cargo build --release -p castable-players --bin castable-receiver
 
 say "Opening the setup wizard"
+echo "If phones can't find this computer, run: node packages/cli/bin/castable.mjs help (firewall steps)"
 exec node packages/cli/bin/castable.mjs setup

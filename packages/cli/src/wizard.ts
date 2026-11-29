@@ -380,14 +380,29 @@ export function reduce(state: State, key: Key | InstallEvent): State {
 }
 
 /** The settings file, as castable-receiver reads it (crates/castable-players/src/settings.rs). */
-export function toToml(s: Settings): string {
+/**
+ * `text` (a config.toml, or null for none yet) with `patch`'s keys set, every
+ * other line kept as it was (comments, `font`, keys this CLI doesn't know).
+ * Setup and `castable players use` write settings only through this.
+ */
+export function patchToml(text: string | null, patch: Partial<Settings>): string {
   const str = (v: string) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-  return [
-    "# Written by `castable setup`. Edit by hand or run it again.",
-    `name = ${str(s.name)}`,
-    `player = ${str(s.player)}`,
-    `port = ${s.port}`,
-    `log = ${str(s.log)}`,
-    "",
-  ].join("\n");
+  const value = (k: keyof Settings, v: string | number) => (k === "port" ? String(v) : str(String(v)));
+  const lines = text === null ? ["# Written by `castable setup`. Edit by hand or run it again."] : text.replace(/\r?\n$/, "").split(/\r?\n/);
+  const left = new Map(Object.entries(patch).filter(([, v]) => v !== undefined) as [keyof Settings, string | number][]);
+  // Only top-level keys: a `[table]` header starts keys that belong to that table.
+  const tables = lines.findIndex((l) => /^\s*\[/.test(l));
+  const top = tables === -1 ? lines.length : tables;
+  const out = lines.slice(0, top).map((line) => {
+    const key = /^\s*(\w+)\s*=/.exec(line)?.[1] as keyof Settings | undefined;
+    if (!key || !left.has(key)) return line;
+    const v = left.get(key)!;
+    left.delete(key);
+    return `${key} = ${value(key, v)}`;
+  });
+  for (const [k, v] of left) out.push(`${k} = ${value(k, v)}`);
+  return `${[...out, ...lines.slice(top)].join("\n")}\n`;
 }
+
+/** A fresh settings file (the first setup). */
+export const toToml = (s: Settings): string => patchToml(null, s);

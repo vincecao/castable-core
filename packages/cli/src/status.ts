@@ -63,6 +63,8 @@ export interface Status {
   recent: Recent[];
   /** The last warning or error, until the next cast. */
   problem: string | null;
+  /** The player's window was closed with a cast still on: `o` opens it again where it was. */
+  playerClosed: boolean;
 }
 
 export const initialStatus: Status = {
@@ -74,13 +76,54 @@ export const initialStatus: Status = {
   sender: null,
   recent: [],
   problem: null,
+  playerClosed: false,
 };
 
 type Line = Record<string, unknown>;
 const str = (v: unknown) => (typeof v === "string" ? v : v === undefined || v === null ? "" : String(v));
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
-const MAX_RECENT = 8;
+const MAX_RECENT = 10;
+
+/** `seek-forward`, `sleep_timer` → "seek forward", "sleep timer". */
+const words = (name: string) => name.replace(/[-_]/g, " ");
+
+/** A phone's control actions, as people say them (UPnP names otherwise, spaced). */
+const PHONE_ACTIONS: Readonly<Record<string, string>> = {
+  SetAVTransportURI: "cast",
+  Play: "play",
+  Pause: "pause",
+  Stop: "stop",
+  Seek: "seek",
+  SetVolume: "volume",
+  SetMute: "mute",
+};
+
+const TRACK_KINDS: Readonly<Record<string, string>> = { Audio: "audio", Video: "video", Subtitle: "subtitles" };
+
+/** What the player was told, with its value: "volume 55", "muted", "speed 1.25×", "subtitles off". */
+export function commandText(l: Line): string {
+  const command = str(l.command);
+  switch (command) {
+    case "volume":
+      return `volume ${num(l.volume) ?? "?"}`;
+    case "mute":
+      return l.muted === true ? "muted" : "sound on";
+    case "rate":
+      return `speed ${num(l.rate) ?? "?"}×`;
+    case "track": {
+      const kind = TRACK_KINDS[str(l.kind)] ?? (words(str(l.kind)).toLowerCase() || "track");
+      const id = str(l.id);
+      return id === "" || id === "none" ? `${kind} off` : `${kind}: track ${id}`;
+    }
+    case "seek": {
+      const to = num(l.to_s);
+      return to === null ? "seek" : `seek to ${clock(to)}`;
+    }
+    default:
+      return words(command);
+  }
+}
 
 /** "ExampleCast/1.0 (Linux; Android 14)" → "ExampleCast 1.0": the first product in a User-Agent. */
 export function appOf(userAgent: string): string {
@@ -124,12 +167,21 @@ const HANDLERS: Record<string, Handler> = {
   note: (_s, l, say) =>
     l.level === "WARN" ? say(str(l.text), { problem: str(l.text) }, "warn") : say(str(l.text)),
   "cast from": (s, l) => ({ ...s, sender: { ip: str(l.peer), app: appOf(str(l.user_agent)) } }),
-  transport: (_s, l, say) => say(`${str(l.from)} → ${str(l.to)}`, { state: str(l.to) as TransportState }),
+  // Leaving STOPPED (playing again, loading a new cast) means the player is open again.
+  transport: (s, l, say) => {
+    const state = str(l.to) as TransportState;
+    return say(`${str(l.from)} → ${str(l.to)}`, { state, playerClosed: s.playerClosed && state === "STOPPED" });
+  },
+  // Where an action came from (the phone, your keys) and what the player was told, with its value.
+  control: (_s, l, say) => say(`phone: ${PHONE_ACTIONS[str(l.action)] ?? words(str(l.action))}`),
+  "screen press": (_s, l, say) => {
+    const minutes = num(l.minutes);
+    return say(`you: ${words(str(l.command))}${minutes !== null ? ` ${minutes} min` : ""}`);
+  },
+  "key does nothing now": (_s, l, say) => say(`you: ${words(str(l.key))}: ${str(l.reason) || "does nothing now"}`),
+  "screen press refused": (_s, l, say) => say(`can't ${words(str(l.command))}: ${errorText(l) ?? str(l.code)}`, {}, "warn"),
   "player command": (s, l, say) => {
-    if (l.command !== "load") {
-      const to = num(l.to_s);
-      return say(`${str(l.command)}${to !== null ? ` to ${clock(to)}` : ""}`);
-    }
+    if (l.command !== "load") return say(`→ ${commandText(l)}`);
     const now: Source = {
       title: str(l.title) || str(l.url),
       url: str(l.url),
@@ -138,7 +190,7 @@ const HANDLERS: Record<string, Handler> = {
       live: l.live === true,
       from: s.sender,
     };
-    return say(`cast: ${now.title}`, { now, quality: null, position: null, sender: null, problem: null });
+    return say(`cast: ${now.title}`, { now, quality: null, position: null, sender: null, problem: null, playerClosed: false });
   },
   "media info": (s, l, say) => {
     const quality = { summary: str(l.summary), decoder: str(l.decoder) };
@@ -153,7 +205,7 @@ const HANDLERS: Record<string, Handler> = {
         return say(`failed: ${text}`, { problem: text }, "warn");
       }
       case "closed":
-        return say("player closed: Play opens it again");
+        return say("player closed: press o (or space) to open it again where it was", { playerClosed: true });
       default:
         return s;
     }

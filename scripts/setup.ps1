@@ -53,5 +53,7 @@ Say "4/4 The receiver"
 cargo build --release -p castable-players --bin castable-receiver
 
 Say "Opening the setup wizard"
-Write-Host "Windows may ask to allow castable-receiver on private networks: allow it, so phones can find it."
+Write-Host "When Windows Firewall asks about castable-receiver, tick Private networks and choose Allow."
+Write-Host "Phones find this computer only on a Private network: Settings > Network & internet > your Wi-Fi > Private."
+Write-Host "If phones still can't find it, run: node packages\cli\bin\castable.mjs help"
 node packages\cli\bin\castable.mjs setup
