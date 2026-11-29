@@ -64,11 +64,12 @@ send none, so those streams fail there.
 | --- | --- | --- |
 | macOS | IINA (built on mpv; a prebuilt app) | `brew install --cask iina`, or download from [iina.io](https://iina.io) |
 | Linux | mpv | `sudo apt install mpv` (or your distribution's package manager) |
-| Windows | mpv | download it from [mpv.io/installation](https://mpv.io/installation/) |
+| Windows | mpv | `winget install shinchiro.mpv` (a third-party repackage of mpv's builds), or the official ones from [mpv.io/installation](https://mpv.io/installation/) |
 
 On macOS, `brew install mpv` works too, but on an Intel Mac Homebrew may build it from source, which
-can take hours. In the setup wizard, press `i` on a player to install it from there: IINA on macOS,
-VLC and ffplay on Windows (winget). On Linux, run the command shown, then `castable setup` again.
+can take hours. In the setup wizard, press `i` on a player to install it from there: IINA on macOS (Homebrew),
+mpv, VLC and ffplay on Windows (winget). If it fails, the screen shows why, and `i` tries again. On
+Linux, run the command shown, then `castable setup` again.
 
 ## Everyday use
 

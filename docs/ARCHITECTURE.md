@@ -237,7 +237,8 @@ Desktop players are **data, not code**. `crates/castable-players/players.toml` l
 [players.mpv]
 description = "plays almost anything and sends the stream's headers, so the most casts work"
 recommended = ["linux", "windows"]   # listed first in the setup wizard there (true: everywhere)
-install = { macos = "brew install mpv", linux = "sudo apt install mpv" }   # shown when missing
+install = { macos = "brew install mpv", linux = "sudo apt install mpv", windows = "winget install shinchiro.mpv" }   # shown when missing
+install_note = { windows = "a third-party repackage of mpv's builds (not from mpv.io); ..." }   # shown beside it
 program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe"]   # first one found is used
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",
         "--force-media-title={title}", "--http-header-fields-append={header}", "--", "{url}"]
@@ -315,7 +316,9 @@ It has two screens, each a pure reducer with an Ink view:
   or a missing package manager, is shown as what to do instead). `Setup.tsx` runs it without a
   shell, streams its output into the reducer, and asks the receiver for players again when it
   exits (on exit, not on its pipes closing). Esc stops it; the screen shows elapsed time, a note
-  after a minute without output, and a warning when it builds from source. Writes `config.toml`.
+  after a minute without output, and a warning when it builds from source. A failed install keeps
+  the installer's last lines, says how it ended and the likely cause (`installFailure`: cancelled,
+  network, permissions, disk, another install running, unknown package), and `i` tries again. Writes `config.toml`.
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
   (`ready`, `transport`, `player command`, `player event`, `control refused`) into a status view.
   Keys: `q` stop, `l` open the log file (its path comes in the `ready` line), `r` write a report

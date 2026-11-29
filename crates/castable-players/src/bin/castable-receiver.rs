@@ -161,6 +161,7 @@ fn list(registry: &Registry, json: bool) {
                 "installed": spec.runs_here() && spec.resolve_program().is_some(),
                 "recommended": spec.recommended_here(),
                 "install": spec.install_here(),
+                "installNote": spec.install_note_here(),
             })
         })
         .collect();

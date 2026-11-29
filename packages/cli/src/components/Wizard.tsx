@@ -57,16 +57,27 @@ function Installing({ step, state }: { step: Extract<State["step"], { kind: "ins
     <Frame
       title={`Installing ${step.player}`}
       step="2 of 4"
-      hint={running ? "Esc stop · Ctrl+C quit" : "Enter or Esc back · Ctrl+C quit"}
+      hint={running ? "Esc stop · Ctrl+C quit" : "i try again · Enter or Esc back · Ctrl+C quit"}
     >
       <Box gap={1}>
         {running ? <Spinner /> : <Text color="yellow">✗</Text>}
         <Text bold>{step.command}</Text>
         {running && <Text dimColor>{clock(elapsed)}</Text>}
       </Box>
-      <Text dimColor wrap="truncate-end">
-        {step.last}
-      </Text>
+      {running ? (
+        <Text dimColor wrap="truncate-end">
+          {step.last}
+        </Text>
+      ) : (
+        // What it said last, which usually says why.
+        <Box flexDirection="column">
+          {step.tail.map((line, i) => (
+            <Text key={i} dimColor wrap="truncate-end">
+              {line}
+            </Text>
+          ))}
+        </Box>
+      )}
       {running && step.building && (
         <Box marginTop={1}>
           <Text color="yellow">
@@ -129,6 +140,9 @@ function Wizard({ state, settingsPath }: { state: State; settingsPath: string })
                 </Text>
               )}
             </Box>
+          )}
+          {!error && cursorPlayer && !cursorPlayer.installed && cursorPlayer.installNote && (
+            <Text dimColor>Note: {cursorPlayer.installNote}.</Text>
           )}
           <Problem text={error} />
         </Frame>

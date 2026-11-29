@@ -12,8 +12,16 @@ export interface PlayerInfo {
   installed: boolean;
   /** Listed first and marked "recommended". */
   recommended?: boolean;
-  /** How to install it here: a command, or where to download it. */
+  /**
+   * How to install it here: a command, or where to download it.
+   *
+   * @todo Let people point Castable at a player they already installed somewhere it doesn't
+   * look (for example their own mpv folder), instead of only the registry's program candidates
+   * and the PATH. Until then, an mpv outside those is reached with `--player 'PATH {url}'`.
+   */
   install?: string | null;
+  /** A note beside `install`, such as who publishes the package (shinchiro.mpv on Windows is a third-party repackage). */
+  installNote?: string | null;
 }
 
 export interface Settings {
@@ -51,6 +59,8 @@ export type Step =
       cursor: number;
       status: "running" | "failed";
       last: string;
+      /** The installer's last few lines, shown when it fails. */
+      tail: readonly string[];
       building: boolean;
     }
   | { kind: "done"; start: boolean };
@@ -77,7 +87,51 @@ export type Key =
 export type InstallEvent =
   | { type: "install-output"; line: string }
   /** `players` is the list asked for again, so a fresh install shows as installed. */
-  | { type: "install-finished"; ok: boolean; players: PlayerInfo[] };
+  | {
+      type: "install-finished";
+      ok: boolean;
+      players: PlayerInfo[];
+      /** How it ended when it failed: "exited with 1", "couldn't start: …", "stopped (SIGKILL)". */
+      reason?: string | undefined;
+    };
+
+/** Installer lines kept for the failed screen. */
+const TAIL_LINES = 4;
+
+/**
+ * What most likely went wrong, from the installer's last lines and how it ended, and what to
+ * do about it. The same for every package manager: their messages for these cases overlap.
+ */
+const CAUSES: readonly (readonly [RegExp, string])[] = [
+  [
+    /cancel(l)?ed|0x800704c7/i,
+    "It was cancelled (on Windows, the permission prompt was declined). Press i to try again.",
+  ],
+  [
+    /connection (reset|refused)|could not resolve|timed? ?out|curl: \(\d+\)|failed to download|network|0x80072e/i,
+    "A download failed. Check the internet connection, then press i to try again.",
+  ],
+  [
+    /permission denied|operation not permitted|access is denied|0x80070005|administrator|not writable/i,
+    "It wasn't allowed to write where it installs. Run the command in a terminal to see what it needs.",
+  ],
+  [/no space left|disk (is )?full|0x80070070/i, "The disk is full. Free some space, then press i to try again."],
+  [
+    /another .* (is )?(running|in progress)|already locked|acquire (the )?lock/i,
+    "Another install is running. Wait for it to finish, then press i to try again.",
+  ],
+  [
+    /no (formula|cask|package)s? (found|with the name|available)|no available (formula|cask)|no package found/i,
+    "The package manager doesn't know this package. Update it (brew update), or install the player by hand.",
+  ],
+];
+
+/** The message for a failed install: what ran, how it ended, and the likely cause. */
+export function installFailure(command: string, reason: string | undefined, tail: readonly string[]): string {
+  const text = [reason ?? "", ...tail].join("\n");
+  const cause = CAUSES.find(([pattern]) => pattern.test(text))?.[1] ?? "Run it in a terminal to see the whole output, or pick another player.";
+  return `${command} failed${reason ? ` (${reason})` : ""}. ${cause}`;
+}
 
 /** Lines that mean the installer is compiling from source, which can take hours. */
 const BUILDING = /would build from source|from source|^==> (\.\/configure|make|cmake|meson|ninja|cargo|python3? -m pip)\b/i;
@@ -210,7 +264,7 @@ export function reduce(state: State, key: Key | InstallEvent): State {
           const command = key.char === "i" ? runnableInstall(choices[step.cursor], state.runners) : null;
           if (!command) return state;
           const player = choices[step.cursor]!.name;
-          return go({ kind: "install", player, command, cursor: step.cursor, status: "running", last: command, building: false });
+          return go({ kind: "install", player, command, cursor: step.cursor, status: "running", last: command, tail: [], building: false });
         }
         case "enter": {
           const choice = choices[step.cursor];
@@ -276,7 +330,12 @@ export function reduce(state: State, key: Key | InstallEvent): State {
         case "install-output": {
           const line = key.line.trim();
           if (step.status !== "running" || !line) return state;
-          return go({ ...step, last: line, building: step.building || BUILDING.test(line) });
+          return go({
+            ...step,
+            last: line,
+            tail: [...step.tail, line].slice(-TAIL_LINES),
+            building: step.building || BUILDING.test(line),
+          });
         }
         case "install-finished": {
           if (step.status !== "running") return state;
@@ -291,7 +350,7 @@ export function reduce(state: State, key: Key | InstallEvent): State {
             step: { ...step, cursor, status: "failed" },
             error: key.ok
               ? `${step.command} finished, but ${step.player} still isn't found. Open a new terminal and run castable setup again.`
-              : `${step.command} didn't finish. Run it yourself to see why, or pick another player.`,
+              : installFailure(step.command, key.reason, step.tail),
           };
         }
         case "back":
@@ -306,6 +365,11 @@ export function reduce(state: State, key: Key | InstallEvent): State {
           return go({ kind: "player", cursor: step.cursor });
         case "enter":
           return step.status === "failed" ? go({ kind: "player", cursor: step.cursor }) : state;
+        // Try a failed install again.
+        case "char":
+          return step.status === "failed" && key.char === "i"
+            ? go({ ...step, status: "running", last: step.command, tail: [], building: false })
+            : state;
         default:
           return state;
       }

@@ -39,6 +39,7 @@
 #                  true everywhere, or where, e.g. ["macos"]
 #   install      optional: how to get it, per platform, shown when it isn't installed:
 #                  { macos = "brew install x", linux = "sudo apt install x", windows = "..." }
+#   install_note optional: a line shown beside it, per platform (who publishes the package)
 #
 # A player that speaks a protocol above needs only an entry here. A new
 # protocol is a variant of `Control` in src/spec.rs and a module like src/mpv.rs.
@@ -46,8 +47,14 @@
 [players.mpv]
 description = "plays almost anything and sends the stream's headers, so the most casts work"
 recommended = ["linux", "windows"]
-install = { macos = "brew install mpv", linux = "sudo apt install mpv", windows = "download it from mpv.io/installation" }
-program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe"]
+install = { macos = "brew install mpv", linux = "sudo apt install mpv", windows = "winget install shinchiro.mpv" }
+# On Windows, mpv itself publishes no winget package; shinchiro.mpv repackages its builds (the
+# installer is hosted by a third party, mpv2winget) and installs to "C:\Program Files\MPV Player"
+# without adding it to PATH, hence that candidate below.
+# TODO: let people point Castable at an mpv they installed elsewhere (their own folder), rather
+# than only these candidates and PATH.
+install_note = { windows = "a third-party repackage of mpv's builds (not from mpv.io); mpv.io/installation has the official ones" }
+program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe", "C:\\Program Files\\MPV Player\\mpv.exe"]
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",
         "--force-media-title={title}", "--http-header-fields-append={header}",
         "--osd-font={font}", "--sub-font={font}", "--", "{url}"]

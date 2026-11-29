@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { initial, missingRunner, reduce, runnableInstall, toToml, playerChoices, type Key, type PlayerInfo, type State } from "../src/wizard.ts";
+import { initial, installFailure, missingRunner, reduce, runnableInstall, toToml, playerChoices, type Key, type PlayerInfo, type State } from "../src/wizard.ts";
 
 const players: PlayerInfo[] = [
   { name: "ffplay", description: "", control: "launch", availableHere: true, installed: true },
@@ -102,7 +102,7 @@ test("the recommended player is listed first even when missing, and says how to 
 test("i installs the player under the cursor, then it can be picked", () => {
   const missing: PlayerInfo = { name: "mpv", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install mpv" };
   let s = press(initial([players[0]!, missing], {}, "x"), enter, { type: "up" }, "i");
-  assert.deepEqual(s.step, { kind: "install", player: "mpv", command: "brew install mpv", cursor: 0, status: "running", last: "brew install mpv", building: false });
+  assert.deepEqual(s.step, { kind: "install", player: "mpv", command: "brew install mpv", cursor: 0, status: "running", last: "brew install mpv", tail: [], building: false });
   s = reduce(s, { type: "install-output", line: "==> Pouring mpv" });
   assert.equal(s.step.kind === "install" && s.step.last, "==> Pouring mpv");
   s = reduce(s, { type: "install-finished", ok: true, players: [players[0]!, { ...missing, installed: true }] });
@@ -116,7 +116,7 @@ test("a failed install says so and goes back; sudo commands aren't run", () => {
   let s = press(initial([missing], {}, "x"), enter, { type: "up" }, "i");
   s = reduce(s, { type: "install-finished", ok: false, players: [missing] });
   assert.equal(s.step.kind === "install" && s.step.status, "failed");
-  assert.match(s.error ?? "", /didn't finish/);
+  assert.match(s.error ?? "", /brew install mpv failed/);
   assert.equal(press(s, enter).step.kind, "player");
   const apt = { ...missing, install: "sudo apt install mpv" };
   assert.equal(press(initial([apt], {}, "x"), enter, { type: "up" }, "i").step.kind, "player");
@@ -152,4 +152,30 @@ test("without the package manager, i isn't offered and the screen says what to i
   assert.equal(press(s, "i").step.kind, "player", "i does nothing");
   assert.match(press(s, enter).error ?? "", /Homebrew isn't installed: get it from brew\.sh\. Then run brew install --cask iina/);
   assert.equal(runnableInstall(missing, ["brew"]), "brew install --cask iina");
+});
+
+test("a failed install keeps the installer's last lines, names the likely cause, and i tries again", () => {
+  const missing: PlayerInfo = { name: "mpv", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install mpv" };
+  let s = press(initial([players[0]!, missing], {}, "x"), enter, { type: "up" }, "i");
+  for (const line of ["==> Fetching mpv", "==> Downloading git-htmldocs", "curl: (35) Recv failure: Connection reset by peer", "Error: Failed to download resource"]) {
+    s = reduce(s, { type: "install-output", line });
+  }
+  s = reduce(s, { type: "install-finished", ok: false, reason: "exited with 1", players: [players[0]!, missing] });
+  assert.equal(s.step.kind === "install" && s.step.status, "failed");
+  assert.equal(s.step.kind === "install" && s.step.tail.length, 4);
+  assert.equal(s.error, "brew install mpv failed (exited with 1). A download failed. Check the internet connection, then press i to try again.");
+  const again = press(s, "i");
+  assert.deepEqual(again.step, { kind: "install", player: "mpv", command: "brew install mpv", cursor: 0, status: "running", last: "brew install mpv", tail: [], building: false });
+  assert.equal(again.error, null);
+});
+
+test("install failures say the likely cause, whichever package manager it was", () => {
+  const cause = (reason: string, ...tail: string[]) => installFailure("x", reason, tail).replace(/^x failed \([^)]*\)\. /, "");
+  assert.match(cause("exited with 2316632107", "Installer failed: 0x800704c7"), /cancelled/);
+  assert.match(cause("exited with 1", "Error: Permission denied @ apply2files - /usr/local/lib"), /allowed to write/);
+  assert.match(cause("exited with 1", "Error: No available formula with the name \"mpvv\"."), /doesn't know this package/);
+  assert.match(cause("exited with 1", "Error: Another `brew install` process is already running."), /Another install is running/);
+  assert.match(cause("exited with 1", "No space left on device"), /disk is full/);
+  assert.match(cause("couldn't start brew: spawn brew ENOENT"), /Run it in a terminal/);
+  assert.equal(installFailure("x", undefined, []), "x failed. Run it in a terminal to see the whole output, or pick another player.");
 });

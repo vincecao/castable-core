@@ -78,9 +78,15 @@ export function onPath(name: string): boolean {
 /** The package managers the wizard can run on this computer. */
 export const availableRunners = (): Runner[] => (Object.keys(RUNNERS) as Runner[]).filter(onPath);
 
+/** How an install ended: `reason` says how, when it failed. */
+export interface InstallResult {
+  ok: boolean;
+  reason?: string | undefined;
+}
+
 export interface Install {
-  /** True when the command exited 0; false on any failure, including one to start it. */
-  done: Promise<boolean>;
+  /** Settles once, on any ending: exit 0, another exit, a signal, or a failure to start it. */
+  done: Promise<InstallResult>;
   /** Stops it (Esc on the install screen). Does nothing once it has exited. */
   stop: () => void;
 }
@@ -95,11 +101,16 @@ export function installPlayer(command: string, onLine: (line: string) => void): 
   const [program = "", ...args] = command.split(/\s+/);
   if (program === "winget") args.push("--accept-package-agreements", "--accept-source-agreements");
   let child: ChildProcess | null = null;
-  const done = new Promise<boolean>((resolve) => {
+  const done = new Promise<InstallResult>((resolve) => {
     let settled = false;
-    const finish = (ok: boolean) => {
-      if (!settled) resolve(ok);
+    const finish = (result: InstallResult) => {
+      if (!settled) resolve(result);
       settled = true;
+    };
+    const cannotStart = (e: unknown) => {
+      const message = e instanceof Error ? e.message : String(e);
+      onLine(`${program}: ${message}`);
+      finish({ ok: false, reason: `couldn't start ${program}: ${message}` });
     };
     try {
       child = spawn(program, args, {
@@ -115,8 +126,7 @@ export function installPlayer(command: string, onLine: (line: string) => void): 
         // players.toml, and a shell would run anything after a `&` or `|` in it.
       });
     } catch (e) {
-      onLine(`${program}: ${e instanceof Error ? e.message : String(e)}`);
-      return finish(false);
+      return cannotStart(e);
     }
     // Progress bars redraw with \r and no newline: split on both so the screen keeps moving.
     for (const stream of [child.stdout, child.stderr]) {
@@ -124,13 +134,16 @@ export function installPlayer(command: string, onLine: (line: string) => void): 
       stream?.on("data", (chunk: string) => chunk.split(/[\r\n]+/).forEach((l) => l.trim() && onLine(l)));
       stream?.on("error", () => {});
     }
-    child.on("error", (e) => {
-      onLine(`${program}: ${e.message}`);
-      finish(false);
-    });
+    child.on("error", cannotStart);
     // "exit", not "close": a process the installer leaves running in the background can keep
     // its output pipes open, and "close" would then never come.
-    child.on("exit", (code) => finish(code === 0));
+    child.on("exit", (code, signal) =>
+      finish(
+        code === 0
+          ? { ok: true }
+          : { ok: false, reason: signal ? `stopped (${signal})` : `exited with ${code ?? "an unknown code"}` },
+      ),
+    );
   });
   const stop = () => {
     const c = child as ChildProcess | null;

@@ -84,6 +84,9 @@ pub struct PlayerSpec {
     /// How to install it, per platform: a command, or where to download it.
     #[serde(default)]
     pub install: BTreeMap<Platform, String>,
+    /// A note shown beside `install` on that platform (e.g. who publishes the package).
+    #[serde(default)]
+    pub install_note: BTreeMap<Platform, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,6 +118,7 @@ impl PlayerSpec {
             platforms: vec![],
             recommended: Recommended::default(),
             install: BTreeMap::new(),
+            install_note: BTreeMap::new(),
         };
         spec.check("command")?;
         Ok(spec)
@@ -135,6 +139,11 @@ impl PlayerSpec {
     /// How to install it on this computer, if the registry says.
     pub fn install_here(&self) -> Option<&str> {
         Platform::current().and_then(|p| self.install.get(&p)).map(String::as_str)
+    }
+
+    /// The note beside `install` on this computer, if any.
+    pub fn install_note_here(&self) -> Option<&str> {
+        Platform::current().and_then(|p| self.install_note.get(&p)).map(String::as_str)
     }
 
     /// The program to start: the first candidate that exists (an absolute

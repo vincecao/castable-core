@@ -18,17 +18,16 @@ function Setup({ bin, onDone }: { bin: string; onDone: (start: boolean) => void 
     const before = state.choices.filter((c) => c.name !== "log");
     const install = sys.installPlayer(installing, (line) => dispatch({ type: "install-output", line }));
     install.done
-      .then((ok) => {
+      .then(({ ok, reason }) => {
         // The receiver can fail to answer (moved, or broken by the install): that's a failed install, not a hang.
-        let players = before;
         try {
-          players = sys.listPlayers(bin);
-        } catch {
-          ok = false;
+          dispatch({ type: "install-finished", ok, reason, players: sys.listPlayers(bin) });
+        } catch (e) {
+          const why = `castable-receiver couldn't list players afterwards: ${e instanceof Error ? e.message : e}`;
+          dispatch({ type: "install-finished", ok: false, reason: why, players: before });
         }
-        dispatch({ type: "install-finished", ok, players });
       })
-      .catch(() => dispatch({ type: "install-finished", ok: false, players: before }));
+      .catch((e) => dispatch({ type: "install-finished", ok: false, reason: String(e), players: before }));
     // Esc (the step leaves "running") or quitting stops it; after it has exited this does nothing.
     return install.stop;
   }, [installing]);
