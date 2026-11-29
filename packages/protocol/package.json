@@ -1,6 +1,6 @@
 {
   "name": "@castable/protocol",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "The wire types between the Rust core and every UI: MediaDescriptor, ReceiverView, player commands and events. Types only, no logic.",
   "license": "MIT",
   "type": "module",
