@@ -12,15 +12,17 @@ Download the archive for your computer from the
 
 | Computer | File |
 | --- | --- |
-| Mac with Apple silicon | `castable-<version>-aarch64-apple-darwin.tar.gz` |
-| Intel Mac | `castable-<version>-x86_64-apple-darwin.tar.gz` |
-| Linux | `castable-<version>-x86_64-unknown-linux-gnu.tar.gz` (or `aarch64-…` on ARM) |
-| Windows | `castable-<version>-x86_64-pc-windows-msvc.zip` |
+| Mac with Apple silicon (M1 and later) | `castable-<version>-macos-arm64.tar.gz` |
+| Intel Mac | `castable-<version>-macos-x64.tar.gz` |
+| Linux | `castable-<version>-linux-x64.tar.gz` (or `linux-arm64` on ARM) |
+| Windows | `castable-<version>-windows-x64.zip` |
+
+Not sure which Mac? Run `uname -m`: `arm64` is Apple silicon, `x86_64` is Intel.
 
 Then, in a terminal (macOS and Linux):
 
 ```sh
-cd ~/Downloads/castable-<version>-<target>                # the unpacked folder
+cd ~/Downloads/castable-<version>-<os>-<arch>             # the unpacked folder
 xattr -d com.apple.quarantine castable castable-receiver  # macOS only: the builds aren't signed yet
 ./castable                                                # ./ runs it from this folder
 ```
@@ -63,7 +65,8 @@ those streams fail there.
 | Linux | `sudo apt install mpv` (or your distribution's package manager) |
 | Windows | download it from [mpv.io/installation](https://mpv.io/installation/) |
 
-Then run `castable setup` and pick it.
+On macOS (with Homebrew) and Windows, you can also press `i` on mpv in the setup wizard to install
+it from there. Otherwise run the command, then `castable setup` and pick it.
 
 ## Everyday use
 

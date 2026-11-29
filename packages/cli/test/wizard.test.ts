@@ -96,5 +96,28 @@ test("the recommended player is listed first even when missing, and says how to 
   assert.equal(s.draft.player, "ffplay");
   const onMpv = press(s, enter, { type: "up" }, enter);
   assert.equal(onMpv.step.kind, "player");
-  assert.match(onMpv.error ?? "", /brew install mpv/);
+  assert.match(onMpv.error ?? "", /Press i to install/);
+});
+
+test("i installs the player under the cursor, then it can be picked", () => {
+  const missing: PlayerInfo = { name: "mpv", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install mpv" };
+  let s = press(initial([players[0]!, missing], {}, "x"), enter, { type: "up" }, "i");
+  assert.deepEqual(s.step, { kind: "install", player: "mpv", command: "brew install mpv", cursor: 0, status: "running", last: "brew install mpv" });
+  s = reduce(s, { type: "install-output", line: "==> Pouring mpv" });
+  assert.equal(s.step.kind === "install" && s.step.last, "==> Pouring mpv");
+  s = reduce(s, { type: "install-finished", ok: true, players: [players[0]!, { ...missing, installed: true }] });
+  assert.deepEqual(s.step, { kind: "player", cursor: 0 });
+  s = press(s, enter);
+  assert.equal(s.draft.player, "mpv");
+});
+
+test("a failed install says so and goes back; sudo commands aren't run", () => {
+  const missing: PlayerInfo = { name: "mpv", description: "", control: "full", availableHere: true, installed: false, recommended: true, install: "brew install mpv" };
+  let s = press(initial([missing], {}, "x"), enter, { type: "up" }, "i");
+  s = reduce(s, { type: "install-finished", ok: false, players: [missing] });
+  assert.equal(s.step.kind === "install" && s.step.status, "failed");
+  assert.match(s.error ?? "", /didn't finish/);
+  assert.equal(press(s, enter).step.kind, "player");
+  const apt = { ...missing, install: "sudo apt install mpv" };
+  assert.equal(press(initial([apt], {}, "x"), enter, { type: "up" }, "i").step.kind, "player");
 });

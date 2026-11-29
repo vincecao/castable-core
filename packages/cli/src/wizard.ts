@@ -40,6 +40,8 @@ export type Step =
   | { kind: "player"; cursor: number }
   | { kind: "port"; cursor: number; typing: string | null }
   | { kind: "review"; cursor: number }
+  /** Installing a player from the player step: `last` is the installer's latest line. */
+  | { kind: "install"; player: string; command: string; cursor: number; status: "running" | "failed"; last: string }
   | { kind: "done"; start: boolean };
 
 export interface State {
@@ -57,6 +59,19 @@ export type Key =
   | { type: "back" }
   | { type: "char"; char: string }
   | { type: "erase" };
+
+/** What the installer reports back (Setup.tsx runs it). */
+export type InstallEvent =
+  | { type: "install-output"; line: string }
+  /** `players` is the list asked for again, so a fresh install shows as installed. */
+  | { type: "install-finished"; ok: boolean; players: PlayerInfo[] };
+
+/** Package managers the wizard runs for you: no password prompt, no window. */
+const RUNNERS = ["brew", "winget"];
+
+/** The install command the wizard can run itself, or null (a sudo command or a download page: shown to copy). */
+export const runnableInstall = (p: PlayerInfo | undefined): string | null =>
+  p && !p.installed && p.install && RUNNERS.includes(p.install.split(/\s+/)[0] ?? "") ? p.install : null;
 
 export const LOG_ONLY: PlayerInfo = {
   name: "log",
@@ -103,13 +118,15 @@ export const reviewOptions = REVIEW;
 
 /** What to do about a player that isn't installed. */
 export const notInstalled = (p: PlayerInfo): string =>
-  p.install
+  runnableInstall(p)
+    ? `${p.name} isn't installed. Press i to install it, or pick another player.`
+    : p.install
     ? `${p.name} isn't installed. Install it (${p.install}), then run castable setup again, or pick another player.`
     : `${p.name} isn't installed. Install it, then run castable setup again, or pick another player.`;
 
 const wrap = (i: number, n: number) => (i + n) % n;
 
-export function reduce(state: State, key: Key): State {
+export function reduce(state: State, key: Key | InstallEvent): State {
   const { step, draft, choices } = state;
   const go = (next: Step, patch: Partial<Settings> = {}): State => ({
     ...state,
@@ -146,6 +163,12 @@ export function reduce(state: State, key: Key): State {
           return go({ kind: "player", cursor: wrap(step.cursor + 1, choices.length) });
         case "back":
           return go({ kind: "name", value: draft.name });
+        case "char": {
+          const command = key.char === "i" ? runnableInstall(choices[step.cursor]) : null;
+          if (!command) return state;
+          const player = choices[step.cursor]!.name;
+          return go({ kind: "install", player, command, cursor: step.cursor, status: "running", last: command });
+        }
         case "enter": {
           const choice = choices[step.cursor];
           if (!choice) return state;
@@ -201,6 +224,32 @@ export function reduce(state: State, key: Key): State {
         case "enter":
           if (step.cursor === 2) return go({ kind: "name", value: draft.name });
           return go({ kind: "done", start: step.cursor === 0 });
+        default:
+          return state;
+      }
+
+    case "install":
+      switch (key.type) {
+        case "install-output":
+          return step.status === "running" && key.line.trim() ? go({ ...step, last: key.line.trim() }) : state;
+        case "install-finished": {
+          if (step.status !== "running") return state;
+          const fresh = playerChoices(key.players);
+          const cursor = Math.max(0, fresh.findIndex((c) => c.name === step.player));
+          const installed = fresh[cursor]?.installed === true;
+          if (key.ok && installed) return { ...state, choices: fresh, step: { kind: "player", cursor }, error: null };
+          return {
+            ...state,
+            choices: fresh,
+            step: { ...step, cursor, status: "failed" },
+            error: key.ok
+              ? `${step.command} finished, but ${step.player} still isn't found. Open a new terminal and run castable setup again.`
+              : `${step.command} didn't finish. Run it yourself to see why, or pick another player.`,
+          };
+        }
+        case "back":
+        case "enter":
+          return step.status === "failed" ? go({ kind: "player", cursor: step.cursor }) : state;
         default:
           return state;
       }

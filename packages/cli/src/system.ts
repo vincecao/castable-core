@@ -66,6 +66,31 @@ export function buildReceiver(onLine: (line: string) => void): Promise<boolean> 
   });
 }
 
+/**
+ * Runs a player's install command from players.toml (brew or winget; see
+ * runnableInstall), streaming its output lines. Never asks anything: stdin is
+ * closed and winget is told to accept its agreements.
+ */
+export function installPlayer(command: string, onLine: (line: string) => void): Promise<boolean> {
+  const [program = "", ...args] = command.split(/\s+/);
+  if (program === "winget") args.push("--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity");
+  return new Promise((resolve) => {
+    const child = spawn(program, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, NONINTERACTIVE: "1", HOMEBREW_NO_ENV_HINTS: "1" },
+      shell: process.platform === "win32",
+    });
+    for (const stream of [child.stdout, child.stderr]) {
+      createInterface({ input: stream }).on("line", onLine);
+    }
+    child.on("error", (e) => {
+      onLine(`${program}: ${e.message}`);
+      resolve(false);
+    });
+    child.on("close", (code) => resolve(code === 0));
+  });
+}
+
 const ask = (bin: string, args: string[]) => execFileSync(bin, args, { encoding: "utf8" }).trim();
 
 export const listPlayers = (bin: string): PlayerInfo[] => JSON.parse(ask(bin, ["--players", "--json"])) as PlayerInfo[];

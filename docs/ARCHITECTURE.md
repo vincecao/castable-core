@@ -307,8 +307,10 @@ releases.
 
 It has two screens, each a pure reducer with an Ink view:
 
-- **Setup wizard** (`wizard.ts`): `Step = name | player | port | review | done`. Arrow keys, Enter
-  and Esc. Writes `config.toml`.
+- **Setup wizard** (`wizard.ts`): `Step = name | player | install | port | review | done`. Arrow
+  keys, Enter and Esc. On the player step, `i` runs the player's `install` command when it is a
+  brew or winget one (no password prompt; a `sudo` command is shown to copy instead); `Setup.tsx`
+  streams its output into the reducer and asks the receiver for players again. Writes `config.toml`.
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
   (`ready`, `transport`, `player command`, `player event`, `control refused`) into a status view.
   Keys: `q` stop, `l` open the log file (its path comes in the `ready` line), `r` write a report
