@@ -49,10 +49,14 @@ fn kind_from_mime(mime: Option<&str>) -> Option<MediaKind> {
     })
 }
 
-/// Fills a missing MIME type from the URL's extension.
+/// Fills a missing MIME type from the URL's extension. A URL that names a
+/// stream (`.m3u8`, `.mpd`, the query's end too) wins over the sender's MIME
+/// type: senders often say `video/mp4` for anything, and a player that reads
+/// a playlist as a file fails.
 fn guess_from_url(mut media: MediaDescriptor) -> MediaDescriptor {
-    if media.mime.is_none() {
-        media.mime = match crate::descriptor::extension(&media.url).as_str() {
+    let ext = crate::descriptor::extension(&media.url);
+    if media.mime.is_none() || matches!(ext.as_str(), "m3u8" | "mpd") {
+        media.mime = match ext.as_str() {
             "m3u8" => Some("application/vnd.apple.mpegurl"),
             "mpd" => Some("application/dash+xml"),
             "mp4" | "m4v" => Some("video/mp4"),
@@ -64,7 +68,8 @@ fn guess_from_url(mut media: MediaDescriptor) -> MediaDescriptor {
             "png" => Some("image/png"),
             _ => None,
         }
-        .map(str::to_string);
+        .map(str::to_string)
+        .or(media.mime);
         if let Some(kind) = kind_from_mime(media.mime.as_deref()) {
             media.kind = kind;
         }
@@ -88,6 +93,10 @@ mod tests {
     #[test]
     fn survives_missing_or_broken_metadata() {
         let m = descriptor_from("https://media.example.com/live.m3u8?token=1", None);
+        assert_eq!(m.mime.as_deref(), Some("application/vnd.apple.mpegurl"));
+        // A script's playlist, which the sender calls video/mp4.
+        let didl = r#"<DIDL-Lite><item><res protocolInfo="http-get:*:video/mp4:*">x</res></item></DIDL-Lite>"#;
+        let m = descriptor_from("https://media.example.com/m.php?data=x&y.m3u8", Some(didl));
         assert_eq!(m.mime.as_deref(), Some("application/vnd.apple.mpegurl"));
         let m = descriptor_from("https://media.example.com/song.mp3", Some("<not xml"));
         assert_eq!(m.kind, MediaKind::Audio);
