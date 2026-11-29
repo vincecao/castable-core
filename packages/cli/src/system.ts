@@ -3,8 +3,8 @@
 // The receiver is the source of truth for anything OS-specific.
 
 import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, delimiter } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join, delimiter, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { WIN_RULES } from "./firewall.ts";
@@ -45,6 +45,73 @@ export function findReceiver(): string | null {
   return candidates.find((c): c is string => !!c && existsSync(c)) ?? null;
 }
 
+/** The newest modification time among the receiver's sources (crates/, Cargo.toml, Cargo.lock). */
+function newestSource(): number {
+  let newest = 0;
+  const visit = (path: string) => {
+    let st;
+    try {
+      st = statSync(path);
+    } catch {
+      return;
+    }
+    if (st.isDirectory()) {
+      for (const name of readdirSync(path)) if (name !== "target" && !name.startsWith(".")) visit(join(path, name));
+    } else newest = Math.max(newest, st.mtimeMs);
+  };
+  for (const p of ["crates", "Cargo.toml", "Cargo.lock"]) visit(join(repoRoot, p));
+  return newest;
+}
+
+/**
+ * From a clone: whether `bin` is this checkout's own build (in target/) and
+ * older than its Rust source, as after a `git pull`. A stale receiver lacks
+ * flags this CLI asks for. Never for a release, $CASTABLE_RECEIVER or the PATH.
+ */
+export function staleBuild(bin: string): boolean {
+  if (standalone) return false;
+  const rel = relative(join(repoRoot, "target"), bin);
+  if (rel.startsWith("..") || isAbsolute(rel)) return false;
+  try {
+    return newestSource() > statSync(bin).mtimeMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rebuilds a stale receiver before a terminal command (the screens show it in
+ * Prepare instead). Cargo's own output shows; true when the receiver is fresh.
+ */
+export function freshenReceiver(): boolean {
+  const bin = findReceiver();
+  if (!bin || !staleBuild(bin) || !hasCargo()) return true;
+  console.error("The receiver is older than its source (a pull since it was built): rebuilding it…");
+  const r = spawnSync("cargo", ["build", "--release", "-p", "castable-players", "--bin", "castable-receiver"], {
+    cwd: repoRoot,
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
+  if (r.status === 0) markBuilt();
+  return r.status === 0;
+}
+
+/**
+ * After a successful build: cargo leaves the binary alone when nothing it
+ * tracks changed, so its time is set to now, or the next run would call it
+ * stale again.
+ */
+function markBuilt(): void {
+  const bin = findReceiver();
+  if (!bin) return;
+  try {
+    const now = new Date();
+    utimesSync(bin, now, now);
+  } catch {
+    // read-only: it's rebuilt (a no-op) next time too
+  }
+}
+
 export function hasCargo(): boolean {
   try {
     execFileSync("cargo", ["--version"], { stdio: "ignore" });
@@ -65,7 +132,10 @@ export function buildReceiver(onLine: (line: string) => void): Promise<boolean> 
       createInterface({ input: stream }).on("line", onLine);
     }
     cargo.on("error", () => resolve(false));
-    cargo.on("close", (code) => resolve(code === 0));
+    cargo.on("close", (code) => {
+      if (code === 0) markBuilt();
+      resolve(code === 0);
+    });
   });
 }
 

@@ -319,7 +319,11 @@ The receiver binary is the **single source of OS facts**: the CLI asks it for th
 (`build-bin.ts`, which sets `CASTABLE_STANDALONE`), shipped beside `castable-receiver`: it finds the
 receiver next to itself (or via `$CASTABLE_RECEIVER` / `PATH`) and never builds it. From a clone,
 `pnpm castable` runs the TypeScript source through tsx and finds (or builds with cargo) the receiver
-in `target/`. `scripts/build-release.sh` packs both into `dist/`. `release.yml` runs it per platform
+in `target/`. A build there that is older than its Rust source (`crates/`, `Cargo.toml`,
+`Cargo.lock`), as after a `git pull`, is rebuilt first (`staleBuild`): the screens show it in
+Prepare, and terminal commands run cargo before they start. Otherwise an old receiver would refuse
+flags the CLI asks for (`--print-default-name`, `--print-paths`). A release, `$CASTABLE_RECEIVER`
+and the `PATH` are never rebuilt. `scripts/build-release.sh` packs both into `dist/`. `release.yml` runs it per platform
 and publishes a GitHub release, on a `v*` tag or when `bump.yml` calls it: Actions → Bump version
 (patch, minor or major) bumps every version with `scripts/bump-version.mjs`, commits, tags, then
 releases.
