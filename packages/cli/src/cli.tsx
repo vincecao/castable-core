@@ -5,19 +5,24 @@
 //   castable start      run the receiver with a live status screen
 //   castable players    list the players this computer has
 //   castable report     write a report to attach to an issue
+//   castable --version  the version
 
 import { execFileSync } from "node:child_process";
 import { render } from "ink";
 import App, { type Mode } from "./screens/App.tsx";
 import * as sys from "./system.ts";
 
-const USAGE = "castable [setup | start | players | report [FILE]]";
+const USAGE = "castable [setup | start | players | report [FILE] | --version]";
 
 /** The built receiver, or a message and exit. */
 function requireReceiver(): string {
   const bin = sys.findReceiver();
   if (bin) return bin;
-  console.error("castable-receiver isn't built yet: run `castable setup` first.");
+  console.error(
+    sys.standalone
+      ? "castable-receiver isn't next to castable: keep both files from the release in one folder."
+      : "castable-receiver isn't built yet: run `castable setup` first.",
+  );
   process.exit(1);
 }
 
@@ -32,6 +37,7 @@ const COMMANDS: Record<string, (args: string[]) => Promise<void> | void> = {
     console.log(`Report written to ${file}`);
     console.log("Check it, then attach it to an issue: https://github.com/vincecao/castable-core/issues/new");
   },
+  "--version": () => console.log(`castable ${sys.version}`),
   setup: () => screens("setup"),
   start: () => screens("start"),
   "": () => {

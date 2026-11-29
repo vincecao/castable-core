@@ -14,6 +14,10 @@ function Prepare({ onReady }: { onReady: (bin: string) => void }) {
   useEffect(() => {
     const found = sys.findReceiver();
     if (found) return onReady(found);
+    if (sys.standalone) {
+      setFailed("castable-receiver isn't next to castable. Download the release again and keep both files in one folder.");
+      return;
+    }
     if (!sys.hasCargo()) {
       setFailed("Rust isn't installed, so the receiver can't be built. Run scripts/setup, then try again.");
       return;

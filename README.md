@@ -5,25 +5,33 @@ computer. Phones with a DLNA cast button find it on the Wi-Fi and play videos on
 you choose. This repository holds the logic, the network layer, the player registry and the
 command-line setup; the apps and screens live in `castable-universal`.
 
-## Quick start
+## Install
 
-**macOS or Linux**
+Download the archive for your computer from the
+[latest release](https://github.com/vincecao/castable-core/releases/latest):
+
+| Computer | File |
+| --- | --- |
+| Mac with Apple silicon | `castable-<version>-aarch64-apple-darwin.tar.gz` |
+| Intel Mac | `castable-<version>-x86_64-apple-darwin.tar.gz` |
+| Linux | `castable-<version>-x86_64-unknown-linux-gnu.tar.gz` (or `aarch64-…` on ARM) |
+| Windows | `castable-<version>-x86_64-pc-windows-msvc.zip` |
+
+Unpack it and keep the two programs, `castable` and `castable-receiver`, in the same folder. To
+run `castable` from anywhere, put that folder on your `PATH` (for example, move both into
+`~/.local/bin` or `/usr/local/bin`). Nothing else is needed: no Rust, Node or pnpm.
+
+On macOS, a file downloaded in a browser is quarantined because the builds aren't signed yet.
+Clear that once with `xattr -d com.apple.quarantine castable castable-receiver`, or download with
+`curl -LO` instead.
+
+Then run:
 
 ```sh
-./scripts/setup.sh
+castable
 ```
 
-**Windows** (PowerShell)
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
-```
-
-With [mise](https://mise.jdx.dev), run `mise trust && mise install` first: it installs the
-versions pinned in `.mise.toml` (mise won't read a cloned repo's config until you trust it).
-
-The script installs what's missing (Rust, Node 22, pnpm; a player if you want one), builds the
-receiver, and opens the setup wizard. The wizard is keyboard only: ↑↓ to move, Enter to choose,
+The first run opens the setup wizard. The wizard is keyboard only: ↑↓ to move, Enter to choose,
 Esc to go back. It asks for:
 
 1. the name phones will show (for example "Living room"; it suggests "Castable (your computer's name)")
@@ -34,33 +42,27 @@ Esc to go back. It asks for:
 
 Then it starts the receiver with a live status screen. Open a cast app on a phone on the same Wi-Fi
 (mconnect or TV Assist on iPhone, BubbleUPnP on Android, or any video app with a DLNA/"TV" button)
-and pick the name you chose.
+and pick the name you chose. For full control, install a player such as mpv (`brew install mpv`,
+`sudo apt install mpv`), IINA or VLC.
 
 ## Everyday use
 
-`pnpm castable` runs from this checkout, not from an installed app: it needs the JS dependencies
-and a built receiver. The Quick start script does both; on a fresh clone without it, run once:
-
 ```sh
-pnpm install                                                     # the CLI's dependencies
-cargo build --release -p castable-players --bin castable-receiver  # the receiver (or let `pnpm castable setup` build it)
-```
-
-Then, from the repository folder:
-
-```sh
-pnpm castable            # start (or set up, the first time)
-pnpm castable setup      # change name, player or port
-pnpm castable start      # live status: what's playing, from which phone, resolution, codecs, bitrate,
+castable                 # start (or set up, the first time)
+castable setup           # change name, player or port
+castable start           # live status: what's playing, from which phone, resolution, codecs, bitrate,
                          # position; q stop · n rename · l open the log · r write a report
                          # player keys: space play/pause · ←→ 5 s (shift 1 s) · J / L 10 s
                          # ↑↓ volume · m mute · < > speed · esc back to waiting
-pnpm castable players    # which players this computer has
+castable players         # which players this computer has
+castable --version
 ```
+
+Working from a clone instead? Every command is also `pnpm castable …`; see [Develop](#develop).
 
 ### What you'll see
 
-`pnpm castable start` shows a live status screen. Here a video is playing and the receiver has just
+`castable start` shows a live status screen. Here a video is playing and the receiver has just
 been renamed with `n` (type, Enter): phones see the new name at once, the video keeps playing, and
 the name is saved. Captured from a real run with `scripts/fake-sender.sh` as the phone, so the
 sender shows as curl; a phone shows its app. With a full-control player, `quality` fills in with
@@ -93,9 +95,9 @@ the resolution, codecs and bitrate.
 The receiver also runs on its own, with flags that override the settings file:
 
 ```sh
-target/release/castable-receiver --name "My Mac" --player mpv --port 49494
-target/release/castable-receiver --player 'open -a "QuickTime Player" {url}'   # any command
-target/release/castable-receiver --players
+castable-receiver --name "My Mac" --player mpv --port 49494
+castable-receiver --player 'open -a "QuickTime Player" {url}'   # any command
+castable-receiver --players
 ```
 
 Settings live in `config.toml` in Castable's folder: `~/.config/castable` on macOS and Linux,
@@ -170,10 +172,10 @@ Every run also writes a detailed log, including what the player printed, to `log
 Castable's folder (the previous run's is `receiver.1.log`). To share it:
 
 ```sh
-pnpm castable report        # or: castable-receiver --report [FILE]
+castable report             # or: castable-receiver --report [FILE]
 ```
 
-While `pnpm castable start` runs, press `r` to write a report and open it, or `l` to open the log.
+While `castable start` runs, press `r` to write a report and open it, or `l` to open the log.
 
 This writes `castable-report-….md` with your OS, settings, players, the error codes seen and the
 last log lines. URL queries, passwords, tokens and cookies are replaced with `…`. Check it, then
@@ -232,13 +234,41 @@ Design rules:
 
 ## Develop
 
+From a clone, the setup script installs what's missing (Rust, Node 22, pnpm; a player if you want
+one), builds the receiver, and opens the setup wizard:
+
+```sh
+./scripts/setup.sh                                                  # macOS or Linux
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1          # Windows
+```
+
+With [mise](https://mise.jdx.dev), run `mise trust && mise install` first: it installs the
+versions pinned in `.mise.toml` (mise won't read a cloned repo's config until you trust it).
+
+Without the script, run once `pnpm install` (the CLI's dependencies) and
+`cargo build --release -p castable-players --bin castable-receiver` (or let `pnpm castable setup`
+build it). Then `pnpm castable …` runs the CLI straight from the TypeScript source, with the
+receiver from `target/`.
+
 ```sh
 mise trust && mise install                      # optional: node, pnpm, rust, java from .mise.toml
 cargo test                                      # Rust: unit, model, end-to-end, fixtures
 pnpm install && pnpm typecheck && pnpm test     # TypeScript: wire types, CLI reducers
 UPDATE_FIXTURES=1 cargo test --test fixtures    # after changing a shared type
 cargo fmt && cargo clippy --all-targets -- -D warnings
+pnpm build:release                              # dist/: the downloadable castable + castable-receiver (needs bun)
 ```
+
+### Releasing
+
+`pnpm build:release` (`scripts/build-release.sh`) builds what people download: `castable-receiver`
+from Cargo and `castable`, the CLI compiled into one executable with [bun](https://bun.sh)
+(`packages/cli/build-bin.ts`). The compiled CLI looks for the receiver next to itself.
+
+To publish, bump `version` in `packages/cli/package.json` (and `Cargo.toml`), then push a matching
+tag: `git tag v0.2.0 && git push origin v0.2.0`. `.github/workflows/release.yml` builds macOS
+(arm64, x64), Linux (x64, arm64) and Windows (x64), checks each starts, and creates the GitHub
+release with the archives and `SHA256SUMS`.
 
 CI also checks `castable-net` for `aarch64-linux-android` and `aarch64-apple-ios` (add them with
 `rustup target add`) and runs the TLA+ models with Java 21; see `.github/workflows/ci.yml`.

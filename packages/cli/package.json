@@ -11,7 +11,8 @@
     "start": "tsx src/cli.tsx",
     "setup": "tsx src/cli.tsx setup",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "build:bin": "bun build-bin.ts"
   },
   "dependencies": {
     "@castable/protocol": "workspace:*",
