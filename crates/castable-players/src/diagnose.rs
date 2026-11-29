@@ -1,6 +1,11 @@
 //! Turning what a player printed into a [`CastError`], the same way for every
 //! player. mpv, IINA, ffplay and VLC mostly print ffmpeg's messages, so one
 //! table of phrases covers them; add a row to [`RULES`] for a new phrase.
+//!
+//! The detail a screen shows is [`tidy`]'d into the one shape every player
+//! uses (the phone apps' native players too): `<source>: <reason>`, one short
+//! line, with hosts instead of links, so no token from a URL reaches a screen.
+//! The raw line stays in the debug log.
 
 use castable_net::{CastError, ErrorCode};
 use std::collections::VecDeque;
@@ -94,8 +99,8 @@ impl Tail {
     pub fn diagnose(&self, fallback: ErrorCode) -> CastError {
         let lines = self.lines();
         match lines.iter().rev().find_map(|l| classify(l).map(|code| (code, l))) {
-            Some((code, line)) => CastError::with_detail(code, line.clone()),
-            None => CastError::with_detail(fallback, lines.join(" · ")),
+            Some((code, line)) => CastError::with_detail(code, tidy(line)),
+            None => CastError::with_detail(fallback, tidy(&lines.join(" · "))),
         }
     }
 
@@ -107,6 +112,86 @@ impl Tail {
             _ => error,
         }
     }
+}
+
+/// How long a detail may be, in characters.
+const MAX_DETAIL: usize = 160;
+
+/// A player's line as a screen's detail: `<source>: <reason>`. The source is
+/// the line's `[tag]` (`[ffmpeg/demuxer]` is ffmpeg, `[ytdl_hook]` is
+/// yt-dlp); `ERROR:` and further tags go, as do a Python exception's repeat
+/// (`(caused by …)`), `[Errno 61]` and its `HTTPSConnection(host='h',
+/// port=443)` (just `h:443`); a link becomes its host, a word carrying a query
+/// string goes; and it's cut to [`MAX_DETAIL`] characters.
+pub fn tidy(line: &str) -> String {
+    let line = line.split(" (caused by").next().unwrap_or(line);
+    let mut rest = line.trim();
+    let mut source = None;
+    loop {
+        if let Some(tagged) = rest.strip_prefix('[') {
+            if let Some((tag, after)) = tagged.split_once(']') {
+                let tag = tag.split('/').next().unwrap_or(tag);
+                source.get_or_insert(if tag == "ytdl_hook" { "yt-dlp" } else { tag });
+                rest = after.trim_start();
+                continue;
+            }
+        }
+        match rest.strip_prefix("ERROR:") {
+            Some(after) => rest = after.trim_start(),
+            None => break,
+        }
+    }
+    let mut text = python_connections(rest);
+    while let Some(start) = text.find("[Errno ") {
+        let Some(len) = text[start..].find(']') else { break };
+        text.replace_range(start..start + len + 1, "");
+    }
+    let words: Vec<String> = text.split_whitespace().filter_map(word).collect();
+    let reason = words.join(" ");
+    let reason = reason.trim_start_matches([':', ' ']);
+    let detail = match source {
+        Some(source) if !reason.is_empty() => format!("{source}: {reason}"),
+        _ => reason.to_owned(),
+    };
+    if detail.chars().count() > MAX_DETAIL {
+        format!("{}…", detail.chars().take(MAX_DETAIL - 1).collect::<String>().trim_end())
+    } else {
+        detail
+    }
+}
+
+/// `HTTPSConnection(host='h', port=443)` (Python's, in yt-dlp's errors) as `h:443`.
+fn python_connections(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("(host='") {
+        let word_start = rest[..at].rfind(|c: char| c.is_whitespace()).map_or(0, |i| i + 1);
+        let Some(close) = rest[at..].find(')') else { break };
+        let inside = &rest[at + 1..at + close];
+        let host = inside.split('\'').nth(1).unwrap_or_default();
+        let port = inside.split("port=").nth(1).map(|p| p.trim_matches(|c: char| !c.is_ascii_digit()));
+        out.push_str(&rest[..word_start]);
+        out.push_str(host);
+        if let Some(port) = port.filter(|p| !p.is_empty()) {
+            out.push(':');
+            out.push_str(port);
+        }
+        rest = &rest[at + close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One word of a detail: a link becomes its host, a word with a query string
+/// (a token, often) goes, and the punctuation after either stays.
+fn word(w: &str) -> Option<String> {
+    let body = w.trim_end_matches([':', ',', '.', ';']);
+    let tail = &w[body.len()..];
+    if let Some((_, after)) = body.split_once("://") {
+        let host = after.split(['/', '?', '#', '\'', '"']).next().unwrap_or_default();
+        return Some(format!("{host}{tail}"));
+    }
+    (!body.contains('?')).then(|| w.to_owned())
 }
 
 /// A line worth keeping: no terminal colours, no blank or status lines
@@ -156,12 +241,34 @@ mod tests {
         let e = t.diagnose(ErrorCode::PlayerCrashed);
         assert_eq!(
             (e.code, e.detail.as_deref()),
-            (ErrorCode::Forbidden, Some("[ffmpeg] https: HTTP error 403 Forbidden"))
+            (ErrorCode::Forbidden, Some("ffmpeg: https: HTTP error 403 Forbidden"))
         );
         let quiet = Tail::default().diagnose(ErrorCode::PlayerCrashed);
         assert_eq!((quiet.code, quiet.detail), (ErrorCode::PlayerCrashed, None));
         let vague = CastError::with_detail(ErrorCode::Unknown, "loading failed");
         assert_eq!(t.refine(vague).code, ErrorCode::Forbidden);
+    }
+
+    #[test]
+    fn details_are_short_and_carry_no_tokens() {
+        // yt-dlp failing on a web page's link (mpv's ytdl_hook): one reason, the host, no token.
+        let ytdl = "[ytdl_hook] ERROR: [generic] m.php?data=9JNpgjlvwTy_6Y8t7EDm8zDjgmk1lV449vNkAWpr4mkwb67dq7v4pEnZ0&xyz: \
+            Unable to download webpage: HTTPSConnection(host='media.example.com', port=443): Failed to establish a new \
+            connection: [Errno 61] Connection refused (caused by TransportError(\"HTTPSConnection(host='media.example.com', \
+            port=443): Failed to establish a new connection: [Errno 61] Connection refused\"))";
+        assert_eq!(classify(ytdl), Some(ErrorCode::Network));
+        assert_eq!(
+            tidy(ytdl),
+            "yt-dlp: Unable to download webpage: media.example.com:443: Failed to establish a new connection: Connection refused"
+        );
+        assert_eq!(
+            tidy("[ffmpeg/demuxer] hls: Failed to open https://cdn.example.com/a/b.m3u8?token=secret."),
+            "ffmpeg: hls: Failed to open cdn.example.com."
+        );
+        assert_eq!(tidy("Failed to recognize file format."), "Failed to recognize file format.");
+        let long = tidy(&"word ".repeat(100));
+        assert_eq!(long.chars().count(), MAX_DETAIL);
+        assert!(long.ends_with('…'));
     }
 
     #[test]

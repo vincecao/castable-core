@@ -5,7 +5,7 @@
 //! cast runs [`session_from`] with [`load`] as the first messages: the same
 //! events, errors and media info as an external mpv.
 
-use crate::diagnose::{classify, Tail};
+use crate::diagnose::{classify, tidy, Tail};
 use castable_net::{
     CastError, ErrorCode, Gen, Handle, MediaDescriptor, MediaInfo, MediaTrack, PlayerCommand, PlayerEvent, TrackKind,
 };
@@ -440,7 +440,7 @@ fn read_event(
             Some("error") => {
                 let said = msg["file_error"].as_str().unwrap_or_default();
                 let code = classify(said).unwrap_or(ErrorCode::Unknown);
-                Some(PlayerEvent::LoadFailed { gen, error: CastError::with_detail(code, said) })
+                Some(PlayerEvent::LoadFailed { gen, error: CastError::with_detail(code, tidy(said)) })
             }
             _ => None, // stopped or replaced by us
         },
