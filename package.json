@@ -6,6 +6,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r --if-present test",
     "castable": "node packages/cli/bin/castable.mjs",
-    "build:release": "sh scripts/build-release.sh"
+    "build:release": "sh scripts/build-release.sh",
+    "bump": "node scripts/bump-version.mjs"
   }
 }

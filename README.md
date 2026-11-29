@@ -265,10 +265,17 @@ pnpm build:release                              # dist/: the downloadable castab
 from Cargo and `castable`, the CLI compiled into one executable with [bun](https://bun.sh)
 (`packages/cli/build-bin.ts`). The compiled CLI looks for the receiver next to itself.
 
-To publish, bump `version` in `packages/cli/package.json` (and `Cargo.toml`), then push a matching
-tag: `git tag v0.0.2 && git push origin v0.0.2`. `.github/workflows/release.yml` builds macOS
-(arm64, x64), Linux (x64, arm64) and Windows (x64), checks each starts, and creates the GitHub
-release with the archives and `SHA256SUMS`.
+To publish, open **Actions → Bump version → Run workflow** on GitHub and pick `patch`, `minor` or
+`major`. It bumps the version in `packages/cli`, `packages/protocol`, `Cargo.toml` and `Cargo.lock`
+(`scripts/bump-version.mjs`), commits "Release vX.Y.Z" to `main`, tags it, then runs
+`.github/workflows/release.yml`. That builds macOS (arm64, x64), Linux (x64, arm64) and Windows
+(x64), checks each starts, and creates the GitHub release with the archives and `SHA256SUMS`.
+Untick "Also build and publish the release" to only bump and tag.
+
+The same works by hand: `pnpm bump patch` (or `minor`, `major`, `1.2.3`), `cargo update --workspace`,
+commit, then push a matching tag (`git push origin v0.0.2`). A release published in the GitHub UI
+with a new tag gets its archives added the same way. Release → Run workflow builds and checks every
+platform without publishing.
 
 CI also checks `castable-net` for `aarch64-linux-android` and `aarch64-apple-ios` (add them with
 `rustup target add`) and runs the TLA+ models with Java 21; see `.github/workflows/ci.yml`.

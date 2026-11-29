@@ -1,0 +1,73 @@
+name: Bump version
+
+# Actions → Bump version → Run workflow: pick patch, minor or major. It bumps
+# the version everywhere (scripts/bump-version.mjs), commits "Release vX.Y.Z"
+# to main, tags it, and builds and publishes the release (release.yml).
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      release:
+        description: Also build and publish the release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One bump at a time, so two runs can't both claim the same version.
+concurrency: bump-version
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: echo "Run this from main, not ${{ github.ref_name }}." && exit 1
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Bump
+        id: bump
+        run: |
+          version=$(node scripts/bump-version.mjs "${{ inputs.bump }}")
+          cargo update --workspace
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "v$version already exists." && exit 1
+          fi
+          git diff --stat
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Commit, tag and push
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Release $TAG"
+          git tag -a "$TAG" -m "$TAG"
+          # Both or neither, so main never says a version that has no tag.
+          git push --atomic origin HEAD:main "refs/tags/$TAG"
+
+  # A tag pushed with the workflow's own token doesn't start other workflows,
+  # so call the release directly.
+  release:
+    needs: bump
+    if: inputs.release
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.bump.outputs.tag }}
+    permissions:
+      contents: write

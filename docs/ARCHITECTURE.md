@@ -298,8 +298,10 @@ The receiver binary is the **single source of OS facts**: the CLI asks it for th
 (`build-bin.ts`, which sets `CASTABLE_STANDALONE`), shipped beside `castable-receiver`: it finds the
 receiver next to itself (or via `$CASTABLE_RECEIVER` / `PATH`) and never builds it. From a clone,
 `pnpm castable` runs the TypeScript source through tsx and finds (or builds with cargo) the receiver
-in `target/`. `scripts/build-release.sh` packs both into `dist/`; `release.yml` runs it per platform
-on a `v*` tag and publishes a GitHub release.
+in `target/`. `scripts/build-release.sh` packs both into `dist/`. `release.yml` runs it per platform
+and publishes a GitHub release, on a `v*` tag or when `bump.yml` calls it: Actions → Bump version
+(patch, minor or major) bumps every version with `scripts/bump-version.mjs`, commits, tags, then
+releases.
 
 It has two screens, each a pure reducer with an Ink view:
 
