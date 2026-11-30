@@ -1,15 +1,11 @@
 // castable firewall [--private]: let phones through this computer's firewall.
 // castable firewall -D: take those rules out again (uninstall runs this too).
 
-import { firewallPlan, undoFirewallPlan, type Step } from "../firewall.ts";
+import { firewallPlan, LEGACY_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "../firewall.ts";
 import { publicNetworks, thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
 import { askYes, confirm, lower, receiver, report, runStep, type Run } from "./io.ts";
 import { parseFlags } from "./meta.ts";
-
-/** The steps that take Castable's firewall rules out (for -D and uninstall). */
-export const removeSteps = (bin: string): Step[] =>
-  undoFirewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive });
 
 /**
  * What to say after the steps ran, when some networks are still Public:
@@ -27,12 +23,14 @@ export function publicLeftMessage(nets: string[]): string | null {
   );
 }
 
-/** Runs `steps`; the problems, if any. */
-export const runSteps = (steps: Step[], again: string): string[] =>
-  steps.flatMap((s) => {
-    const failed = runStep(s, again);
-    return failed ? [failed] : [];
+/** Keep the record on failure so cleanup can be retried. */
+export function removeFirewallRules(bin: string, steps: Step[], recorded: LinuxFirewallRule[], again: string): string[] {
+  const problems = steps.flatMap((step) => {
+    const failed = runStep(step, again);
+    return failed ? [`${step.say}: ${failed}`] : [];
   });
+  return problems.length ? problems : sys.forgetFirewallRules(bin, recorded);
+}
 
 async function allow(bin: string, makePrivate: boolean): Promise<number> {
   // Networks still Public after the question: the Private-only rule doesn't
@@ -49,19 +47,25 @@ async function allow(bin: string, makePrivate: boolean): Promise<number> {
   }
   const plan = firewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, makePrivate });
   for (const step of plan.steps) {
+    if (step.rules) sys.recordFirewallRules(bin, step.rules);
     const failed = runStep(step, "castable firewall");
     if (failed) {
       console.error(`${failed} \`castable help\` shows the commands to run by hand.`);
       return 1;
     }
   }
-  if (plan.steps.length) console.log(publicLeftMessage(stillPublic) ?? "Done. Phones on this network can find the receiver now: no restart needed.");
+  if (plan.steps.length) {
+    console.log(os === "linux" ? "Firewall rules saved." :
+      publicLeftMessage(stillPublic) ?? "Done. Phones on this network can find the receiver now: no restart needed.");
+  }
   for (const note of plan.notes) console.log(`  · ${note}`);
   return 0;
 }
 
 async function remove(bin: string, yes: boolean): Promise<number> {
-  const steps = removeSteps(bin);
+  const recorded = os === "linux" ? sys.readFirewallRules(bin) : [];
+  const steps = undoFirewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, recorded });
+  if (os === "linux" && !recorded.length) console.log(`  note: ${LEGACY_FIREWALL_NOTE}`);
   if (!steps.length) {
     console.log("No firewall rules to remove here.");
     return 0;
@@ -73,7 +77,7 @@ async function remove(bin: string, yes: boolean): Promise<number> {
     console.log("Nothing changed.");
     return 0;
   }
-  return report(runSteps(steps, "castable firewall -D"), "Castable's firewall rules are removed.");
+  return report(removeFirewallRules(bin, steps, recorded, "castable firewall -D"), recorded.length || os !== "linux" ? "Castable's firewall rules are removed." : "Firewall cleanup commands completed.");
 }
 
 export const firewall: Run = async (args) => {

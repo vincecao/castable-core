@@ -315,6 +315,7 @@ the CLI act alike for the people using them:
 | Install id | `device-id` in the config folder |
 | User players | `players.toml` in the config folder |
 | Players Castable installed | `installed-players.json` in the config folder (name, the install command, when): the CLI's ledger, so it only ever removes what it installed |
+| Linux firewall rules | `firewall-rules/` in the config folder records the backend and ports for cleanup across firewall and port changes |
 | Config folder | `%APPDATA%\castable` on Windows, else `$XDG_CONFIG_HOME/castable` or `~/.config/castable` |
 | Overrides | `$CASTABLE_CONFIG`, `$CASTABLE_PLAYERS` |
 
@@ -363,7 +364,10 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
   Private; on macOS `sudo socketfilterfw --add/--unblockapp`; on Linux `sudo ufw allow` or
   `firewall-cmd --add-service=ssdp --add-port`. `-D` takes them out (`--remove`, `ufw delete`,
   `--remove-service`). Exit 2 from the Windows step means the prompt was declined. `castable help`
-  prints these same steps (`shellLine`), never a copy.
+  prints these same steps (`shellLine`), never a copy. On Linux, rule changes are recorded before
+  execution. Cleanup uses the recorded backend and ports, keeps the record after a failure, and
+  falls back to the current firewall for older installations with a note about manual cleanup.
+  Reset preserves the record. Uninstall stops before deleting files when recorded firewall cleanup fails.
 - **players**: `install` runs the player's `install` from players.toml only when it is brew or
   winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the
   ledger, then switches to it; anything else is shown as what to run by hand. `use` sets `player`

@@ -2,14 +2,14 @@
 // castable uninstall [--yes]   firewall -D + reset + the programs and their release folder
 //
 // Both are compositions of the other commands' primitives: removeInstalled
-// (players), removeSteps/runSteps (firewall), and the plans in ../cleanup.ts.
+// (players), removeFirewallRules (firewall), and the plans in ../cleanup.ts.
 
 import { existsSync } from "node:fs";
 import { resetPlan, uninstallPlan, type ResetFacts, type ResetPlan } from "../cleanup.ts";
 import { removalLine, removalsOf } from "../players.ts";
 import { thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
-import { runSteps } from "./firewall.ts";
+import { removeFirewallRules } from "./firewall.ts";
 import { confirm, lower, receiver, report, type Run } from "./io.ts";
 import { parseFlags } from "./meta.ts";
 import { removeInstalled } from "./players.ts";
@@ -88,6 +88,7 @@ export const uninstall: Run = async (args) => {
   const f = parseFlags(args);
   const known = bin && facts(bin);
   if (!bin || !known) return 1;
+  const recorded = os === "linux" ? sys.readFirewallRules(bin) : [];
   const plan = uninstallPlan({
     ...known,
     receiver: bin,
@@ -95,6 +96,7 @@ export const uninstall: Run = async (args) => {
     port: sys.savedPort(bin),
     has: sys.onPath,
     active: sys.firewallActive,
+    recorded,
   });
   console.log("castable uninstall will:");
   for (const step of plan.firewall) console.log(`  · ${lower(step.say)}`);
@@ -107,7 +109,9 @@ export const uninstall: Run = async (args) => {
     console.log("Nothing changed.");
     return 0;
   }
-  const problems = [...runSteps(plan.firewall, "castable uninstall"), ...(await runReset(bin, plan.reset, false))];
+  const problems = removeFirewallRules(bin, plan.firewall, recorded, "castable uninstall");
+  if (recorded.length && problems.length) return report(problems, "");
+  problems.push(...await runReset(bin, plan.reset, false));
   for (const path of plan.extras) {
     const failed = sys.removeFile(path);
     if (failed) problems.push(`${path}: ${failed}`);

@@ -17,7 +17,7 @@ test("each OS gets its own firewall steps, with the receiver's real path", () =>
 
   const linux = networkHelp({ os: "linux", receiver: null, port: 50000 });
   assert.match(linux, /sudo ufw allow 50000\/tcp/);
-  assert.match(linux, /--add-service=ssdp --add-port=50000\/tcp/);
+  assert.match(linux, /--add-service=ssdp[^\n]*\n[^\n]*--add-port=50000\/tcp/);
 });
 
 test("help shows exactly what `castable firewall` runs, so the two can't drift", () => {

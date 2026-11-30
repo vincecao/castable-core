@@ -22,11 +22,29 @@ export interface FirewallFacts {
   makePrivate: boolean;
 }
 
+/** Port zero identifies the SSDP rule. Other values are receiver TCP ports. */
+export interface LinuxFirewallRule {
+  backend: "ufw" | "firewalld";
+  port: number;
+}
+
+export const FIREWALL_RULES_DIR = "firewall-rules";
+export const LEGACY_FIREWALL_NOTE = "No saved firewall rule record. Rules added on a previous backend or port may still need manual removal.";
+export const ruleKey = ({ backend, port }: LinuxFirewallRule) => `${backend}-${port}`;
+
+export function parseRuleKey(key: string): LinuxFirewallRule | null {
+  const match = /^(ufw|firewalld)-(0|[1-9][0-9]{0,4})$/.exec(key);
+  if (!match || Number(match[2]) > 65535) return null;
+  return { backend: match[1] === "ufw" ? "ufw" : "firewalld", port: Number(match[2]) };
+}
+
 /** One command to run, with what it does in plain words. */
 export interface Step {
   say: string;
   program: string;
   args: string[];
+  /** Persistent Linux rules this step may add or remove. */
+  rules?: LinuxFirewallRule[];
 }
 
 export interface Plan {
@@ -110,14 +128,7 @@ function macos(f: FirewallFacts): Plan {
   };
 }
 
-/**
- * The Linux firewall to plan rules for: one actually running, not merely
- * installed. `which` is null when none is running (or none could be shown
- * to be); `off` names the installed ones known to be off, `unknown` the
- * installed ones whose state couldn't be told. When no status check is
- * given — or it couldn't run for either — what's installed is what's
- * planned, as before, so help text and old callers keep working.
- */
+/** Prefer a confirmed active Linux firewall, then an installed one whose status is unknown. */
 function linuxFirewall(f: Pick<FirewallFacts, "has" | "active">): {
   which: "ufw" | "firewalld" | null;
   off: ("ufw" | "firewalld")[];
@@ -133,8 +144,7 @@ function linuxFirewall(f: Pick<FirewallFacts, "has" | "active">): {
   if (fwd === false) off.push("firewalld");
   if (f.has("ufw") && ufw === undefined) unknown.push("ufw");
   if (f.has("firewall-cmd") && fwd === undefined) unknown.push("firewalld");
-  const which: "ufw" | "firewalld" | null =
-    ufw === true ? "ufw" : fwd === true ? "firewalld" : off.length === 0 ? (f.has("ufw") ? "ufw" : f.has("firewall-cmd") ? "firewalld" : null) : null;
+  const which = ufw === true ? "ufw" : fwd === true ? "firewalld" : unknown[0] ?? null;
   return { which, off, unknown };
 }
 
@@ -145,11 +155,14 @@ function linux(f: FirewallFacts): Plan {
     ? []
     : ['Your port changes every run ("a free one each time"), so only UDP 1900 was allowed. Pick 49494 in `castable setup`, then run `castable firewall` again.'];
   const { which, off, unknown } = linuxFirewall(f);
+  if (f.active && which && unknown.includes(which)) {
+    portNote.push(`Couldn't verify that ${which} is running. If discovery is still blocked, check its status.`);
+  }
   if (which === "ufw") {
     return {
       steps: [
-        { say: "Allowing UDP 1900 (finding the receiver) in ufw", program: "sudo", args: ["ufw", "allow", "1900/udp"] },
-        ...(fixed ? [{ say: `Allowing TCP ${port} (playing) in ufw`, program: "sudo", args: ["ufw", "allow", `${port}/tcp`] }] : []),
+        { say: "Allowing UDP 1900 (finding the receiver) in ufw", program: "sudo", args: ["ufw", "allow", "1900/udp"], rules: [{ backend: "ufw", port: 0 }] },
+        ...(fixed ? [{ say: `Allowing TCP ${port} (playing) in ufw`, program: "sudo", args: ["ufw", "allow", `${port}/tcp`], rules: [{ backend: "ufw" as const, port }] }] : []),
       ],
       notes: portNote,
     };
@@ -157,11 +170,8 @@ function linux(f: FirewallFacts): Plan {
   if (which === "firewalld") {
     return {
       steps: [
-        {
-          say: fixed ? `Allowing UDP 1900 and TCP ${port} in firewalld` : "Allowing UDP 1900 in firewalld",
-          program: "sudo",
-          args: ["firewall-cmd", "--permanent", "--add-service=ssdp", ...(fixed ? [`--add-port=${port}/tcp`] : [])],
-        },
+        { say: "Allowing UDP 1900 in firewalld", program: "sudo", args: ["firewall-cmd", "--permanent", "--add-service=ssdp"], rules: [{ backend: "firewalld", port: 0 }] },
+        ...(fixed ? [{ say: `Allowing TCP ${port} in firewalld`, program: "sudo", args: ["firewall-cmd", "--permanent", `--add-port=${port}/tcp`], rules: [{ backend: "firewalld" as const, port }] }] : []),
         { say: "Reloading firewalld", program: "sudo", args: ["firewall-cmd", "--reload"] },
       ],
       notes: portNote,
@@ -189,7 +199,7 @@ export function firewallPlan(f: FirewallFacts): Plan {
  * Takes out what `firewallPlan` put in. Linux rules are by port, so another
  * app that needs UDP 1900 (another DLNA app) loses it too: said in a note.
  */
-export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate">): Step[] {
+export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate"> & { recorded?: readonly LinuxFirewallRule[] }): Step[] {
   const port = f.port ?? 49494;
   const fixed = f.port !== 0;
   switch (f.os) {
@@ -198,30 +208,37 @@ export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate">): Step[] 
     case "darwin":
       return [{ say: "Removing castable-receiver from the macOS firewall", program: "sudo", args: [SOCKETFILTERFW, "--remove", f.receiver] }];
     case "linux": {
+      if (f.recorded?.length) {
+        const ufw = f.recorded.filter((rule) => rule.backend === "ufw");
+        const firewalld = f.recorded.filter((rule) => rule.backend === "firewalld");
+        return [...ufwRemoval(ufw), ...firewalldRemoval(firewalld, f.active?.("firewall-cmd") === false)];
+      }
       const { which, off } = linuxFirewall(f);
       // The rules are persistent. A disabled backend can still have them.
       const backend = which ?? (f.has("ufw") ? "ufw" : f.has("firewall-cmd") ? "firewalld" : null);
-      if (backend === "ufw") {
-        return [
-          { say: "Removing the UDP 1900 rule from ufw", program: "sudo", args: ["ufw", "delete", "allow", "1900/udp"] },
-          ...(fixed ? [{ say: `Removing the TCP ${port} rule from ufw`, program: "sudo", args: ["ufw", "delete", "allow", `${port}/tcp`] }] : []),
-        ];
-      }
+      const ports = fixed ? [0, port] : [0];
+      if (backend === "ufw") return ufwRemoval(ports.map((port) => ({ backend, port })));
       if (backend === "firewalld") {
-        const rules = ["--remove-service=ssdp", ...(fixed ? [`--remove-port=${port}/tcp`] : [])];
-        if (off.includes("firewalld")) {
-          return [{ say: "Removing Castable's saved firewalld rules", program: "sudo", args: ["firewall-offline-cmd", ...rules] }];
-        }
-        return [
-          {
-            say: "Removing Castable's rules from firewalld",
-            program: "sudo",
-            args: ["firewall-cmd", "--permanent", ...rules],
-          },
-          { say: "Reloading firewalld", program: "sudo", args: ["firewall-cmd", "--reload"] },
-        ];
+        return firewalldRemoval(ports.map((port) => ({ backend, port })), off.includes("firewalld"));
       }
       return [];
     }
   }
+}
+
+function ufwRemoval(rules: LinuxFirewallRule[]): Step[] {
+  return rules.map((rule) => {
+    const port = rule.port ? `${rule.port}/tcp` : "1900/udp";
+    return { say: `Removing the ${port} rule from ufw`, program: "sudo", args: ["ufw", "delete", "allow", port] };
+  });
+}
+
+function firewalldRemoval(rules: LinuxFirewallRule[], offline: boolean): Step[] {
+  if (!rules.length) return [];
+  const command = offline ? ["firewall-offline-cmd"] : ["firewall-cmd", "--permanent"];
+  const args = rules.map(({ port }) => port ? `--remove-port=${port}/tcp` : "--remove-service=ssdp");
+  return [
+    ...args.map((arg) => ({ say: `Removing a saved firewalld rule (${arg})`, program: "sudo", args: [...command, arg] })),
+    ...(offline ? [] : [{ say: "Reloading firewalld", program: "sudo", args: ["firewall-cmd", "--reload"] }]),
+  ];
 }
