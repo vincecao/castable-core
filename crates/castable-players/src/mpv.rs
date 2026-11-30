@@ -214,7 +214,9 @@ async fn run(
             }
             Err(e) => {
                 let error = tail.refine(CastError::with_detail(ErrorCode::PlayerUnresponsive, format!("IPC: {e}")));
-                handle.player_event(PlayerEvent::LoadFailed { gen, error });
+                if on_replace == OnReplace::KeepRunning || tail.claim_failure() {
+                    handle.player_event(PlayerEvent::LoadFailed { gen, error });
+                }
                 return;
             }
         }
@@ -281,8 +283,10 @@ async fn run(
                 match read_event(gen, &msg, on_replace, &mut loaded, &mut duration, &mut last_progress) {
                     // mpv says only "loading failed"; its output usually says why.
                     Some(PlayerEvent::LoadFailed { gen, error }) => {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        handle.player_event(PlayerEvent::LoadFailed { gen, error: tail.refine(error) });
+                        if on_replace == OnReplace::KeepRunning || tail.claim_failure() {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            handle.player_event(PlayerEvent::LoadFailed { gen, error: tail.refine(error) });
+                        }
                     }
                     Some(PlayerEvent::Closed { .. }) if controls.is_closed() => {}
                     Some(event) => handle.player_event(event),
@@ -458,7 +462,7 @@ fn read_event(
             Some("stop") if *loaded || on_replace == OnReplace::Quit => Some(PlayerEvent::Closed { gen }),
             Some("error") => {
                 let said = msg["file_error"].as_str().unwrap_or_default();
-                let code = classify(said).unwrap_or(ErrorCode::Unknown);
+                let code = classify(said).unwrap_or(ErrorCode::MediaLoadFailed);
                 Some(PlayerEvent::LoadFailed { gen, error: CastError::with_detail(code, tidy(said)) })
             }
             _ => None, // stopped or replaced by us
@@ -551,6 +555,13 @@ mod tests {
             Some(PlayerEvent::Progress { .. })
         ));
         assert_eq!(read(json!({"event":"end-file","reason":"eof"})), Some(PlayerEvent::Ended { gen: Gen(1) }));
+        assert_eq!(
+            read(json!({"event":"end-file","reason":"error","file_error":"loading failed"})),
+            Some(PlayerEvent::LoadFailed {
+                gen: Gen(1),
+                error: CastError::with_detail(ErrorCode::MediaLoadFailed, "loading failed"),
+            })
+        );
     }
 
     #[cfg(unix)]

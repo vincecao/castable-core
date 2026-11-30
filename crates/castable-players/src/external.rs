@@ -114,7 +114,13 @@ impl External {
             // `open -a ...` and similar return at once while the app plays on.
             Control::Launch => OnExit::Launcher { grace: Duration::from_secs(3) },
             // The IPC session reports the close (`iina-cli` exits at once; IINA plays on).
-            Control::MpvIpc => OnExit::Socket,
+            Control::MpvIpc => OnExit::Socket {
+                mpv: self
+                    .program
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case("mpv")),
+            },
             Control::VlcHttp => OnExit::ClosedOrFailed,
         };
         let proc = match Proc::spawn(cmd, gen, self.handle.clone(), on_exit) {
@@ -146,6 +152,9 @@ impl External {
 fn media_vars(media: &MediaDescriptor) -> Vars {
     let mut vars = Vars::new();
     vars.insert("url", media.url.clone());
+    if media.format() == Some("hls") {
+        vars.insert("mpv_ytdl", "no".into());
+    }
     // Always a readable title: the sender's, else the decoded file name, so
     // a player never shows "%E5%90%8E%E4%BC%9A.mp4".
     vars.insert("title", media.display_title());
@@ -219,6 +228,8 @@ mod tests {
         let v = media_vars(&m);
         assert_eq!(v["url"], "https://media.example.com/a.m3u8");
         assert_eq!(v["title"], "Sample Movie");
+        assert_eq!(v["mpv_ytdl"], "no");
+        assert!(!media_vars(&MediaDescriptor::video("https://media.example.com/watch")).contains_key("mpv_ytdl"));
         assert_eq!(v["referer"], "https://media.example.com/");
         assert_eq!(v["headers"], "Referer: https://media.example.com/");
         assert!(!v.contains_key("user_agent"));
@@ -234,6 +245,7 @@ mod tests {
         let mut vars = media_vars(&m);
         vars.insert("ipc", "/run/castable/mpv.sock".into());
         let args = mpv.expand_args(&vars);
+        assert!(args.iter().any(|arg| arg == "--ytdl=no"));
         let headers: Vec<&String> = args.iter().filter(|a| a.starts_with("--http-header-fields-append=")).collect();
         assert_eq!(
             headers,

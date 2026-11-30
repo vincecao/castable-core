@@ -27,6 +27,7 @@ Every error Castable reports has a code. The first digit is its category, the sa
 | E404 | `not_found` | the video isn't there any more (the link may have expired) |
 | E415 | `unsupported` | the player can't play this format |
 | E422 | `decode` | the video is damaged or couldn't be decoded |
+| E499 | `media_load_failed` | the player could not open the video stream |
 
 ## control (6xx)
 

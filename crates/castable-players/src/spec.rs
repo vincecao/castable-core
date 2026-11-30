@@ -226,7 +226,7 @@ fn split(line: &str) -> Result<Vec<String>, String> {
 }
 
 const KNOWN: &[&str] =
-    &["url", "title", "referer", "user_agent", "header", "headers", "font", "ipc", "port", "password"];
+    &["url", "title", "referer", "user_agent", "header", "headers", "font", "ipc", "port", "password", "mpv_ytdl"];
 
 /// `{header}` holds every header, one per line; an argument using it is repeated per header.
 pub const EACH_HEADER: &str = "header";

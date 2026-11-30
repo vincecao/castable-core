@@ -11,6 +11,7 @@
 use castable_net::{CastError, ErrorCode};
 use regex::{Captures, Regex};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// Phrases (lower case) that identify an error, checked in order: the first
@@ -35,6 +36,8 @@ const RULES: &[(&[&str], ErrorCode)] = &[
     (
         &[
             "connection refused",
+            "couldn't connect to server",
+            "failed to connect to",
             "connection reset",
             "network is unreachable",
             "could not resolve",
@@ -79,11 +82,17 @@ const KEEP: usize = 5;
 /// A player's last meaningful output lines, shared by the reader tasks that
 /// fill it and the code that reports a failure.
 #[derive(Debug, Clone, Default)]
-pub struct Tail(Arc<Mutex<VecDeque<String>>>);
+pub struct Tail(Arc<Output>);
+
+#[derive(Debug, Default)]
+struct Output {
+    lines: Mutex<VecDeque<String>>,
+    failure_reported: AtomicBool,
+}
 
 impl Tail {
     pub fn push(&self, line: String) {
-        if let Ok(mut t) = self.0.lock() {
+        if let Ok(mut t) = self.0.lines.lock() {
             if t.len() == KEEP {
                 t.pop_front();
             }
@@ -91,8 +100,13 @@ impl Tail {
         }
     }
 
+    /// For an external mpv, only one of the process watcher and IPC session reports a failure.
+    pub(crate) fn claim_failure(&self) -> bool {
+        !self.0.failure_reported.swap(true, Ordering::Relaxed)
+    }
+
     pub fn lines(&self) -> Vec<String> {
-        self.0.lock().map(|t| t.iter().cloned().collect()).unwrap_or_default()
+        self.0.lines.lock().map(|t| t.iter().cloned().collect()).unwrap_or_default()
     }
 
     /// An error from what the player said: the newest line that names a known
@@ -110,7 +124,12 @@ impl Tail {
     /// specific (a player's own event often says only "loading failed").
     pub fn refine(&self, error: CastError) -> CastError {
         match self.diagnose(error.code) {
-            better if better.code != error.code => better,
+            better
+                if better.code != error.code
+                    || (error.code == ErrorCode::MediaLoadFailed && better.detail.is_some()) =>
+            {
+                better
+            }
             _ => error,
         }
     }
@@ -231,6 +250,7 @@ mod tests {
             ("[ffmpeg] https: HTTP error 403 Forbidden", Some(ErrorCode::Forbidden)),
             ("[ffmpeg/demuxer] hls: HTTP error 404 Not Found", Some(ErrorCode::NotFound)),
             ("[ffmpeg] tcp: Connection timed out", Some(ErrorCode::Timeout)),
+            ("[curl] error: Couldn't connect to server", Some(ErrorCode::Network)),
             (
                 "[ffmpeg] tcp: Failed to resolve hostname cdn.example.com: nodename nor servname provided",
                 Some(ErrorCode::Network),
@@ -262,7 +282,7 @@ mod tests {
         );
         let quiet = Tail::default().diagnose(ErrorCode::PlayerCrashed);
         assert_eq!((quiet.code, quiet.detail), (ErrorCode::PlayerCrashed, None));
-        let vague = CastError::with_detail(ErrorCode::Unknown, "loading failed");
+        let vague = CastError::with_detail(ErrorCode::MediaLoadFailed, "loading failed");
         assert_eq!(t.refine(vague).code, ErrorCode::Forbidden);
     }
 

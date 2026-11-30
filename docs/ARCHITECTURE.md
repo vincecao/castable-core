@@ -258,7 +258,7 @@ install = { macos = "brew install mpv", linux = "sudo apt install mpv", windows 
 install_note = { windows = "a third-party repackage of mpv's builds (not from mpv.io); ..." }   # shown beside it
 program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe"]   # first one found is used
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",
-        "--force-media-title={title}", "--http-header-fields-append={header}", "--", "{url}"]
+        "--force-media-title={title}", "--http-header-fields-append={header}", "--ytdl={mpv_ytdl}", "--", "{url}"]
 control = "mpv-ipc"   # mpv-ipc | vlc-http | launch
 ```
 
@@ -268,13 +268,18 @@ control = "mpv-ipc"   # mpv-ipc | vlc-http | launch
 | `vlc-http` | Full control and real events | VLC's web interface, polled every 500 ms |
 | `launch` | Start and stop | Spawn the program; `Loaded` is assumed; Stop closes it and reports `Closed` |
 
+The built-in mpv command opens recognized HLS URLs directly using `{mpv_ytdl}`
+to disable the extractor for that cast. External mpv reports one failure per cast
+across IPC and process exit. Its exit code 2 and generic IPC load errors map to
+`media_load_failed` (E499) when the output gives no more specific cause.
+
 **Media info.** mpv/IINA observe `video-params`, `video-format`, `container-fps`, `audio-params`,
 `audio-codec-name`, bitrates, `file-format`, `hwdec-current` and `hls-bitrate`; VLC reads its
 status's stream list. Each reports `PlayerEvent::Info` once a burst of changes settles and only
 when something notable changed (`MediaInfo::differs_notably`: any field, or a bitrate moving more
 than 25%), so a wobbling bitrate doesn't flood the log.
 
-Placeholders: `{url} {title} {referer} {user_agent} {header} {headers} {ipc} {port} {password}`.
+Placeholders: `{url} {title} {referer} {user_agent} {header} {headers} {ipc} {port} {password} {mpv_ytdl}`.
 `{header}` repeats its argument (or group) once per header, so a comma in a value can't split it;
 headers with a line break are left out (`castable_players::header_is_safe`, for arguments and IPC
 alike). mpv's IPC socket sits in a private (0700) folder made per run under `$XDG_RUNTIME_DIR`, or

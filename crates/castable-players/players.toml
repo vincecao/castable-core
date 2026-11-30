@@ -29,6 +29,7 @@
 #                  {password}     a random password, for control = "vlc-http"
 #                An argument whose placeholder has no value is left out; group
 #                arguments that go together as ["-flag", "{value}"] so both go.
+#                {mpv_ytdl} is "no" for direct HLS streams, unset otherwise.
 #   control      how the receiver talks to the running player:
 #                  "mpv-ipc"   mpv's JSON IPC socket: play, pause, seek, volume,
 #                              and real loaded / progress / end events
@@ -56,7 +57,7 @@ install = { macos = "brew install mpv", linux = "sudo apt install mpv", windows 
 install_note = { windows = "a third-party repackage of mpv's builds (not from mpv.io); mpv.io/installation has the official ones" }
 program = ["mpv", "C:\\Program Files\\mpv\\mpv.exe", "C:\\Program Files\\MPV Player\\mpv.exe"]
 args = ["--pause", "--force-window=immediate", "--keep-open=no", "--input-ipc-server={ipc}",
-        "--force-media-title={title}", "--http-header-fields-append={header}",
+        "--force-media-title={title}", "--http-header-fields-append={header}", "--ytdl={mpv_ytdl}",
         "--osd-font={font}", "--sub-font={font}", "--", "{url}"]
 control = "mpv-ipc"
 
