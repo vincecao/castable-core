@@ -61,15 +61,13 @@ export const removalsOf = (ledger: readonly Installed[]): PlayerRemoval[] =>
 /** A removal as the plans list it. */
 export const removalLine = (r: PlayerRemoval): string => `uninstall ${r.name}${r.command ? ` (${r.command})` : " (by hand)"}`;
 
-/**
- * What to do with one recorded player now: forget it when it's already gone
- * (removed by hand: running the removal would fail forever), run its command,
- * or say it's yours to remove.
- */
-export function removalStep(r: PlayerRemoval, players: readonly PlayerInfo[] | null): "forget" | "run" | "by-hand" {
+type RemovalStep = { kind: "forget" } | { kind: "run"; command: string } | { kind: "by-hand" };
+
+/** Plans a recorded player's removal based on whether it is still installed. */
+export function removalStep(r: PlayerRemoval, players: readonly PlayerInfo[] | null): RemovalStep {
   // Unknown (the receiver couldn't list players): try the command rather than guess it's gone.
-  if (players && !players.some((p) => p.name === r.name && p.installed)) return "forget";
-  return r.command ? "run" : "by-hand";
+  if (players && !players.some((p) => p.name === r.name && p.installed)) return { kind: "forget" };
+  return r.command ? { kind: "run", command: r.command } : { kind: "by-hand" };
 }
 
 /** What `castable players install NAME` does here. */

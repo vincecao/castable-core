@@ -2,14 +2,14 @@
 // castable uninstall [--yes]   firewall -D + reset + the programs and their release folder
 //
 // Both are compositions of the other commands' primitives: removeInstalled
-// (players), removeSteps/runSteps (firewall), and the plans in ../cleanup.ts.
+// (players), removeFirewallRules (firewall), and the plans in ../cleanup.ts.
 
 import { existsSync } from "node:fs";
 import { resetPlan, uninstallPlan, type ResetFacts, type ResetPlan } from "../cleanup.ts";
 import { removalLine, removalsOf } from "../players.ts";
 import { thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
-import { runSteps } from "./firewall.ts";
+import { removeFirewallRules } from "./firewall.ts";
 import { confirm, lower, receiver, report, type Run } from "./io.ts";
 import { parseFlags } from "./meta.ts";
 import { removeInstalled } from "./players.ts";
@@ -26,12 +26,12 @@ function facts(bin: string): ResetFacts | null {
     );
     return null;
   }
-  return { os, paths, installed: sys.readLedger(bin), exists: existsSync, list: sys.listDir, mine: sys.ownedByMe };
+  return { os, paths, installed: sys.readLedger(bin), exists: existsSync, isFile: sys.isFile, isDirectory: sys.isDirectory, list: sys.listDir, mine: sys.ownedByMe };
 }
 
 function showReset(plan: ResetPlan) {
   for (const p of plan.players) console.log(`  · ${removalLine(p)}`);
-  for (const path of plan.remove) console.log(`  · delete ${path}`);
+  for (const path of [...plan.remove, ...plan.files]) console.log(`  · delete ${path}`);
 }
 
 /**
@@ -46,6 +46,10 @@ async function runReset(bin: string, plan: ResetPlan, keepRecord: boolean): Prom
   const left = sys.readLedger(bin);
   for (const path of plan.remove) {
     const failed = sys.removePath(path);
+    if (failed) problems.push(`${path}: ${failed}`);
+  }
+  for (const path of plan.files) {
+    const failed = sys.removeFile(path);
     if (failed) problems.push(`${path}: ${failed}`);
   }
   if (!left.length) return problems;
@@ -65,8 +69,9 @@ export const reset: Run = async (args) => {
   const known = bin && facts(bin);
   if (!bin || !known) return 1;
   const plan = resetPlan(known);
-  if (!plan.players.length && !plan.remove.length) {
-    console.log("Nothing to reset: Castable has no settings, logs or players here.");
+  if (!plan.players.length && !plan.remove.length && !plan.files.length) {
+    console.log("No reset changes planned.");
+    for (const note of plan.notes) console.log(`  note: ${note}`);
     return 0;
   }
   console.log("castable reset will:");
@@ -84,12 +89,15 @@ export const uninstall: Run = async (args) => {
   const f = parseFlags(args);
   const known = bin && facts(bin);
   if (!bin || !known) return 1;
+  const recorded = os === "linux" ? sys.readFirewallRules(bin) : undefined;
   const plan = uninstallPlan({
     ...known,
     receiver: bin,
     cli: sys.standalone ? process.execPath : null,
     port: sys.savedPort(bin),
     has: sys.onPath,
+    active: sys.firewallActive,
+    ...(recorded ? { recorded } : {}),
   });
   console.log("castable uninstall will:");
   for (const step of plan.firewall) console.log(`  · ${lower(step.say)}`);
@@ -102,9 +110,11 @@ export const uninstall: Run = async (args) => {
     console.log("Nothing changed.");
     return 0;
   }
-  const problems = [...runSteps(plan.firewall, "castable uninstall"), ...(await runReset(bin, plan.reset, false))];
+  const problems = removeFirewallRules(bin, plan.firewall, recorded ?? [], "castable uninstall");
+  if (recorded?.length && problems.length) return report(problems, "");
+  problems.push(...await runReset(bin, plan.reset, false));
   for (const path of plan.extras) {
-    const failed = sys.removePath(path);
+    const failed = sys.removeFile(path);
     if (failed) problems.push(`${path}: ${failed}`);
   }
   if (os === "win32" && plan.programs.length) {

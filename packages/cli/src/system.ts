@@ -3,11 +3,11 @@
 // The receiver is the source of truth for anything OS-specific.
 
 import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, delimiter, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { WIN_RULES } from "./firewall.ts";
+import { FIREWALL_RULES_DIR, firewalldRuleArg, parseRuleKey, ruleKey, ufwPort, validFirewallZone, WIN_RULES, type LinuxFirewallRule } from "./firewall.ts";
 import type { Paths } from "./cleanup.ts";
 import { LEDGER_FILE, parseLedger, withInstalled, without, type Installed } from "./players.ts";
 import { patchToml, RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
@@ -146,6 +146,68 @@ export function onPath(name: string): boolean {
     .split(delimiter)
     .filter(Boolean)
     .some((dir) => endings.some((end) => existsSync(join(dir, name + end))));
+}
+
+/**
+ * Whether a Linux firewall is actually enabled, when that can be told.
+ * `ufw status` prints "Status: active" / "Status: inactive";
+ * `firewall-cmd --state` prints "running" / "not running" — and exits
+ * non-zero when not running, so spawnSync, not execFileSync. Undefined when
+ * the check can't run (no permission, no daemon to ask): the planner then
+ * falls back to what's installed instead of guessing.
+ */
+export function firewallActive(program: string): boolean | undefined {
+  if (program !== "ufw" && program !== "firewall-cmd") return undefined;
+  const [args, active, inactive]: [string[], RegExp, RegExp] =
+    program === "ufw"
+      ? [["status"], /^Status:\s*active\b/m, /^Status:\s*inactive\b/m]
+      : [["--state"], /^running$/, /^not running$/];
+  const probe = (command: string, args: string[]) => spawnSync(command, args, {
+    encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"],
+    env: { ...process.env, LC_ALL: "C" },
+  });
+  const direct = probe(program, args);
+  const result = program === "ufw" && !direct.error && direct.status !== 0
+    ? probe("sudo", ["-n", "ufw", "status"])
+    : direct;
+  const out = (result.stdout ?? "").trim();
+  if (result.status === 0 && active.test(out)) return true;
+  if (inactive.test(out)) return false;
+  return undefined;
+}
+
+/** Queries must complete before a rule can be claimed. Allow sudo to prompt. */
+function queryFirewall(args: string[]): { status: number; output: string } {
+  const result = spawnSync("sudo", ["env", "LC_ALL=C", ...args], {
+    encoding: "utf8", timeout: 60_000, stdio: ["inherit", "pipe", "inherit"],
+  });
+  if (result.error || result.status === null) throw new Error(`Could not query ${args[0]}: ${result.error?.message ?? "no exit status"}.`);
+  return { status: result.status, output: result.stdout.trim() };
+}
+
+export function firewalldZone(): string {
+  const result = queryFirewall(["firewall-cmd", "--get-default-zone"]);
+  if (result.status !== 0 || !validFirewallZone(result.output)) throw new Error("Could not determine the firewalld default zone.");
+  return result.output;
+}
+
+export function firewallRuleExists(rule: LinuxFirewallRule): boolean {
+  if (rule.backend === "ufw") {
+    const result = queryFirewall(["ufw", "show", "added"]);
+    if (result.status !== 0) throw new Error("Could not inspect existing UFW rules.");
+    const spec = ufwPort(rule.port);
+    const [port, protocol] = spec.split("/");
+    return result.output.split(/\r?\n/).some((line) => {
+      const command = line.trim().split(/\s+comment\s+/, 1)[0];
+      return command === `ufw allow ${spec}` || command === `ufw allow in ${spec}` ||
+        command === `ufw allow from any to any port ${port} proto ${protocol}`;
+    });
+  }
+  const query = firewalldRuleArg("query", rule.port);
+  const result = queryFirewall(["firewall-cmd", "--permanent", `--zone=${rule.zone}`, query]);
+  if (result.status === 0 && result.output === "yes") return true;
+  if (result.status === 1 && result.output === "no") return false;
+  throw new Error("Could not inspect the existing firewalld rule.");
 }
 
 /** The package managers the wizard can run on this computer. */
@@ -413,6 +475,34 @@ export function ownedByMe(path: string): boolean {
   }
 }
 
+/** Whether `path` is a file, not a folder (a directory-valued $CASTABLE_CONFIG is not). */
+export function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Checks the path itself so recursive cleanup never follows a config directory symlink. */
+export function isDirectory(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Removes only a file or symlink, including after a path changed since planning. */
+export function removeFile(path: string): string | null {
+  try {
+    unlinkSync(path);
+    return null;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : String(e);
+  }
+}
+
 /**
  * Deletes a file or folder. With `sudo` (the programs only), retries as root
  * on Unix when the folder isn't ours to write (say, /usr/local/bin).
@@ -466,6 +556,42 @@ export const installPlayer = runPackage;
 /** Castable's own folder (settings, logs, the ledger), from the receiver. */
 export function castableDir(bin: string): string {
   return receiverPaths(bin)?.configDir ?? dirname(settingsPath(bin));
+}
+
+const firewallRulesDir = (bin: string) => join(castableDir(bin), FIREWALL_RULES_DIR);
+
+export function readFirewallRules(bin: string): LinuxFirewallRule[] | undefined {
+  try {
+    return readdirSync(firewallRulesDir(bin)).flatMap((name) => {
+      const rule = parseRuleKey(name);
+      return rule ? [rule] : [];
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+export function recordFirewallRules(bin: string, rules: readonly LinuxFirewallRule[]): void {
+  const dir = firewallRulesDir(bin);
+  mkdirSync(dir, { recursive: true });
+  for (const rule of rules) {
+    try {
+      writeFileSync(join(dir, ruleKey(rule)), "", { flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+}
+
+export function forgetFirewallRules(bin: string, rules: readonly LinuxFirewallRule[]): string[] {
+  if (!rules.length) return [];
+  const dir = firewallRulesDir(bin);
+  const problems = rules.flatMap((rule) => {
+    const error = removeFile(join(dir, ruleKey(rule)));
+    return error ? [`Could not clear firewall record (${error}).`] : [];
+  });
+  return problems;
 }
 
 const ledgerPath = (bin: string) => join(castableDir(bin), LEDGER_FILE);

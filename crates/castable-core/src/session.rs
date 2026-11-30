@@ -76,6 +76,8 @@ pub enum Phase {
     Loading {
         cast: Cast,
         then: AfterLoad,
+        /// Choices to restore after reopening, independent of the new player's track reports.
+        restore_tracks: Vec<(TrackKind, Option<String>)>,
     },
     Loaded {
         cast: Cast,
@@ -438,7 +440,7 @@ impl Session {
     pub fn view(&self) -> View<'_> {
         let phase = match &self.phase {
             Phase::Idle => PhaseView::Idle,
-            Phase::Loading { cast, then } => {
+            Phase::Loading { cast, then, .. } => {
                 PhaseView::Loading { media: &cast.media, play_when_ready: *then == AfterLoad::Play }
             }
             Phase::Loaded { cast, playback } => PhaseView::Loaded {
@@ -514,7 +516,7 @@ impl Phase {
             rate: 1.0,
             tracks: Vec::new(),
         };
-        (Phase::Loading { cast, then }, vec![PlayerCommand::Load { gen, media }])
+        (Phase::Loading { cast, then, restore_tracks: Vec::new() }, vec![PlayerCommand::Load { gen, media }])
     }
 
     fn on_sender(self, cmd: SenderCommand, last_gen: &mut u64) -> (Phase, Result<Vec<PlayerCommand>, UpnpError>) {
@@ -528,24 +530,42 @@ impl Phase {
             (Phase::Idle, _) => refuse(Phase::Idle),
 
             // Play: during loading it is remembered; after a failure it retries.
-            (Phase::Loading { cast, .. }, S::Play) => ok((Phase::Loading { cast, then: AfterLoad::Play }, vec![])),
+            (Phase::Loading { cast, restore_tracks, .. }, S::Play) => {
+                ok((Phase::Loading { cast, then: AfterLoad::Play, restore_tracks }, vec![]))
+            }
             (Phase::Loaded { cast, playback }, S::Play) => {
                 let commands = if playback == Playback::Playing { vec![] } else { vec![P::Play] };
                 ok((Phase::Loaded { cast, playback: Playback::Playing }, commands))
             }
             // After the player was closed (you closed its window), it opens again where it was:
-            // the load seeks there once loaded, as for a seek sent while loading.
+            // the load seeks there once loaded, as for a seek sent while loading,
+            // and restores the speed and track selection too.
             (Phase::Unloaded { cast, why }, S::Play) => {
-                let resume = (why == Unloaded::PlayerClosed && !cast.media.is_live()).then_some(cast.position);
+                let resume = if why == Unloaded::PlayerClosed && !cast.media.is_live() {
+                    Some((cast.position, cast.rate, cast.tracks))
+                } else {
+                    None
+                };
                 let (mut phase, commands) = Phase::load(cast.media, AfterLoad::Play, last_gen);
-                if let (Phase::Loading { cast, .. }, Some(at)) = (&mut phase, resume) {
+                if let (Phase::Loading { cast, restore_tracks, .. }, Some((at, rate, tracks))) = (&mut phase, resume) {
                     cast.position = at;
+                    cast.rate = rate;
+                    for kind in [TrackKind::Audio, TrackKind::Video, TrackKind::Subtitle] {
+                        let mut of_kind = tracks.iter().filter(|track| track.kind == kind).peekable();
+                        if of_kind.peek().is_some() {
+                            let id = of_kind.find(|track| track.selected).map(|track| track.id.clone());
+                            restore_tracks.push((kind, id));
+                        }
+                    }
+                    cast.tracks = tracks;
                 }
                 ok((phase, commands))
             }
 
             // Pause
-            (Phase::Loading { cast, .. }, S::Pause) => ok((Phase::Loading { cast, then: AfterLoad::Hold }, vec![])),
+            (Phase::Loading { cast, restore_tracks, .. }, S::Pause) => {
+                ok((Phase::Loading { cast, then: AfterLoad::Hold, restore_tracks }, vec![]))
+            }
             (Phase::Loaded { cast, playback: Playback::Playing }, S::Pause) => {
                 ok((Phase::Loaded { cast, playback: Playback::Paused }, vec![P::Pause]))
             }
@@ -579,9 +599,9 @@ impl Phase {
                 cast.position = to;
                 ok((Phase::Loaded { cast, playback }, vec![P::Seek { to }]))
             }
-            (Phase::Loading { mut cast, then }, S::Seek { to }) => {
+            (Phase::Loading { mut cast, then, restore_tracks }, S::Seek { to }) => {
                 cast.position = to;
-                ok((Phase::Loading { cast, then }, vec![]))
+                ok((Phase::Loading { cast, then, restore_tracks }, vec![]))
             }
             (phase @ Phase::Unloaded { .. }, S::Seek { .. }) => refuse(phase),
         }
@@ -624,7 +644,7 @@ impl Phase {
             return (self, vec![]);
         }
         match (self, ev) {
-            (Phase::Loading { mut cast, then }, PlayerEvent::Loaded { duration, .. }) => {
+            (Phase::Loading { mut cast, then, restore_tracks }, PlayerEvent::Loaded { duration, .. }) => {
                 cast.duration = duration;
                 if duration.is_some_and(|d| cast.position > d) {
                     cast.position = Duration::ZERO; // a seek past the end: start at the start
@@ -632,6 +652,15 @@ impl Phase {
                 let mut commands = Vec::new();
                 if cast.position > Duration::ZERO {
                     commands.push(PlayerCommand::Seek { to: cast.position });
+                }
+                // Restore the saved choices after loading. The player may have
+                // reported its default track selection in the meantime.
+                if cast.rate != 1.0 {
+                    commands.push(PlayerCommand::SetRate { rate: cast.rate });
+                }
+                for (kind, id) in restore_tracks {
+                    tracks::select(&mut cast.tracks, kind, id.as_deref());
+                    commands.push(PlayerCommand::SelectTrack { kind, id });
                 }
                 let playback = match then {
                     AfterLoad::Play => {
@@ -661,17 +690,17 @@ impl Phase {
                 (Phase::Loaded { cast, playback: Playback::Stopped }, vec![PlayerCommand::Stop])
             }
             // Facts about the media: kept with the cast, no state change.
-            (Phase::Loading { mut cast, then }, PlayerEvent::Info { info, .. }) => {
+            (Phase::Loading { mut cast, then, restore_tracks }, PlayerEvent::Info { info, .. }) => {
                 cast.info.merge(&info);
-                (Phase::Loading { cast, then }, vec![])
+                (Phase::Loading { cast, then, restore_tracks }, vec![])
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::Info { info, .. }) => {
                 cast.info.merge(&info);
                 (Phase::Loaded { cast, playback }, vec![])
             }
-            (Phase::Loading { mut cast, then }, PlayerEvent::Tracks { tracks, .. }) => {
+            (Phase::Loading { mut cast, then, restore_tracks }, PlayerEvent::Tracks { tracks, .. }) => {
                 cast.tracks = tracks;
-                (Phase::Loading { cast, then }, vec![])
+                (Phase::Loading { cast, then, restore_tracks }, vec![])
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::Tracks { tracks, .. }) => {
                 cast.tracks = tracks;

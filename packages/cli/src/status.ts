@@ -202,7 +202,9 @@ const HANDLERS: Record<string, Handler> = {
         return { ...s, position: { secs: num(l.position_s) ?? 0, of: num(l.duration_s) } };
       case "load_failed": {
         const text = errorText(l) ?? "failed";
-        return say(`failed: ${text}`, { problem: text }, "warn");
+        // A failed load retries from the start (only a closed player reopens
+        // where it was), so the closed banner must not survive it.
+        return say(`failed: ${text}`, { problem: text, playerClosed: false }, "warn");
       }
       case "closed":
         return say("player closed: press o (or space) to open it again where it was", { playerClosed: true });

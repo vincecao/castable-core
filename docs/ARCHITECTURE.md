@@ -130,7 +130,9 @@ stopped: the position stays). A newer timer, or `minutes: null`, replaces it.
 **Player keys** (`keys.rs`): one table for every screen. `PlayerKey` names a key (`play-pause`,
 `seek-back` 5 s, `step-back` 1 s, `jump-back` 10 s and their `-forward`s, `volume-up`/`-down` ±5,
 `mute`, `slower`/`faster` through `SPEEDS`, `back`, `reopen`: Play, only while `Unloaded`, for a
-player whose window was closed), and `Renderer::key_action` turns it into a
+player whose window was closed). For recorded media, reopening restores position, speed, and track
+selection after the new player loads, even if it reported default tracks while loading.
+`Renderer::key_action` turns a key into a
 `ScreenAction` for what is shown now (nothing when it can't apply: a seek on live media, the
 slowest speed). The apps' UI builds the same actions itself, from the same numbers, because it shows
 them ahead of the view; screens that only send keys use `Handle::key`. The CLI's status screen
@@ -313,6 +315,7 @@ the CLI act alike for the people using them:
 | Install id | `device-id` in the config folder |
 | User players | `players.toml` in the config folder |
 | Players Castable installed | `installed-players.json` in the config folder (name, the install command, when): the CLI's ledger, so it only ever removes what it installed |
+| Linux firewall rules | `firewall-rules/` in the config folder records the backend, zone, and ports for cleanup across firewall and port changes |
 | Config folder | `%APPDATA%\castable` on Windows, else `$XDG_CONFIG_HOME/castable` or `~/.config/castable` |
 | Overrides | `$CASTABLE_CONFIG`, `$CASTABLE_PLAYERS` |
 
@@ -361,7 +364,12 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
   Private; on macOS `sudo socketfilterfw --add/--unblockapp`; on Linux `sudo ufw allow` or
   `firewall-cmd --add-service=ssdp --add-port`. `-D` takes them out (`--remove`, `ufw delete`,
   `--remove-service`). Exit 2 from the Windows step means the prompt was declined. `castable help`
-  prints these same steps (`shellLine`), never a copy.
+  prints these same steps (`shellLine`), never a copy. On Linux, the CLI checks for a matching existing rule before
+  adding and recording a new rule. Cleanup uses the recorded backend, zone,
+  and ports, keeps the record after a failure, and
+  falls back to the current firewall for older installations with a note about manual cleanup.
+  Reset preserves the record and leaves a linked config folder intact when it holds those records.
+  Uninstall stops before deleting files when recorded firewall cleanup fails.
 - **players**: `install` runs the player's `install` from players.toml only when it is brew or
   winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the
   ledger, then switches to it; anything else is shown as what to run by hand. `use` sets `player`

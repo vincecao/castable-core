@@ -25,11 +25,11 @@ test("a recorded player already removed by hand is forgotten, not removed foreve
     { name: "mpv", install: "brew install mpv", at: "" },
     { name: "vlc", install: "sudo apt install vlc", at: "" },
   ]);
-  assert.equal(removalStep(mpv!, players), "run", "installed: run brew uninstall");
-  assert.equal(removalStep({ name: "iina", command: "brew uninstall --cask iina" }, players), "forget", "not installed any more");
-  assert.equal(removalStep(mystery!, players), "forget");
-  assert.equal(removalStep({ name: "ffplay", command: null }, players), "by-hand");
-  assert.equal(removalStep(mpv!, null), "run", "players unknown: try rather than guess");
+  assert.deepEqual(removalStep(mpv!, players), { kind: "run", command: "brew uninstall mpv" }, "installed: run brew uninstall");
+  assert.deepEqual(removalStep({ name: "iina", command: "brew uninstall --cask iina" }, players), { kind: "forget" }, "not installed any more");
+  assert.deepEqual(removalStep(mystery!, players), { kind: "forget" });
+  assert.deepEqual(removalStep({ name: "ffplay", command: null }, players), { kind: "by-hand" });
+  assert.deepEqual(removalStep(mpv!, null), { kind: "run", command: "brew uninstall mpv" }, "players unknown: try rather than guess");
   assert.equal(removalLine(mpv!), "uninstall mpv (brew uninstall mpv)");
   assert.equal(removalLine(mystery!), "uninstall vlc (by hand)");
 });

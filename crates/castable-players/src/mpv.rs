@@ -259,43 +259,38 @@ async fn run(
             },
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else {
-                    // The player went away (its window closed, or it quit): for a player
-                    // started for this cast, that is the close (its process may have
-                    // exited long ago: iina-cli does at once). A stale one is dropped by gen.
-                    if on_replace == OnReplace::Quit {
+                    // The player went away (its window closed, or it quit): that is
+                    // the close, whether the player was started for this cast or
+                    // is an embedded one shared by every cast (its process may
+                    // have exited long ago: iina-cli does at once). But not when
+                    // the controls are already closed: then we are tearing this
+                    // session down (a new load, a stop), and the EOF is ours —
+                    // `close` drops the controls first, then kills the process,
+                    // so by the time its socket ends the channel is closed.
+                    // A stale one is dropped by gen.
+                    if !controls.is_closed() {
                         handle.player_event(PlayerEvent::Closed { gen });
                     }
                     return;
                 };
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                if on_replace == OnReplace::Quit && closed_by_player(&msg) {
-                    handle.player_event(PlayerEvent::Closed { gen });
-                    continue;
-                }
                 if info.observe(&msg) {
                     info_due = Some(tokio::time::Instant::now() + INFO_SETTLE);
                     continue;
                 }
-                match read_event(gen, &msg, &mut loaded, &mut duration, &mut last_progress) {
+                match read_event(gen, &msg, on_replace, &mut loaded, &mut duration, &mut last_progress) {
                     // mpv says only "loading failed"; its output usually says why.
                     Some(PlayerEvent::LoadFailed { gen, error }) => {
                         tokio::time::sleep(Duration::from_millis(150)).await;
                         handle.player_event(PlayerEvent::LoadFailed { gen, error: tail.refine(error) });
                     }
+                    Some(PlayerEvent::Closed { .. }) if controls.is_closed() => {}
                     Some(event) => handle.player_event(event),
                     None => {}
                 }
             }
         }
     }
-}
-
-/// The player stopped or quit on its own: you closed its window (IINA keeps
-/// the mpv core and its socket after that, so no end of the socket comes) or
-/// pressed q. Castable never sends `stop` to a player it started, and stops
-/// reading once it sends `quit`, so these are never its own.
-fn closed_by_player(msg: &serde_json::Value) -> bool {
-    msg["event"] == "end-file" && matches!(msg["reason"].as_str(), Some("stop" | "quit"))
 }
 
 /// Asks mpv (or an mpv front-end such as IINA) to close.
@@ -433,6 +428,7 @@ fn tracks(list: &[serde_json::Value]) -> Vec<MediaTrack> {
 fn read_event(
     gen: Gen,
     msg: &serde_json::Value,
+    on_replace: OnReplace,
     loaded: &mut bool,
     duration: &mut Option<Duration>,
     last_progress: &mut Instant,
@@ -457,6 +453,9 @@ fn read_event(
         }
         (Some("end-file"), _) => match msg["reason"].as_str() {
             Some("eof") => Some(PlayerEvent::Ended { gen }),
+            Some("quit") => Some(PlayerEvent::Closed { gen }),
+            // Replacing old media in a shared player can emit stop before the current file loads.
+            Some("stop") if *loaded || on_replace == OnReplace::Quit => Some(PlayerEvent::Closed { gen }),
             Some("error") => {
                 let said = msg["file_error"].as_str().unwrap_or_default();
                 let code = classify(said).unwrap_or(ErrorCode::Unknown);
@@ -508,7 +507,8 @@ mod tests {
             {"id":2,"type":"video","albumart":true,"codec":"mjpeg"}
         ]);
         let msg = json!({"event":"property-change","name":"track-list","data":list});
-        let Some(PlayerEvent::Tracks { tracks, .. }) = read_event(Gen(1), &msg, &mut loaded, &mut duration, &mut last)
+        let Some(PlayerEvent::Tracks { tracks, .. }) =
+            read_event(Gen(1), &msg, OnReplace::Quit, &mut loaded, &mut duration, &mut last)
         else {
             panic!("no tracks event")
         };
@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn events_follow_mpv() {
         let (mut loaded, mut duration, mut last) = (false, None, Instant::now() - Duration::from_secs(5));
-        let mut read = |m| read_event(Gen(1), &m, &mut loaded, &mut duration, &mut last);
+        let mut read = |m| read_event(Gen(1), &m, OnReplace::Quit, &mut loaded, &mut duration, &mut last);
         assert_eq!(read(json!({"event":"property-change","name":"duration","data":6835.0})), None);
         assert_eq!(
             read(json!({"event":"file-loaded"})),
@@ -551,7 +551,6 @@ mod tests {
             Some(PlayerEvent::Progress { .. })
         ));
         assert_eq!(read(json!({"event":"end-file","reason":"eof"})), Some(PlayerEvent::Ended { gen: Gen(1) }));
-        assert_eq!(read(json!({"event":"end-file","reason":"stop"})), None);
     }
 
     #[cfg(unix)]
@@ -602,11 +601,19 @@ mod tests {
 
     #[test]
     fn a_window_closed_in_the_player_is_its_close() {
-        assert!(closed_by_player(&json!({"event":"end-file","reason":"stop"})));
-        assert!(closed_by_player(&json!({"event":"end-file","reason":"quit"})));
-        assert!(!closed_by_player(&json!({"event":"end-file","reason":"eof"})), "the end of the video is Ended");
-        assert!(!closed_by_player(&json!({"event":"end-file","reason":"error"})));
-        assert!(!closed_by_player(&json!({"event":"pause"})));
+        let mut loaded = false;
+        let mut duration = None;
+        let mut last = Instant::now();
+        let mut read = |msg, mode| read_event(Gen(1), &msg, mode, &mut loaded, &mut duration, &mut last);
+        let stop = json!({"event":"end-file","reason":"stop"});
+        assert!(matches!(read(stop.clone(), OnReplace::Quit), Some(PlayerEvent::Closed { .. })));
+        assert!(read(stop.clone(), OnReplace::KeepRunning).is_none(), "replacing media in a shared player");
+        assert!(matches!(
+            read(json!({"event":"end-file","reason":"quit"}), OnReplace::KeepRunning),
+            Some(PlayerEvent::Closed { .. })
+        ));
+        read(json!({"event":"file-loaded"}), OnReplace::KeepRunning);
+        assert!(matches!(read(stop, OnReplace::KeepRunning), Some(PlayerEvent::Closed { .. })));
     }
 
     #[test]

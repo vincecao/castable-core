@@ -117,6 +117,20 @@ test("a closed player says how to get it back, until it's open again", () => {
   assert.equal(s.playerClosed, false, "reopening");
 });
 
+test("a failed load clears the closed banner", () => {
+  let s = lines.reduce(fold, initialStatus);
+  s = fold(s, `{"level":"INFO","message":"player event","event":"closed","gen":1}`);
+  s = fold(s, `{"level":"INFO","message":"transport","from":"PLAYING","to":"STOPPED","gen":1}`);
+  assert.equal(s.playerClosed, true, "closed while stopped");
+  // The reopen fails: the next play retries from the start, so there is
+  // nothing to reopen where it was — and staying stopped must not keep the banner.
+  s = fold(s, `{"level":"WARN","message":"player event","event":"load_failed","gen":2,"code":"E404","error":"not_found","detail":"HTTP error 404 Not Found"}`);
+  assert.equal(s.playerClosed, false, "a failed load is not a closed player");
+  assert.equal(s.problem, "E404 not_found: HTTP error 404 Not Found");
+  s = fold(s, `{"level":"INFO","message":"transport","from":"TRANSITIONING","to":"STOPPED","gen":2}`);
+  assert.equal(s.playerClosed, false, "still not a closed player");
+});
+
 test("helpers", () => {
   assert.equal(appOf("ExampleCast/1.0 (Linux; Android 14)"), "ExampleCast 1.0");
   assert.equal(appOf(""), "");

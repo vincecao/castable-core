@@ -31,6 +31,43 @@ test("macOS and Linux firewall commands, and their undo", () => {
   assert.equal(firewallPlan({ os: "linux", receiver: "r", port: undefined, has: none, makePrivate: false }).steps.length, 0);
 });
 
+test("Linux firewall: an installed-but-off firewall is not planned — the one actually running is", () => {
+  const both = () => true;
+  const fwdActive = (p: string) => p === "firewall-cmd";
+  const plan = firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, active: fwdActive, makePrivate: false });
+  assert.deepEqual(plan.steps.map((s) => s.args.join(" ")), [
+    "firewall-cmd --permanent --add-service=ssdp", "firewall-cmd --permanent --add-port=50000/tcp",
+    "firewall-cmd --reload",
+  ]);
+  assert.deepEqual(
+    undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, active: fwdActive }).map((s) => s.args.join(" ")),
+    ["firewall-cmd --permanent --remove-service=ssdp", "firewall-cmd --permanent --remove-port=50000/tcp", "firewall-cmd --reload"],
+  );
+  // ufw installed but off, firewalld not there: no steps, and the note says
+  // so instead of claiming success.
+  const off = firewallPlan({
+    os: "linux",
+    receiver: "r",
+    port: 50000,
+    has: (p) => p === "ufw",
+    active: () => false,
+    makePrivate: false,
+  });
+  assert.equal(off.steps.length, 0);
+  assert.match(off.notes.join(" "), /ufw is installed but not running, so no rules were added/);
+  assert.deepEqual(
+    undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: (p) => p === "ufw", active: () => false }).map((s) => s.args.join(" ")),
+    ["ufw delete allow 1900/udp", "ufw delete allow 50000/tcp"],
+  );
+  assert.deepEqual(
+    undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: (p) => p === "firewall-cmd", active: () => false }).map((s) => s.args.join(" ")),
+    ["firewall-offline-cmd --remove-service=ssdp", "firewall-offline-cmd --remove-port=50000/tcp"],
+  );
+  // No status check at all: the old installed-first behaviour, so help text
+  // and old callers keep working.
+  assert.equal(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, makePrivate: false }).steps[0]!.args[0], "ufw");
+});
+
 const facts = (over: Partial<UninstallFacts> = {}): UninstallFacts => ({
   os: "linux",
   receiver: "/home/ann/Downloads/castable-0.0.4-linux-x64/castable-receiver",
@@ -48,7 +85,9 @@ const facts = (over: Partial<UninstallFacts> = {}): UninstallFacts => ({
     { name: "iina", install: "brew install --cask iina", at: "2026-11-29T00:00:00Z" },
     { name: "mystery", install: "sudo apt install mystery", at: "2026-11-29T00:00:00Z" },
   ],
-  exists: () => true,
+  exists: (path) => !path.endsWith("/firewall-rules"),
+  isFile: () => true,
+  isDirectory: () => true,
   list: () => ["castable-0123456789ab", "castable-ffffffffffff", "castable-notes", "other"],
   mine: (p: string) => p !== "/tmp/castable-ffffffffffff",
   ...over,
@@ -79,8 +118,8 @@ test("uninstall is firewall -D + reset + the programs and the release folder", (
 test("a settings file outside the folder goes too; a folder not named castable never does", () => {
   const plan = resetPlan(facts({ paths: { ...facts().paths, configDir: "/home/ann", settingsFile: "/srv/c.toml" } }));
   assert.ok(!plan.remove.includes("/home/ann"));
-  assert.ok(plan.remove.includes("/srv/c.toml"));
-  assert.ok(plan.remove.includes("/home/ann/.config/castable/players.toml"));
+  assert.ok(plan.files.includes("/srv/c.toml"));
+  assert.ok(plan.files.includes("/home/ann/.config/castable/players.toml"));
 });
 
 test("from a clone, or installed on the PATH, programs are handled without guessing a folder", () => {
@@ -90,4 +129,89 @@ test("from a clone, or installed on the PATH, programs are handled without guess
   const onPath = uninstallPlan(facts({ cli: "/usr/local/bin/castable", receiver: "/usr/local/bin/castable-receiver" }));
   assert.equal(onPath.folder, null);
   assert.ok(!onPath.extras.some((p: string) => p.startsWith("/usr/local/bin")));
+});
+
+test("reset never removes a directory-valued settings or players path", () => {
+  const outside = {
+    ...facts().paths,
+    configDir: "/home/ann",
+    settingsFile: "/srv/config.toml",
+    playersFile: "/srv/players.toml",
+  };
+  // A directory where a file is expected: nothing outside the folder goes.
+  const asDir = resetPlan(facts({ paths: outside, list: () => [], isFile: () => false }));
+  assert.deepEqual(asDir.files, []);
+  // The same paths as files still go.
+  const asFiles = resetPlan(facts({ paths: outside, list: () => [], isFile: () => true }));
+  assert.deepEqual(asFiles.files, ["/srv/config.toml", "/srv/players.toml"]);
+});
+
+test("a castable-<digit> folder is not a release folder; only castable-<version>-<os>-<arch> is", () => {
+  const numbered = uninstallPlan(
+    facts({ cli: "/home/ann/castable-2/castable", receiver: "/home/ann/castable-2/castable-receiver" }),
+  );
+  assert.equal(numbered.folder, null);
+  assert.deepEqual(numbered.extras, []);
+  assert.deepEqual(numbered.programs, ["/home/ann/castable-2/castable", "/home/ann/castable-2/castable-receiver"]);
+  const noArch = uninstallPlan(
+    facts({ cli: "/home/ann/castable-0.0.4-linux/castable", receiver: "/home/ann/castable-0.0.4-linux/castable-receiver" }),
+  );
+  assert.equal(noArch.folder, null);
+  assert.deepEqual(noArch.extras, []);
+});
+
+test("uninstall keeps directories named like release files", () => {
+  const plan = uninstallPlan(facts({ isFile: (path) => !path.endsWith("/README.md") }));
+  assert.deepEqual(plan.extras, ["/home/ann/Downloads/castable-0.0.4-linux-x64/LICENSE"]);
+});
+
+
+test("recorded Linux firewall rules survive backend and port changes", () => {
+  const plan = uninstallPlan(facts({
+    has: () => true,
+    active: (program) => program === "ufw",
+    port: 51000,
+    recorded: [
+      { backend: "ufw", port: 49000 },
+      { backend: "firewalld", port: 0, zone: "home" },
+      { backend: "firewalld", port: 50000, zone: "home" },
+    ],
+  }));
+  assert.deepEqual(plan.firewall.map((step) => step.args), [
+    ["ufw", "delete", "allow", "49000/tcp"],
+    ["firewall-offline-cmd", "--zone=home", "--remove-service=ssdp"],
+    ["firewall-offline-cmd", "--zone=home", "--remove-port=50000/tcp"],
+  ]);
+});
+
+test("reset keeps firewall records for a later uninstall", () => {
+  const known = facts({
+    exists: () => true,
+    list: (dir) => dir === "/home/ann/.config/castable" ? ["config.toml", "firewall-rules"] : [],
+  });
+  assert.deepEqual(resetPlan(known).remove, ["/home/ann/.config/castable/config.toml"]);
+  assert.deepEqual(uninstallPlan(known).reset.remove, ["/home/ann/.config/castable"]);
+});
+
+
+test("a known empty record never falls back to deleting unowned rules", () => {
+  const plan = uninstallPlan(facts({ has: () => true, recorded: [] }));
+  assert.deepEqual(plan.firewall, []);
+  assert.match(plan.notes.join(" "), /Rules from older Castable releases may still need manual removal/);
+});
+
+
+test("reset does not walk a config directory symlink to preserve firewall records", () => {
+  const known = facts({
+    exists: () => true,
+    isDirectory: () => false,
+    list: (dir) => {
+      assert.notEqual(dir, "/home/ann/.config/castable", "must not read the symlink target");
+      return [];
+    },
+  });
+  const plan = resetPlan(known);
+  assert.deepEqual(plan.remove, []);
+  assert.deepEqual(plan.files, []);
+  assert.match(plan.notes.join(" "), /linked config folder stays/);
 });

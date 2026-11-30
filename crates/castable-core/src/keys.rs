@@ -166,6 +166,22 @@ mod tests {
     use super::*;
     use crate::renderer::Action;
     use crate::session::{Gen, PlayerCommand, PlayerEvent, ScreenCommand};
+    use crate::tracks::{MediaTrack, TrackKind};
+
+    fn track(id: &str, kind: TrackKind, selected: bool) -> MediaTrack {
+        MediaTrack {
+            id: id.into(),
+            kind,
+            label: None,
+            lang: None,
+            codec: None,
+            width: None,
+            height: None,
+            bitrate_bps: None,
+            channels: None,
+            selected,
+        }
+    }
 
     fn playing() -> Renderer {
         let mut r = Renderer::new();
@@ -224,11 +240,52 @@ mod tests {
     fn a_closed_player_reopens_where_it_was() {
         let mut r = playing();
         r.on_player(PlayerEvent::Progress { gen: Gen(1), position: Duration::from_secs(42), duration: None });
+        r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::SetRate { rate: 1.5 } }).unwrap();
+        r.on_player(PlayerEvent::Tracks {
+            gen: Gen(1),
+            tracks: vec![
+                track("1", TrackKind::Audio, true),
+                track("2", TrackKind::Subtitle, false),
+                track("3", TrackKind::Subtitle, false),
+            ],
+        });
+        r.on_screen(ScreenCommand {
+            gen: Gen(1),
+            command: ScreenAction::SelectTrack { kind: TrackKind::Subtitle, id: Some("2".into()) },
+        })
+        .unwrap();
         assert_eq!(r.key_action(PlayerKey::Reopen), None, "the player is open");
         r.on_player(PlayerEvent::Closed { gen: Gen(1) });
         assert_eq!(r.key_action(PlayerKey::Reopen), Some(ScreenAction::Play));
         let reply = r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::Play }).unwrap();
         assert!(matches!(reply.commands.as_slice(), [PlayerCommand::Load { gen: Gen(2), .. }]));
+        r.on_player(PlayerEvent::Tracks {
+            gen: Gen(2),
+            tracks: vec![
+                track("1", TrackKind::Audio, true),
+                track("2", TrackKind::Subtitle, false),
+                track("3", TrackKind::Subtitle, true),
+            ],
+        });
+        let loaded = r.on_player(PlayerEvent::Loaded { gen: Gen(2), duration: Some(Duration::from_secs(60)) });
+        assert_eq!(
+            loaded.commands,
+            vec![
+                PlayerCommand::Seek { to: Duration::from_secs(42) },
+                PlayerCommand::SetRate { rate: 1.5 },
+                PlayerCommand::SelectTrack { kind: TrackKind::Audio, id: Some("1".into()) },
+                PlayerCommand::SelectTrack { kind: TrackKind::Subtitle, id: Some("2".into()) },
+                PlayerCommand::Play,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closed_player_at_the_defaults_reopens_without_extra_commands() {
+        let mut r = playing();
+        r.on_player(PlayerEvent::Progress { gen: Gen(1), position: Duration::from_secs(42), duration: None });
+        r.on_player(PlayerEvent::Closed { gen: Gen(1) });
+        r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::Play }).unwrap();
         let loaded = r.on_player(PlayerEvent::Loaded { gen: Gen(2), duration: Some(Duration::from_secs(60)) });
         assert_eq!(loaded.commands, vec![PlayerCommand::Seek { to: Duration::from_secs(42) }, PlayerCommand::Play]);
     }
