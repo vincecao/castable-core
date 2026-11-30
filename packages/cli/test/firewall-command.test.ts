@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { firewallActive, forgetFirewallRules, readFirewallRules, recordFirewallRules } from "../src/system.ts";
+import { firewallActive, firewallRuleExists, firewalldZone, forgetFirewallRules, readFirewallRules, recordFirewallRules } from "../src/system.ts";
 import { publicLeftMessage } from "../src/commands/firewall.ts";
 
 test("declined Public network: no Done, phones told they still can't find the receiver", () => {
@@ -28,8 +28,10 @@ test("firewall records accumulate per rule across runs and clear on successful c
   try {
     const receiver = join(dir, "receiver");
     writeFileSync(receiver, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ configDir: dir })}'\n`, { mode: 0o700 });
-    const old = { backend: "firewalld", port: 50000 } as const;
+    const old = { backend: "firewalld", port: 50000, zone: "home-net" } as const;
     const current = { backend: "ufw", port: 51000 } as const;
+    assert.equal(readFirewallRules(receiver), undefined);
+    recordFirewallRules(receiver, []);
     assert.deepEqual(readFirewallRules(receiver), []);
     recordFirewallRules(receiver, [old]);
     recordFirewallRules(receiver, [old, current]);
@@ -51,6 +53,36 @@ test("UFW status retries with noninteractive sudo for an unprivileged caller", {
     assert.equal(firewallActive("ufw"), true);
     writeFileSync(join(dir, "sudo"), "#!/bin/sh\nexit 1\n");
     assert.equal(firewallActive("ufw"), undefined);
+  } finally {
+    if (original === undefined) delete process.env.PATH;
+    else process.env.PATH = original;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("firewall inspection detects existing UFW rules and queries the explicit firewalld zone", { skip: process.platform === "win32" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "castable-firewall-query-"));
+  const original = process.env.PATH;
+  try {
+    const sudo = join(dir, "sudo");
+    writeFileSync(sudo, `#!/bin/sh
+case "$*" in
+  "env LC_ALL=C ufw show added") printf "Added user rules:\\nufw allow 1900/udp comment 'DLNA'\\n" ;;
+  "env LC_ALL=C firewall-cmd --get-default-zone") printf "home-net\\n" ;;
+  "env LC_ALL=C firewall-cmd --permanent --zone=home-net --query-service=ssdp") printf "yes\\n" ;;
+  "env LC_ALL=C firewall-cmd --permanent --zone=home-net --query-port=50000/tcp") printf "no\\n"; exit 1 ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+    process.env.PATH = dir;
+    assert.equal(firewallRuleExists({ backend: "ufw", port: 0 }), true);
+    assert.equal(firewallRuleExists({ backend: "ufw", port: 50000 }), false);
+    const zone = firewalldZone();
+    assert.equal(zone, "home-net");
+    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 0 }), true);
+    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 50000 }), false);
+    assert.throws(() => firewallRuleExists({ backend: "firewalld", zone: "other", port: 0 }), /Could not inspect/);
   } finally {
     if (original === undefined) delete process.env.PATH;
     else process.env.PATH = original;

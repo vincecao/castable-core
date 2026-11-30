@@ -88,7 +88,7 @@ export const uninstall: Run = async (args) => {
   const f = parseFlags(args);
   const known = bin && facts(bin);
   if (!bin || !known) return 1;
-  const recorded = os === "linux" ? sys.readFirewallRules(bin) : [];
+  const recorded = os === "linux" ? sys.readFirewallRules(bin) : undefined;
   const plan = uninstallPlan({
     ...known,
     receiver: bin,
@@ -96,7 +96,7 @@ export const uninstall: Run = async (args) => {
     port: sys.savedPort(bin),
     has: sys.onPath,
     active: sys.firewallActive,
-    recorded,
+    ...(recorded ? { recorded } : {}),
   });
   console.log("castable uninstall will:");
   for (const step of plan.firewall) console.log(`  · ${lower(step.say)}`);
@@ -109,8 +109,8 @@ export const uninstall: Run = async (args) => {
     console.log("Nothing changed.");
     return 0;
   }
-  const problems = removeFirewallRules(bin, plan.firewall, recorded, "castable uninstall");
-  if (recorded.length && problems.length) return report(problems, "");
+  const problems = removeFirewallRules(bin, plan.firewall, recorded ?? [], "castable uninstall");
+  if (recorded?.length && problems.length) return report(problems, "");
   problems.push(...await runReset(bin, plan.reset, false));
   for (const path of plan.extras) {
     const failed = sys.removeFile(path);

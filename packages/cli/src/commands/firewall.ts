@@ -46,12 +46,40 @@ async function allow(bin: string, makePrivate: boolean): Promise<number> {
     }
   }
   const plan = firewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, makePrivate });
+  let zone: string | undefined;
   for (const step of plan.steps) {
-    if (step.rules) sys.recordFirewallRules(bin, step.rules);
-    const failed = runStep(step, "castable firewall");
+    let command = step;
+    const rule = step.rule ? { ...step.rule } : undefined;
+    if (rule) {
+      if (rule.backend === "firewalld") {
+        zone ??= sys.firewalldZone();
+        rule.zone = zone;
+        command = { ...step, args: [...step.args, `--zone=${zone}`] };
+      }
+      const alreadyConfigured = sys.firewallRuleExists(rule);
+      sys.recordFirewallRules(bin, []);
+      if (alreadyConfigured) {
+        console.log(`Already configured: ${step.say}.`);
+        continue;
+      }
+    }
+    const failed = runStep(command, "castable firewall");
     if (failed) {
       console.error(`${failed} \`castable help\` shows the commands to run by hand.`);
       return 1;
+    }
+    if (rule) {
+      try {
+        sys.recordFirewallRules(bin, [rule]);
+      } catch (error) {
+        const undo = undoFirewallPlan({ os, receiver: bin, port: undefined, has: sys.onPath, active: sys.firewallActive, recorded: [rule] });
+        const problems = [`Could not save the firewall rule record: ${error}`];
+        for (const step of undo) {
+          const rollback = runStep(step, "castable firewall");
+          if (rollback) problems.push(`${step.say}: ${rollback}`);
+        }
+        return report(problems, "");
+      }
     }
   }
   if (plan.steps.length) {
@@ -63,9 +91,9 @@ async function allow(bin: string, makePrivate: boolean): Promise<number> {
 }
 
 async function remove(bin: string, yes: boolean): Promise<number> {
-  const recorded = os === "linux" ? sys.readFirewallRules(bin) : [];
-  const steps = undoFirewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, recorded });
-  if (os === "linux" && !recorded.length) console.log(`  note: ${LEGACY_FIREWALL_NOTE}`);
+  const recorded = os === "linux" ? sys.readFirewallRules(bin) : undefined;
+  const steps = undoFirewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, ...(recorded ? { recorded } : {}) });
+  if (os === "linux" && !recorded) console.log(`  note: ${LEGACY_FIREWALL_NOTE}`);
   if (!steps.length) {
     console.log("No firewall rules to remove here.");
     return 0;
@@ -77,7 +105,7 @@ async function remove(bin: string, yes: boolean): Promise<number> {
     console.log("Nothing changed.");
     return 0;
   }
-  return report(removeFirewallRules(bin, steps, recorded, "castable firewall -D"), recorded.length || os !== "linux" ? "Castable's firewall rules are removed." : "Firewall cleanup commands completed.");
+  return report(removeFirewallRules(bin, steps, recorded ?? [], "castable firewall -D"), recorded || os !== "linux" ? "Castable's firewall rules are removed." : "Firewall cleanup commands completed.");
 }
 
 export const firewall: Run = async (args) => {

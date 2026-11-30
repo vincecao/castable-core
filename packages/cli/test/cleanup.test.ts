@@ -172,14 +172,14 @@ test("recorded Linux firewall rules survive backend and port changes", () => {
     port: 51000,
     recorded: [
       { backend: "ufw", port: 49000 },
-      { backend: "firewalld", port: 0 },
-      { backend: "firewalld", port: 50000 },
+      { backend: "firewalld", port: 0, zone: "home" },
+      { backend: "firewalld", port: 50000, zone: "home" },
     ],
   }));
   assert.deepEqual(plan.firewall.map((step) => step.args), [
     ["ufw", "delete", "allow", "49000/tcp"],
-    ["firewall-offline-cmd", "--remove-service=ssdp"],
-    ["firewall-offline-cmd", "--remove-port=50000/tcp"],
+    ["firewall-offline-cmd", "--zone=home", "--remove-service=ssdp"],
+    ["firewall-offline-cmd", "--zone=home", "--remove-port=50000/tcp"],
   ]);
 });
 
@@ -190,4 +190,9 @@ test("reset keeps firewall records for a later uninstall", () => {
   });
   assert.deepEqual(resetPlan(known).remove, ["/home/ann/.config/castable/config.toml"]);
   assert.deepEqual(uninstallPlan(known).reset.remove, ["/home/ann/.config/castable"]);
+});
+
+
+test("a known empty record never falls back to deleting unowned rules", () => {
+  assert.deepEqual(uninstallPlan(facts({ has: () => true, recorded: [] })).firewall, []);
 });

@@ -26,25 +26,29 @@ export interface FirewallFacts {
 export interface LinuxFirewallRule {
   backend: "ufw" | "firewalld";
   port: number;
+  zone?: string;
 }
 
 export const FIREWALL_RULES_DIR = "firewall-rules";
 export const LEGACY_FIREWALL_NOTE = "No saved firewall rule record. Rules added on a previous backend or port may still need manual removal.";
-export const ruleKey = ({ backend, port }: LinuxFirewallRule) => `${backend}-${port}`;
+export const validFirewallZone = (zone: string) => /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(zone);
+export const ruleKey = ({ backend, port, zone }: LinuxFirewallRule) => `${backend}-${port}${zone ? `-${zone}` : ""}`;
 
 export function parseRuleKey(key: string): LinuxFirewallRule | null {
-  const match = /^(ufw|firewalld)-(0|[1-9][0-9]{0,4})$/.exec(key);
-  if (!match || Number(match[2]) > 65535) return null;
-  return { backend: match[1] === "ufw" ? "ufw" : "firewalld", port: Number(match[2]) };
+  const match = /^(ufw|firewalld)-(0|[1-9][0-9]{0,4})(?:-([A-Za-z0-9_][A-Za-z0-9_-]*))?$/.exec(key);
+  if (!match || Number(match[2]) > 65535 || (match[1] === "ufw" && match[3])) return null;
+  return { backend: match[1] === "ufw" ? "ufw" : "firewalld", port: Number(match[2]), ...(match[3] ? { zone: match[3] } : {}) };
 }
+
+export const ufwPort = (port: number) => port ? `${port}/tcp` : "1900/udp";
 
 /** One command to run, with what it does in plain words. */
 export interface Step {
   say: string;
   program: string;
   args: string[];
-  /** Persistent Linux rules this step may add or remove. */
-  rules?: LinuxFirewallRule[];
+  /** Persistent Linux rule this step adds. */
+  rule?: LinuxFirewallRule;
 }
 
 export interface Plan {
@@ -161,8 +165,8 @@ function linux(f: FirewallFacts): Plan {
   if (which === "ufw") {
     return {
       steps: [
-        { say: "Allowing UDP 1900 (finding the receiver) in ufw", program: "sudo", args: ["ufw", "allow", "1900/udp"], rules: [{ backend: "ufw", port: 0 }] },
-        ...(fixed ? [{ say: `Allowing TCP ${port} (playing) in ufw`, program: "sudo", args: ["ufw", "allow", `${port}/tcp`], rules: [{ backend: "ufw" as const, port }] }] : []),
+        { say: "Allowing UDP 1900 (finding the receiver) in ufw", program: "sudo", args: ["ufw", "allow", "1900/udp"], rule: { backend: "ufw", port: 0 } },
+        ...(fixed ? [{ say: `Allowing TCP ${port} (playing) in ufw`, program: "sudo", args: ["ufw", "allow", `${port}/tcp`], rule: { backend: "ufw" as const, port } }] : []),
       ],
       notes: portNote,
     };
@@ -170,8 +174,8 @@ function linux(f: FirewallFacts): Plan {
   if (which === "firewalld") {
     return {
       steps: [
-        { say: "Allowing UDP 1900 in firewalld", program: "sudo", args: ["firewall-cmd", "--permanent", "--add-service=ssdp"], rules: [{ backend: "firewalld", port: 0 }] },
-        ...(fixed ? [{ say: `Allowing TCP ${port} in firewalld`, program: "sudo", args: ["firewall-cmd", "--permanent", `--add-port=${port}/tcp`], rules: [{ backend: "firewalld" as const, port }] }] : []),
+        { say: "Allowing UDP 1900 in firewalld", program: "sudo", args: ["firewall-cmd", "--permanent", "--add-service=ssdp"], rule: { backend: "firewalld", port: 0 } },
+        ...(fixed ? [{ say: `Allowing TCP ${port} in firewalld`, program: "sudo", args: ["firewall-cmd", "--permanent", `--add-port=${port}/tcp`], rule: { backend: "firewalld" as const, port } }] : []),
         { say: "Reloading firewalld", program: "sudo", args: ["firewall-cmd", "--reload"] },
       ],
       notes: portNote,
@@ -208,10 +212,10 @@ export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate"> & { recor
     case "darwin":
       return [{ say: "Removing castable-receiver from the macOS firewall", program: "sudo", args: [SOCKETFILTERFW, "--remove", f.receiver] }];
     case "linux": {
-      if (f.recorded?.length) {
+      if (f.recorded !== undefined) {
         const ufw = f.recorded.filter((rule) => rule.backend === "ufw");
         const firewalld = f.recorded.filter((rule) => rule.backend === "firewalld");
-        return [...ufwRemoval(ufw), ...firewalldRemoval(firewalld, f.active?.("firewall-cmd") === false)];
+        return [...ufwRemoval(ufw), ...firewalldRemoval(firewalld, firewalld.length > 0 && f.active?.("firewall-cmd") === false)];
       }
       const { which, off } = linuxFirewall(f);
       // The rules are persistent. A disabled backend can still have them.
@@ -228,7 +232,7 @@ export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate"> & { recor
 
 function ufwRemoval(rules: LinuxFirewallRule[]): Step[] {
   return rules.map((rule) => {
-    const port = rule.port ? `${rule.port}/tcp` : "1900/udp";
+    const port = ufwPort(rule.port);
     return { say: `Removing the ${port} rule from ufw`, program: "sudo", args: ["ufw", "delete", "allow", port] };
   });
 }
@@ -236,9 +240,15 @@ function ufwRemoval(rules: LinuxFirewallRule[]): Step[] {
 function firewalldRemoval(rules: LinuxFirewallRule[], offline: boolean): Step[] {
   if (!rules.length) return [];
   const command = offline ? ["firewall-offline-cmd"] : ["firewall-cmd", "--permanent"];
-  const args = rules.map(({ port }) => port ? `--remove-port=${port}/tcp` : "--remove-service=ssdp");
   return [
-    ...args.map((arg) => ({ say: `Removing a saved firewalld rule (${arg})`, program: "sudo", args: [...command, arg] })),
+    ...rules.map(({ port, zone }) => {
+      const arg = port ? `--remove-port=${port}/tcp` : "--remove-service=ssdp";
+      return {
+        say: `Removing a saved firewalld rule (${arg}${zone ? ` in ${zone}` : ""})`,
+        program: "sudo",
+        args: [...command, ...(zone ? [`--zone=${zone}`] : []), arg],
+      };
+    }),
     ...(offline ? [] : [{ say: "Reloading firewalld", program: "sudo", args: ["firewall-cmd", "--reload"] }]),
   ];
 }

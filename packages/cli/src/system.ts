@@ -7,7 +7,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync,
 import { dirname, join, delimiter, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { FIREWALL_RULES_DIR, parseRuleKey, ruleKey, WIN_RULES, type LinuxFirewallRule } from "./firewall.ts";
+import { FIREWALL_RULES_DIR, parseRuleKey, ruleKey, ufwPort, validFirewallZone, WIN_RULES, type LinuxFirewallRule } from "./firewall.ts";
 import type { Paths } from "./cleanup.ts";
 import { LEDGER_FILE, parseLedger, withInstalled, without, type Installed } from "./players.ts";
 import { patchToml, RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
@@ -174,6 +174,40 @@ export function firewallActive(program: string): boolean | undefined {
   if (result.status === 0 && active.test(out)) return true;
   if (inactive.test(out)) return false;
   return undefined;
+}
+
+/** Queries must complete before a rule can be claimed. Allow sudo to prompt. */
+function queryFirewall(args: string[]): { status: number; output: string } {
+  const result = spawnSync("sudo", ["env", "LC_ALL=C", ...args], {
+    encoding: "utf8", timeout: 60_000, stdio: ["inherit", "pipe", "inherit"],
+  });
+  if (result.error || result.status === null) throw new Error(`Could not query ${args[0]}: ${result.error?.message ?? "no exit status"}.`);
+  return { status: result.status, output: result.stdout.trim() };
+}
+
+export function firewalldZone(): string {
+  const result = queryFirewall(["firewall-cmd", "--get-default-zone"]);
+  if (result.status !== 0 || !validFirewallZone(result.output)) throw new Error("Could not determine the firewalld default zone.");
+  return result.output;
+}
+
+export function firewallRuleExists(rule: LinuxFirewallRule): boolean {
+  if (rule.backend === "ufw") {
+    const result = queryFirewall(["ufw", "show", "added"]);
+    if (result.status !== 0) throw new Error("Could not inspect existing UFW rules.");
+    const spec = ufwPort(rule.port);
+    const [port, protocol] = spec.split("/");
+    return result.output.split(/\r?\n/).some((line) => {
+      const command = line.trim().split(/\s+comment\s+/, 1)[0];
+      return command === `ufw allow ${spec}` || command === `ufw allow in ${spec}` ||
+        command === `ufw allow from any to any port ${port} proto ${protocol}`;
+    });
+  }
+  const query = rule.port ? `--query-port=${rule.port}/tcp` : "--query-service=ssdp";
+  const result = queryFirewall(["firewall-cmd", "--permanent", `--zone=${rule.zone}`, query]);
+  if (result.status === 0 && result.output === "yes") return true;
+  if (result.status === 1 && result.output === "no") return false;
+  throw new Error("Could not inspect the existing firewalld rule.");
 }
 
 /** The package managers the wizard can run on this computer. */
@@ -517,14 +551,14 @@ export function castableDir(bin: string): string {
 
 const firewallRulesDir = (bin: string) => join(castableDir(bin), FIREWALL_RULES_DIR);
 
-export function readFirewallRules(bin: string): LinuxFirewallRule[] {
+export function readFirewallRules(bin: string): LinuxFirewallRule[] | undefined {
   try {
     return readdirSync(firewallRulesDir(bin)).flatMap((name) => {
       const rule = parseRuleKey(name);
       return rule ? [rule] : [];
     });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
 }
@@ -548,7 +582,6 @@ export function forgetFirewallRules(bin: string, rules: readonly LinuxFirewallRu
     const error = removeFile(join(dir, ruleKey(rule)));
     return error ? [`Could not clear firewall record (${error}).`] : [];
   });
-  removeIfEmpty(dir);
   return problems;
 }
 
