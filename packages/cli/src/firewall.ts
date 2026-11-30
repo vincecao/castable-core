@@ -198,19 +198,25 @@ export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate">): Step[] 
     case "darwin":
       return [{ say: "Removing castable-receiver from the macOS firewall", program: "sudo", args: [SOCKETFILTERFW, "--remove", f.receiver] }];
     case "linux": {
-      const which = linuxFirewall(f).which;
-      if (which === "ufw") {
+      const { which, off } = linuxFirewall(f);
+      // The rules are persistent. A disabled backend can still have them.
+      const backend = which ?? (f.has("ufw") ? "ufw" : f.has("firewall-cmd") ? "firewalld" : null);
+      if (backend === "ufw") {
         return [
           { say: "Removing the UDP 1900 rule from ufw", program: "sudo", args: ["ufw", "delete", "allow", "1900/udp"] },
           ...(fixed ? [{ say: `Removing the TCP ${port} rule from ufw`, program: "sudo", args: ["ufw", "delete", "allow", `${port}/tcp`] }] : []),
         ];
       }
-      if (which === "firewalld") {
+      if (backend === "firewalld") {
+        const rules = ["--remove-service=ssdp", ...(fixed ? [`--remove-port=${port}/tcp`] : [])];
+        if (off.includes("firewalld")) {
+          return [{ say: "Removing Castable's saved firewalld rules", program: "sudo", args: ["firewall-offline-cmd", ...rules] }];
+        }
         return [
           {
             say: "Removing Castable's rules from firewalld",
             program: "sudo",
-            args: ["firewall-cmd", "--permanent", "--remove-service=ssdp", ...(fixed ? [`--remove-port=${port}/tcp`] : [])],
+            args: ["firewall-cmd", "--permanent", ...rules],
           },
           { say: "Reloading firewalld", program: "sudo", args: ["firewall-cmd", "--reload"] },
         ];

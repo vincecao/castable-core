@@ -274,7 +274,7 @@ async fn run(
                     return;
                 };
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                if !controls.is_closed() && closed_by_player(&msg) {
+                if !controls.is_closed() && closed_by_player(&msg, on_replace == OnReplace::Quit || loaded) {
                     handle.player_event(PlayerEvent::Closed { gen });
                     continue;
                 }
@@ -296,12 +296,10 @@ async fn run(
     }
 }
 
-/// The player stopped or quit on its own: you closed its window (IINA keeps
-/// the mpv core and its socket after that, so no end of the socket comes) or
-/// pressed q. Castable never sends `stop` to a player it started, and stops
-/// reading once it sends `quit`, so these are never its own.
-fn closed_by_player(msg: &serde_json::Value) -> bool {
-    msg["event"] == "end-file" && matches!(msg["reason"].as_str(), Some("stop" | "quit"))
+/// In a shared player, replacing old media can emit end-file/stop before
+/// the current file loads. Quit still means the player is closing.
+fn closed_by_player(msg: &serde_json::Value, stop_is_current: bool) -> bool {
+    msg["event"] == "end-file" && (msg["reason"] == "quit" || (stop_is_current && msg["reason"] == "stop"))
 }
 
 /// Asks mpv (or an mpv front-end such as IINA) to close.
@@ -608,11 +606,13 @@ mod tests {
 
     #[test]
     fn a_window_closed_in_the_player_is_its_close() {
-        assert!(closed_by_player(&json!({"event":"end-file","reason":"stop"})));
-        assert!(closed_by_player(&json!({"event":"end-file","reason":"quit"})));
-        assert!(!closed_by_player(&json!({"event":"end-file","reason":"eof"})), "the end of the video is Ended");
-        assert!(!closed_by_player(&json!({"event":"end-file","reason":"error"})));
-        assert!(!closed_by_player(&json!({"event":"pause"})));
+        let stop = json!({"event":"end-file","reason":"stop"});
+        assert!(closed_by_player(&stop, true));
+        assert!(!closed_by_player(&stop, false), "replacing media in a shared player");
+        assert!(closed_by_player(&json!({"event":"end-file","reason":"quit"}), false));
+        assert!(!closed_by_player(&json!({"event":"end-file","reason":"eof"}), true));
+        assert!(!closed_by_player(&json!({"event":"end-file","reason":"error"}), true));
+        assert!(!closed_by_player(&json!({"event":"pause"}), true));
     }
 
     #[test]

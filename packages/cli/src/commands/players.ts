@@ -95,21 +95,23 @@ export async function removeInstalled(bin: string, removals: readonly PlayerRemo
    * receiver or settings failure is a problem, not a throw, so the rest of
    * the removals (and a reset built on them) still run.
    */
-  const switchAway = (name: string): void => {
+  const switchAway = (name: string): boolean => {
     let inUse: boolean;
     try {
       inUse = current(bin) === name;
     } catch (e) {
       problems.push(`${name}: couldn't check which player is in use (${e instanceof Error ? e.message : e}), so the setting was left alone`);
-      return;
+      return false;
     }
-    if (!inUse) return;
+    if (!inUse) return true;
     try {
       const next = fallbackPlayer(sys.listPlayers(bin), name);
       sys.updateSettings(bin, { player: next });
       console.log(`  ${name} was in use: switched to ${next}.`);
+      return true;
     } catch (e) {
       problems.push(`${name}: was in use, but switching away failed (${e instanceof Error ? e.message : e})`);
+      return false;
     }
   };
   /** Forgets the ledger entry; a write failure is a problem, not a throw. */
@@ -124,9 +126,8 @@ export async function removeInstalled(bin: string, removals: readonly PlayerRemo
     const { name, command } = r;
     const step = removalStep(r, players);
     if (step === "forget") {
-      console.log(`  ${name} is already gone: forgetting it.`);
-      forget(name);
-      switchAway(name);
+      console.log(`  ${name} is already gone.`);
+      if (switchAway(name)) forget(name);
       continue;
     }
     if (step === "by-hand" || !command) {
@@ -138,8 +139,7 @@ export async function removeInstalled(bin: string, removals: readonly PlayerRemo
       problems.push(failed);
       continue;
     }
-    forget(name);
-    switchAway(name);
+    if (switchAway(name)) forget(name);
   }
   return problems;
 }

@@ -55,7 +55,14 @@ test("Linux firewall: an installed-but-off firewall is not planned — the one a
   });
   assert.equal(off.steps.length, 0);
   assert.match(off.notes.join(" "), /ufw is installed but not running, so no rules were added/);
-  assert.equal(undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: (p) => p === "ufw", active: () => false }).length, 0);
+  assert.deepEqual(
+    undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: (p) => p === "ufw", active: () => false }).map((s) => s.args.join(" ")),
+    ["ufw delete allow 1900/udp", "ufw delete allow 50000/tcp"],
+  );
+  assert.deepEqual(
+    undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: (p) => p === "firewall-cmd", active: () => false }).map((s) => s.args.join(" ")),
+    ["firewall-offline-cmd --remove-service=ssdp --remove-port=50000/tcp"],
+  );
   // No status check at all: the old installed-first behaviour, so help text
   // and old callers keep working.
   assert.equal(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, makePrivate: false }).steps[0]!.args[0], "ufw");
