@@ -115,6 +115,7 @@ codes! {
     NotFound = 404, Media, "not_found", "the video isn't there any more (the link may have expired)";
     Unsupported = 415, Media, "unsupported", "the player can't play this format";
     Decode = 422, Media, "decode", "the video is damaged or couldn't be decoded";
+    MediaLoadFailed = 499, Media, "media_load_failed", "the player could not open the video stream";
     // ---- Control (6xx): UPnP faults sent back to a phone
     InvalidAction = 601, Control, "invalid_action", "the phone asked for something this receiver doesn't do";
     InvalidArgs = 602, Control, "invalid_args", "the phone sent a command with missing or bad values";

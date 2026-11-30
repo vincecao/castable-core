@@ -48,6 +48,11 @@ export const errors = [
     "category": "media"
   },
   {
+    "code": "media_load_failed",
+    "id": "E499",
+    "category": "media"
+  },
+  {
     "code": "invalid_action",
     "id": "E601",
     "category": "control"

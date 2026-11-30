@@ -20,7 +20,7 @@ pub enum OnExit {
     /// Its control socket says when it closed (mpv-ipc: mpv, IINA), not its
     /// process: `iina-cli` hands the video to the IINA app and exits at once
     /// while IINA plays on. A clean exit says nothing; a failed one still fails.
-    Socket,
+    Socket { mpv: bool },
 }
 
 /// A running player process. Dropping it kills the process.
@@ -55,7 +55,7 @@ impl Proc {
                     let tail = watched;
                     let event = match (on_exit, status) {
                         (OnExit::Launcher { grace }, Ok(s)) if s.success() && started.elapsed() < grace => None,
-                        (OnExit::Socket, Ok(s)) if s.success() => None,
+                        (OnExit::Socket { .. }, Ok(s)) if s.success() => None,
                         // A clean exit that printed a network or media error (VLC exits 0
                         // when it can't open a stream) is a failure, not a close.
                         (_, Ok(s)) if s.success() => match tail.diagnose(ErrorCode::Unknown) {
@@ -64,6 +64,11 @@ impl Proc {
                             }
                             _ => Some(PlayerEvent::Closed { gen }),
                         },
+                        (OnExit::Socket { mpv: true }, Ok(s)) if s.code() == Some(2) => {
+                            // mpv exits 2 when it couldn't play the input, even though it ran normally.
+                            let error = tail.refine(CastError::new(ErrorCode::MediaLoadFailed));
+                            Some(PlayerEvent::LoadFailed { gen, error })
+                        }
                         (_, Ok(s)) => {
                             let mut error = tail.diagnose(ErrorCode::PlayerCrashed);
                             let exit = format!("{program} exited with {s}");
@@ -73,7 +78,9 @@ impl Proc {
                         (_, Err(e)) => Some(PlayerEvent::LoadFailed { gen, error: CastError::with_detail(ErrorCode::PlayerCrashed, e.to_string()) }),
                     };
                     if let Some(event) = event {
-                        handle.player_event(event);
+                        if !matches!(on_exit, OnExit::Socket { .. }) || tail.claim_failure() {
+                            handle.player_event(event);
+                        }
                     }
                 }
                 // Killed by us: a new load or a stop. Report nothing.

@@ -196,6 +196,7 @@ export type ErrorCode =
   | "not_found"
   | "unsupported"
   | "decode"
+  | "media_load_failed"
   // control (6xx)
   | "invalid_action"
   | "invalid_args"
