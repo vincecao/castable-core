@@ -85,14 +85,12 @@ impl Groups {
 
     /// [`Groups::sync`] against a given network list.
     ///
-    /// Tracked per interface, as the OS keeps memberships. A repeated join is
-    /// recognised by its `AddrInUse` error (the membership outlived the old
-    /// address); any other failure is retried on the next scan:
+    /// Tracked per interface, as the OS keeps memberships:
     /// - a new interface is joined; if that fails it is tried again next scan;
-    /// - an interface whose address changed (a new DHCP lease) leaves by the
-    ///   old address and joins by the new one. If the rejoin fails with
-    ///   anything but a duplicate membership, the interface is dropped, so
-    ///   the next scan retries the join instead of assuming it is joined;
+    /// - an interface whose address changed leaves by the old address and
+    ///   joins by the new one. If a membership survives, leaving by the
+    ///   new address lets the join succeed without interpreting OS errors;
+    ///   otherwise a failed rejoin is retried on the next scan.
     /// - the startup "any" join is left before joining real interfaces, so it
     ///   never makes the default interface's join a duplicate.
     fn sync_to(&mut self, socket: &UdpSocket, now: BTreeMap<String, Ipv4Addr>) -> bool {
@@ -115,26 +113,21 @@ impl Groups {
                 Some(old) if old == ip => {}
                 Some(old) => {
                     let _ = sock.leave_multicast_v4(&MULTICAST, &old);
-                    let joined = match sock.join_multicast_v4(&MULTICAST, &ip) {
-                        Ok(()) => true,
-                        // The membership outlived the old address, so the
-                        // join is a duplicate: it is in the group either way.
-                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                            tracing::debug!(%name, %ip, error = %e, "ssdp: rejoin after an address change (still a member)");
-                            true
+                    let rejoin = sock.join_multicast_v4(&MULTICAST, &ip).or_else(|error| {
+                        // Windows and Unix report duplicate joins differently.
+                        // A surviving membership can be left by the new address.
+                        sock.leave_multicast_v4(&MULTICAST, &ip).map_err(|_| error)?;
+                        sock.join_multicast_v4(&MULTICAST, &ip)
+                    });
+                    match rejoin {
+                        Ok(()) => {
+                            tracing::info!(%name, from = %old, to = %ip, "ssdp: network address changed");
+                            self.joined.insert(name, ip);
                         }
                         Err(e) => {
                             tracing::debug!(%name, %ip, error = %e, "ssdp: can't rejoin after an address change; will retry");
-                            false
+                            self.joined.remove(&name);
                         }
-                    };
-                    if joined {
-                        tracing::info!(%name, from = %old, to = %ip, "ssdp: network address changed");
-                        self.joined.insert(name, ip);
-                    } else {
-                        // Left absent, so the next rescan retries the join
-                        // instead of seeing old == ip and doing nothing.
-                        self.joined.remove(&name);
                     }
                     changed = true;
                 }

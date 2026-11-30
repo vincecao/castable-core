@@ -110,8 +110,8 @@ test("uninstall is firewall -D + reset + the programs and the release folder", (
 test("a settings file outside the folder goes too; a folder not named castable never does", () => {
   const plan = resetPlan(facts({ paths: { ...facts().paths, configDir: "/home/ann", settingsFile: "/srv/c.toml" } }));
   assert.ok(!plan.remove.includes("/home/ann"));
-  assert.ok(plan.remove.includes("/srv/c.toml"));
-  assert.ok(plan.remove.includes("/home/ann/.config/castable/players.toml"));
+  assert.ok(plan.files.includes("/srv/c.toml"));
+  assert.ok(plan.files.includes("/home/ann/.config/castable/players.toml"));
 });
 
 test("from a clone, or installed on the PATH, programs are handled without guessing a folder", () => {
@@ -132,10 +132,10 @@ test("reset never removes a directory-valued settings or players path", () => {
   };
   // A directory where a file is expected: nothing outside the folder goes.
   const asDir = resetPlan(facts({ paths: outside, list: () => [], isFile: () => false }));
-  assert.deepEqual(asDir.remove, []);
+  assert.deepEqual(asDir.files, []);
   // The same paths as files still go.
   const asFiles = resetPlan(facts({ paths: outside, list: () => [], isFile: () => true }));
-  assert.deepEqual(asFiles.remove, ["/srv/config.toml", "/srv/players.toml"]);
+  assert.deepEqual(asFiles.files, ["/srv/config.toml", "/srv/players.toml"]);
 });
 
 test("a castable-<digit> folder is not a release folder; only castable-<version>-<os>-<arch> is", () => {
@@ -150,4 +150,9 @@ test("a castable-<digit> folder is not a release folder; only castable-<version>
   );
   assert.equal(noArch.folder, null);
   assert.deepEqual(noArch.extras, []);
+});
+
+test("uninstall keeps directories named like release files", () => {
+  const plan = uninstallPlan(facts({ isFile: (path) => !path.endsWith("/README.md") }));
+  assert.deepEqual(plan.extras, ["/home/ann/Downloads/castable-0.0.4-linux-x64/LICENSE"]);
 });

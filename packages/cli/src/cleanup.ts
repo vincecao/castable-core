@@ -38,6 +38,8 @@ export interface ResetPlan {
   players: PlayerRemoval[];
   /** Folders and files to delete, each removed whole; never with sudo. */
   remove: string[];
+  /** Settings overrides outside the Castable directory, removed as files only. */
+  files: string[];
   notes: string[];
 }
 
@@ -61,9 +63,9 @@ export function resetPlan(f: ResetFacts): ResetPlan {
   };
   // $CASTABLE_CONFIG / $CASTABLE_PLAYERS may point outside it.
   // Only files: a directory-valued override would otherwise be deleted whole by runReset.
-  for (const file of [f.paths.settingsFile, f.paths.playersFile]) {
-    if (file && !inDir(file) && f.exists(file) && f.isFile(file)) remove.push(file);
-  }
+  const files = [f.paths.settingsFile, f.paths.playersFile].filter(
+    (file): file is string => !!file && !inDir(file) && f.isFile(file),
+  );
   for (const base of f.paths.runtimeBases) {
     for (const name of f.list(base)) {
       const path = join(base, name);
@@ -75,7 +77,7 @@ export function resetPlan(f: ResetFacts): ResetPlan {
     "Players you installed yourself stay; only the ones Castable installed (castable players -D) go.",
     ...players.filter((p) => !p.command).map((p) => `Castable can't remove ${p.name} itself: remove it as you would any app.`),
   ];
-  return { players, remove, notes };
+  return { players, remove, files, notes };
 }
 
 export interface UninstallFacts extends ResetFacts {
@@ -111,7 +113,7 @@ export function uninstallPlan(f: UninstallFacts): UninstallPlan {
     // The unpacked release folder (castable-<version>-<os>-<arch>): its README and LICENSE too.
     if (RELEASE_FOLDER.test(basename(here)) && dirname(f.receiver) === here) {
       folder = here;
-      extras = RELEASE_EXTRAS.map((n) => join(here, n)).filter(f.exists);
+      extras = RELEASE_EXTRAS.map((n) => join(here, n)).filter(f.isFile);
     }
   } else {
     notes.push("Run from a clone: the programs stay. Delete the clone yourself when you're done with it.");

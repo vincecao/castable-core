@@ -31,7 +31,7 @@ function facts(bin: string): ResetFacts | null {
 
 function showReset(plan: ResetPlan) {
   for (const p of plan.players) console.log(`  · ${removalLine(p)}`);
-  for (const path of plan.remove) console.log(`  · delete ${path}`);
+  for (const path of [...plan.remove, ...plan.files]) console.log(`  · delete ${path}`);
 }
 
 /**
@@ -46,6 +46,10 @@ async function runReset(bin: string, plan: ResetPlan, keepRecord: boolean): Prom
   const left = sys.readLedger(bin);
   for (const path of plan.remove) {
     const failed = sys.removePath(path);
+    if (failed) problems.push(`${path}: ${failed}`);
+  }
+  for (const path of plan.files) {
+    const failed = sys.removeFile(path);
     if (failed) problems.push(`${path}: ${failed}`);
   }
   if (!left.length) return problems;
@@ -65,7 +69,7 @@ export const reset: Run = async (args) => {
   const known = bin && facts(bin);
   if (!bin || !known) return 1;
   const plan = resetPlan(known);
-  if (!plan.players.length && !plan.remove.length) {
+  if (!plan.players.length && !plan.remove.length && !plan.files.length) {
     console.log("Nothing to reset: Castable has no settings, logs or players here.");
     return 0;
   }
@@ -105,7 +109,7 @@ export const uninstall: Run = async (args) => {
   }
   const problems = [...runSteps(plan.firewall, "castable uninstall"), ...(await runReset(bin, plan.reset, false))];
   for (const path of plan.extras) {
-    const failed = sys.removePath(path);
+    const failed = sys.removeFile(path);
     if (failed) problems.push(`${path}: ${failed}`);
   }
   if (os === "win32" && plan.programs.length) {

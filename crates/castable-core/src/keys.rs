@@ -259,6 +259,14 @@ mod tests {
         assert_eq!(r.key_action(PlayerKey::Reopen), Some(ScreenAction::Play));
         let reply = r.on_screen(ScreenCommand { gen: Gen(1), command: ScreenAction::Play }).unwrap();
         assert!(matches!(reply.commands.as_slice(), [PlayerCommand::Load { gen: Gen(2), .. }]));
+        r.on_player(PlayerEvent::Tracks {
+            gen: Gen(2),
+            tracks: vec![
+                track("1", TrackKind::Audio, true),
+                track("2", TrackKind::Subtitle, false),
+                track("3", TrackKind::Subtitle, true),
+            ],
+        });
         let loaded = r.on_player(PlayerEvent::Loaded { gen: Gen(2), duration: Some(Duration::from_secs(60)) });
         assert_eq!(
             loaded.commands,
