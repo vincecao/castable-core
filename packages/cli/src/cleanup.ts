@@ -27,6 +27,7 @@ export interface ResetFacts {
   exists: (path: string) => boolean;
   /** Whether `path` is a file, not a folder: a directory-valued $CASTABLE_CONFIG / $CASTABLE_PLAYERS must never be removed. */
   isFile: (path: string) => boolean;
+  isDirectory: (path: string) => boolean;
   /** The entries of a folder (names only); [] when it can't be read. */
   list: (dir: string) => string[];
   /** Whether this user owns the path (the temp folder holds other users' too). */
@@ -57,9 +58,12 @@ export function resetPlan(f: ResetFacts, preserveFirewall = true): ResetPlan {
   const dir = f.paths.configDir;
   const ownsDir = dir !== null && basename(dir) === "castable" && f.exists(dir);
   const keepFirewall = ownsDir && f.os === "linux" && preserveFirewall && f.exists(join(dir, FIREWALL_RULES_DIR));
+  const cleanContents = keepFirewall && f.isDirectory(dir);
   if (ownsDir) {
-    if (keepFirewall) remove.push(...f.list(dir).filter((name) => name !== FIREWALL_RULES_DIR).map((name) => join(dir, name)));
-    else remove.push(dir);
+    if (!keepFirewall) remove.push(dir);
+    else if (cleanContents) {
+      remove.push(...f.list(dir).filter((name) => name !== FIREWALL_RULES_DIR).map((name) => join(dir, name)));
+    }
   }
   const inDir = (p: string) => {
     if (!ownsDir) return false;
@@ -82,6 +86,7 @@ export function resetPlan(f: ResetFacts, preserveFirewall = true): ResetPlan {
     "Players you installed yourself stay; only the ones Castable installed (castable players -D) go.",
     ...players.filter((p) => !p.command).map((p) => `Castable can't remove ${p.name} itself: remove it as you would any app.`),
   ];
+  if (keepFirewall && !cleanContents) notes.push("The linked config folder stays so its firewall records can be used for cleanup.");
   return { players, remove, files, notes };
 }
 

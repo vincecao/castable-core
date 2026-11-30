@@ -26,7 +26,7 @@ function facts(bin: string): ResetFacts | null {
     );
     return null;
   }
-  return { os, paths, installed: sys.readLedger(bin), exists: existsSync, isFile: sys.isFile, list: sys.listDir, mine: sys.ownedByMe };
+  return { os, paths, installed: sys.readLedger(bin), exists: existsSync, isFile: sys.isFile, isDirectory: sys.isDirectory, list: sys.listDir, mine: sys.ownedByMe };
 }
 
 function showReset(plan: ResetPlan) {
@@ -70,7 +70,8 @@ export const reset: Run = async (args) => {
   if (!bin || !known) return 1;
   const plan = resetPlan(known);
   if (!plan.players.length && !plan.remove.length && !plan.files.length) {
-    console.log("Nothing to reset: Castable has no settings, logs or players here.");
+    console.log("No reset changes planned.");
+    for (const note of plan.notes) console.log(`  note: ${note}`);
     return 0;
   }
   console.log("castable reset will:");

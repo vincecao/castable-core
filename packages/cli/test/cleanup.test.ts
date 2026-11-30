@@ -87,6 +87,7 @@ const facts = (over: Partial<UninstallFacts> = {}): UninstallFacts => ({
   ],
   exists: (path) => !path.endsWith("/firewall-rules"),
   isFile: () => true,
+  isDirectory: () => true,
   list: () => ["castable-0123456789ab", "castable-ffffffffffff", "castable-notes", "other"],
   mine: (p: string) => p !== "/tmp/castable-ffffffffffff",
   ...over,
@@ -197,4 +198,20 @@ test("a known empty record never falls back to deleting unowned rules", () => {
   const plan = uninstallPlan(facts({ has: () => true, recorded: [] }));
   assert.deepEqual(plan.firewall, []);
   assert.match(plan.notes.join(" "), /Rules from older Castable releases may still need manual removal/);
+});
+
+
+test("reset does not walk a config directory symlink to preserve firewall records", () => {
+  const known = facts({
+    exists: () => true,
+    isDirectory: () => false,
+    list: (dir) => {
+      assert.notEqual(dir, "/home/ann/.config/castable", "must not read the symlink target");
+      return [];
+    },
+  });
+  const plan = resetPlan(known);
+  assert.deepEqual(plan.remove, []);
+  assert.deepEqual(plan.files, []);
+  assert.match(plan.notes.join(" "), /linked config folder stays/);
 });

@@ -23,12 +23,16 @@ export function publicLeftMessage(nets: string[]): string | null {
   );
 }
 
-/** Keep the record on failure so cleanup can be retried. */
-export function removeFirewallRules(bin: string, steps: Step[], recorded: LinuxFirewallRule[], again: string): string[] {
-  const problems = steps.flatMap((step) => {
+function runSteps(steps: Step[], again: string): string[] {
+  return steps.flatMap((step) => {
     const failed = runStep(step, again);
     return failed ? [`${step.say}: ${failed}`] : [];
   });
+}
+
+/** Keep the record on failure so cleanup can be retried. */
+export function removeFirewallRules(bin: string, steps: Step[], recorded: LinuxFirewallRule[], again: string): string[] {
+  const problems = runSteps(steps, again);
   return problems.length ? problems : sys.forgetFirewallRules(bin, recorded);
 }
 
@@ -49,13 +53,15 @@ async function allow(bin: string, makePrivate: boolean): Promise<number> {
   let zone: string | undefined;
   for (const step of plan.steps) {
     let command = step;
-    const rule = step.rule ? { ...step.rule } : undefined;
+    let rule: LinuxFirewallRule | undefined;
+    if (step.rule?.backend === "firewalld") {
+      zone ??= sys.firewalldZone();
+      rule = { backend: "firewalld", port: step.rule.port, zone };
+      command = { ...step, args: [...step.args, `--zone=${zone}`] };
+    } else if (step.rule) {
+      rule = { backend: "ufw", port: step.rule.port };
+    }
     if (rule) {
-      if (rule.backend === "firewalld") {
-        zone ??= sys.firewalldZone();
-        rule.zone = zone;
-        command = { ...step, args: [...step.args, `--zone=${zone}`] };
-      }
       const alreadyConfigured = sys.firewallRuleExists(rule);
       sys.recordFirewallRules(bin, []);
       if (alreadyConfigured) {
@@ -73,12 +79,7 @@ async function allow(bin: string, makePrivate: boolean): Promise<number> {
         sys.recordFirewallRules(bin, [rule]);
       } catch (error) {
         const undo = undoFirewallPlan({ os, receiver: bin, port: undefined, has: sys.onPath, active: sys.firewallActive, recorded: [rule] });
-        const problems = [`Could not save the firewall rule record: ${error}`];
-        for (const step of undo) {
-          const rollback = runStep(step, "castable firewall");
-          if (rollback) problems.push(`${step.say}: ${rollback}`);
-        }
-        return report(problems, "");
+        return report([`Could not save the firewall rule record: ${error}`, ...runSteps(undo, "castable firewall")], "");
       }
     }
   }

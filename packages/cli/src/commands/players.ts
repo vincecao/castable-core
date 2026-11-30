@@ -123,21 +123,23 @@ export async function removeInstalled(bin: string, removals: readonly PlayerRemo
     }
   };
   for (const r of removals) {
-    const { name, command } = r;
+    const { name } = r;
     const step = removalStep(r, players);
-    if (step === "forget") {
-      console.log(`  ${name} is already gone.`);
-      if (switchAway(name)) forget(name);
-      continue;
-    }
-    if (step === "by-hand" || !command) {
-      problems.push(`${name}: Castable can't remove it itself; remove it as you would any app`);
-      continue;
-    }
-    const failed = await runPackage(command);
-    if (failed) {
-      problems.push(failed);
-      continue;
+    switch (step.kind) {
+      case "by-hand":
+        problems.push(`${name}: Castable can't remove it itself; remove it as you would any app`);
+        continue;
+      case "run": {
+        const failed = await runPackage(step.command);
+        if (failed) {
+          problems.push(failed);
+          continue;
+        }
+        break;
+      }
+      case "forget":
+        console.log(`  ${name} is already gone.`);
+        break;
     }
     if (switchAway(name)) forget(name);
   }

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { firewallActive, firewallRuleExists, firewalldZone, forgetFirewallRules, readFirewallRules, recordFirewallRules } from "../src/system.ts";
+import { parseRuleKey } from "../src/firewall.ts";
 import { publicLeftMessage } from "../src/commands/firewall.ts";
 
 test("declined Public network: no Done, phones told they still can't find the receiver", () => {
@@ -87,5 +88,14 @@ esac
     if (original === undefined) delete process.env.PATH;
     else process.env.PATH = original;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("saved firewall rules require a zone only for firewalld", () => {
+  assert.deepEqual(parseRuleKey("firewalld-50000-home-net"), { backend: "firewalld", port: 50000, zone: "home-net" });
+  assert.deepEqual(parseRuleKey("ufw-0"), { backend: "ufw", port: 0 });
+  for (const key of ["firewalld-50000", "firewalld-50000-../home", "ufw-50000-home", "ufw-65536"]) {
+    assert.equal(parseRuleKey(key), null);
   }
 });

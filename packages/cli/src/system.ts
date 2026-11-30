@@ -7,7 +7,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync,
 import { dirname, join, delimiter, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { FIREWALL_RULES_DIR, parseRuleKey, ruleKey, ufwPort, validFirewallZone, WIN_RULES, type LinuxFirewallRule } from "./firewall.ts";
+import { FIREWALL_RULES_DIR, firewalldRuleArg, parseRuleKey, ruleKey, ufwPort, validFirewallZone, WIN_RULES, type LinuxFirewallRule } from "./firewall.ts";
 import type { Paths } from "./cleanup.ts";
 import { LEDGER_FILE, parseLedger, withInstalled, without, type Installed } from "./players.ts";
 import { patchToml, RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
@@ -203,7 +203,7 @@ export function firewallRuleExists(rule: LinuxFirewallRule): boolean {
         command === `ufw allow from any to any port ${port} proto ${protocol}`;
     });
   }
-  const query = rule.port ? `--query-port=${rule.port}/tcp` : "--query-service=ssdp";
+  const query = firewalldRuleArg("query", rule.port);
   const result = queryFirewall(["firewall-cmd", "--permanent", `--zone=${rule.zone}`, query]);
   if (result.status === 0 && result.output === "yes") return true;
   if (result.status === 1 && result.output === "no") return false;
@@ -479,6 +479,15 @@ export function ownedByMe(path: string): boolean {
 export function isFile(path: string): boolean {
   try {
     return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Checks the path itself so recursive cleanup never follows a config directory symlink. */
+export function isDirectory(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
   } catch {
     return false;
   }

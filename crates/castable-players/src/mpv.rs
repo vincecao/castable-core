@@ -274,32 +274,23 @@ async fn run(
                     return;
                 };
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                if !controls.is_closed() && closed_by_player(&msg, on_replace == OnReplace::Quit || loaded) {
-                    handle.player_event(PlayerEvent::Closed { gen });
-                    continue;
-                }
                 if info.observe(&msg) {
                     info_due = Some(tokio::time::Instant::now() + INFO_SETTLE);
                     continue;
                 }
-                match read_event(gen, &msg, &mut loaded, &mut duration, &mut last_progress) {
+                match read_event(gen, &msg, on_replace, &mut loaded, &mut duration, &mut last_progress) {
                     // mpv says only "loading failed"; its output usually says why.
                     Some(PlayerEvent::LoadFailed { gen, error }) => {
                         tokio::time::sleep(Duration::from_millis(150)).await;
                         handle.player_event(PlayerEvent::LoadFailed { gen, error: tail.refine(error) });
                     }
+                    Some(PlayerEvent::Closed { .. }) if controls.is_closed() => {}
                     Some(event) => handle.player_event(event),
                     None => {}
                 }
             }
         }
     }
-}
-
-/// In a shared player, replacing old media can emit end-file/stop before
-/// the current file loads. Quit still means the player is closing.
-fn closed_by_player(msg: &serde_json::Value, stop_is_current: bool) -> bool {
-    msg["event"] == "end-file" && (msg["reason"] == "quit" || (stop_is_current && msg["reason"] == "stop"))
 }
 
 /// Asks mpv (or an mpv front-end such as IINA) to close.
@@ -437,6 +428,7 @@ fn tracks(list: &[serde_json::Value]) -> Vec<MediaTrack> {
 fn read_event(
     gen: Gen,
     msg: &serde_json::Value,
+    on_replace: OnReplace,
     loaded: &mut bool,
     duration: &mut Option<Duration>,
     last_progress: &mut Instant,
@@ -461,6 +453,9 @@ fn read_event(
         }
         (Some("end-file"), _) => match msg["reason"].as_str() {
             Some("eof") => Some(PlayerEvent::Ended { gen }),
+            Some("quit") => Some(PlayerEvent::Closed { gen }),
+            // Replacing old media in a shared player can emit stop before the current file loads.
+            Some("stop") if *loaded || on_replace == OnReplace::Quit => Some(PlayerEvent::Closed { gen }),
             Some("error") => {
                 let said = msg["file_error"].as_str().unwrap_or_default();
                 let code = classify(said).unwrap_or(ErrorCode::Unknown);
@@ -512,7 +507,8 @@ mod tests {
             {"id":2,"type":"video","albumart":true,"codec":"mjpeg"}
         ]);
         let msg = json!({"event":"property-change","name":"track-list","data":list});
-        let Some(PlayerEvent::Tracks { tracks, .. }) = read_event(Gen(1), &msg, &mut loaded, &mut duration, &mut last)
+        let Some(PlayerEvent::Tracks { tracks, .. }) =
+            read_event(Gen(1), &msg, OnReplace::Quit, &mut loaded, &mut duration, &mut last)
         else {
             panic!("no tracks event")
         };
@@ -544,7 +540,7 @@ mod tests {
     #[test]
     fn events_follow_mpv() {
         let (mut loaded, mut duration, mut last) = (false, None, Instant::now() - Duration::from_secs(5));
-        let mut read = |m| read_event(Gen(1), &m, &mut loaded, &mut duration, &mut last);
+        let mut read = |m| read_event(Gen(1), &m, OnReplace::Quit, &mut loaded, &mut duration, &mut last);
         assert_eq!(read(json!({"event":"property-change","name":"duration","data":6835.0})), None);
         assert_eq!(
             read(json!({"event":"file-loaded"})),
@@ -555,7 +551,6 @@ mod tests {
             Some(PlayerEvent::Progress { .. })
         ));
         assert_eq!(read(json!({"event":"end-file","reason":"eof"})), Some(PlayerEvent::Ended { gen: Gen(1) }));
-        assert_eq!(read(json!({"event":"end-file","reason":"stop"})), None);
     }
 
     #[cfg(unix)]
@@ -606,13 +601,19 @@ mod tests {
 
     #[test]
     fn a_window_closed_in_the_player_is_its_close() {
+        let mut loaded = false;
+        let mut duration = None;
+        let mut last = Instant::now();
+        let mut read = |msg, mode| read_event(Gen(1), &msg, mode, &mut loaded, &mut duration, &mut last);
         let stop = json!({"event":"end-file","reason":"stop"});
-        assert!(closed_by_player(&stop, true));
-        assert!(!closed_by_player(&stop, false), "replacing media in a shared player");
-        assert!(closed_by_player(&json!({"event":"end-file","reason":"quit"}), false));
-        assert!(!closed_by_player(&json!({"event":"end-file","reason":"eof"}), true));
-        assert!(!closed_by_player(&json!({"event":"end-file","reason":"error"}), true));
-        assert!(!closed_by_player(&json!({"event":"pause"}), true));
+        assert!(matches!(read(stop.clone(), OnReplace::Quit), Some(PlayerEvent::Closed { .. })));
+        assert!(read(stop.clone(), OnReplace::KeepRunning).is_none(), "replacing media in a shared player");
+        assert!(matches!(
+            read(json!({"event":"end-file","reason":"quit"}), OnReplace::KeepRunning),
+            Some(PlayerEvent::Closed { .. })
+        ));
+        read(json!({"event":"file-loaded"}), OnReplace::KeepRunning);
+        assert!(matches!(read(stop, OnReplace::KeepRunning), Some(PlayerEvent::Closed { .. })));
     }
 
     #[test]

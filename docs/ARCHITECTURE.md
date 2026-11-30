@@ -368,7 +368,8 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
   adding and recording a new rule. Cleanup uses the recorded backend, zone,
   and ports, keeps the record after a failure, and
   falls back to the current firewall for older installations with a note about manual cleanup.
-  Reset preserves the record. Uninstall stops before deleting files when recorded firewall cleanup fails.
+  Reset preserves the record and leaves a linked config folder intact when it holds those records.
+  Uninstall stops before deleting files when recorded firewall cleanup fails.
 - **players**: `install` runs the player's `install` from players.toml only when it is brew or
   winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the
   ledger, then switches to it; anything else is shown as what to run by hand. `use` sets `player`
