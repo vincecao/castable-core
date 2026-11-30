@@ -186,14 +186,17 @@ impl Player for External {
     }
 
     async fn close(&mut self) {
-        // The process first, so its exit isn't reported as the player closing.
+        // The control channel first: dropping it tells the mpv-ipc session this
+        // cast is over, so the socket ending when the process dies below isn't
+        // reported as the player closing (the kill waits 100ms, long enough
+        // for the session to see the EOF first if the process went first).
+        // The session sends `quit` on the channel closing, which is what
+        // closes a player whose window isn't the process (IINA). Bounded, as
+        // the player may be gone already.
+        self.ctl = None;
         if let Some(p) = self.proc.take() {
             p.kill().await;
         }
-        // Then the control channel: the mpv-ipc session sends `quit` on it, which is what
-        // closes a player whose window isn't the process (IINA). Bounded, as the player may
-        // be gone already.
-        self.ctl = None;
         if let Some(session) = self.session.take() {
             let _ = tokio::time::timeout(Duration::from_millis(500), session).await;
         }

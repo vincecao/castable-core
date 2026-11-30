@@ -534,12 +534,19 @@ impl Phase {
                 ok((Phase::Loaded { cast, playback: Playback::Playing }, commands))
             }
             // After the player was closed (you closed its window), it opens again where it was:
-            // the load seeks there once loaded, as for a seek sent while loading.
+            // the load seeks there once loaded, as for a seek sent while loading,
+            // and restores the speed and track selection too.
             (Phase::Unloaded { cast, why }, S::Play) => {
-                let resume = (why == Unloaded::PlayerClosed && !cast.media.is_live()).then_some(cast.position);
+                let resume = if why == Unloaded::PlayerClosed && !cast.media.is_live() {
+                    Some((cast.position, cast.rate, cast.tracks))
+                } else {
+                    None
+                };
                 let (mut phase, commands) = Phase::load(cast.media, AfterLoad::Play, last_gen);
-                if let (Phase::Loading { cast, .. }, Some(at)) = (&mut phase, resume) {
+                if let (Phase::Loading { cast, .. }, Some((at, rate, tracks))) = (&mut phase, resume) {
                     cast.position = at;
+                    cast.rate = rate;
+                    cast.tracks = tracks;
                 }
                 ok((phase, commands))
             }
@@ -632,6 +639,16 @@ impl Phase {
                 let mut commands = Vec::new();
                 if cast.position > Duration::ZERO {
                     commands.push(PlayerCommand::Seek { to: cast.position });
+                }
+                // A reopened cast keeps the speed and track selection it had
+                // when the player closed; the fresh player starts at 1.0 with
+                // nothing selected, so restore them here. Nothing to restore
+                // at the defaults, so no no-op commands are emitted.
+                if cast.rate != 1.0 {
+                    commands.push(PlayerCommand::SetRate { rate: cast.rate });
+                }
+                for track in cast.tracks.iter().filter(|t| t.selected) {
+                    commands.push(PlayerCommand::SelectTrack { kind: track.kind, id: Some(track.id.clone()) });
                 }
                 let playback = match then {
                     AfterLoad::Play => {

@@ -26,7 +26,7 @@ function facts(bin: string): ResetFacts | null {
     );
     return null;
   }
-  return { os, paths, installed: sys.readLedger(bin), exists: existsSync, list: sys.listDir, mine: sys.ownedByMe };
+  return { os, paths, installed: sys.readLedger(bin), exists: existsSync, isFile: sys.isFile, list: sys.listDir, mine: sys.ownedByMe };
 }
 
 function showReset(plan: ResetPlan) {
@@ -90,6 +90,7 @@ export const uninstall: Run = async (args) => {
     cli: sys.standalone ? process.execPath : null,
     port: sys.savedPort(bin),
     has: sys.onPath,
+    active: sys.firewallActive,
   });
   console.log("castable uninstall will:");
   for (const step of plan.firewall) console.log(`  · ${lower(step.say)}`);

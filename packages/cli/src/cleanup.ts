@@ -25,6 +25,8 @@ export interface ResetFacts {
   /** The players Castable installed (its ledger). */
   installed: readonly Installed[];
   exists: (path: string) => boolean;
+  /** Whether `path` is a file, not a folder: a directory-valued $CASTABLE_CONFIG / $CASTABLE_PLAYERS must never be removed. */
+  isFile: (path: string) => boolean;
   /** The entries of a folder (names only); [] when it can't be read. */
   list: (dir: string) => string[];
   /** Whether this user owns the path (the temp folder holds other users' too). */
@@ -43,6 +45,8 @@ export interface ResetPlan {
 const RUNTIME_DIR = /^castable-[0-9a-f]{12}$/;
 /** What a release archive holds besides the two programs (build-release.sh). */
 const RELEASE_EXTRAS = ["README.md", "LICENSE"];
+/** The unpacked release folder (build-release.sh): castable-<version>-<os>-<arch>, e.g. castable-0.0.4-linux-x64. */
+const RELEASE_FOLDER = /^castable-\d+\.\d+\.\d+-(macos|linux|windows)-(arm64|x64)$/;
 
 export function resetPlan(f: ResetFacts): ResetPlan {
   const remove: string[] = [];
@@ -56,8 +60,9 @@ export function resetPlan(f: ResetFacts): ResetPlan {
     return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
   };
   // $CASTABLE_CONFIG / $CASTABLE_PLAYERS may point outside it.
+  // Only files: a directory-valued override would otherwise be deleted whole by runReset.
   for (const file of [f.paths.settingsFile, f.paths.playersFile]) {
-    if (file && !inDir(file) && f.exists(file)) remove.push(file);
+    if (file && !inDir(file) && f.exists(file) && f.isFile(file)) remove.push(file);
   }
   for (const base of f.paths.runtimeBases) {
     for (const name of f.list(base)) {
@@ -79,6 +84,8 @@ export interface UninstallFacts extends ResetFacts {
   cli: string | null;
   port: number | undefined;
   has: (program: string) => boolean;
+  /** Whether a firewall is actually enabled; see FirewallFacts in firewall.ts. */
+  active?: (program: string) => boolean | undefined;
 }
 
 export interface UninstallPlan {
@@ -102,14 +109,20 @@ export function uninstallPlan(f: UninstallFacts): UninstallPlan {
     const here = dirname(f.cli);
     programs = [f.cli, f.receiver];
     // The unpacked release folder (castable-<version>-<os>-<arch>): its README and LICENSE too.
-    if (/^castable-\d/.test(basename(here)) && dirname(f.receiver) === here) {
+    if (RELEASE_FOLDER.test(basename(here)) && dirname(f.receiver) === here) {
       folder = here;
       extras = RELEASE_EXTRAS.map((n) => join(here, n)).filter(f.exists);
     }
   } else {
     notes.push("Run from a clone: the programs stay. Delete the clone yourself when you're done with it.");
   }
-  const firewall = undoFirewallPlan({ os: f.os, receiver: f.receiver, port: f.port, has: f.has });
+  const firewall = undoFirewallPlan({
+    os: f.os,
+    receiver: f.receiver,
+    port: f.port,
+    has: f.has,
+    ...(f.active ? { active: f.active } : {}),
+  });
   if (f.os === "linux" && firewall.length) {
     notes.push("The firewall rules are by port: if another app needs UDP 1900 (another DLNA or UPnP app), allow it again.");
   }

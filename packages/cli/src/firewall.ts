@@ -12,6 +12,12 @@ export interface FirewallFacts {
   port: number | undefined;
   /** Whether a program is on the PATH (ufw, firewall-cmd). */
   has: (program: string) => boolean;
+  /**
+   * Whether a firewall is actually enabled (`ufw status`, `firewall-cmd
+   * --state`): true on, false off, undefined when the check couldn't run.
+   * Optional: without it, what's installed is what's planned, as before.
+   */
+  active?: (program: string) => boolean | undefined;
   /** Windows: also set Public networks to Private. */
   makePrivate: boolean;
 }
@@ -104,13 +110,42 @@ function macos(f: FirewallFacts): Plan {
   };
 }
 
+/**
+ * The Linux firewall to plan rules for: one actually running, not merely
+ * installed. `which` is null when none is running (or none could be shown
+ * to be); `off` names the installed ones known to be off, `unknown` the
+ * installed ones whose state couldn't be told. When no status check is
+ * given — or it couldn't run for either — what's installed is what's
+ * planned, as before, so help text and old callers keep working.
+ */
+function linuxFirewall(f: Pick<FirewallFacts, "has" | "active">): {
+  which: "ufw" | "firewalld" | null;
+  off: ("ufw" | "firewalld")[];
+  unknown: ("ufw" | "firewalld")[];
+} {
+  const status = (program: "ufw" | "firewall-cmd"): boolean | undefined =>
+    f.has(program) ? f.active?.(program) : undefined;
+  const ufw = status("ufw");
+  const fwd = status("firewall-cmd");
+  const off: ("ufw" | "firewalld")[] = [];
+  const unknown: ("ufw" | "firewalld")[] = [];
+  if (ufw === false) off.push("ufw");
+  if (fwd === false) off.push("firewalld");
+  if (f.has("ufw") && ufw === undefined) unknown.push("ufw");
+  if (f.has("firewall-cmd") && fwd === undefined) unknown.push("firewalld");
+  const which: "ufw" | "firewalld" | null =
+    ufw === true ? "ufw" : fwd === true ? "firewalld" : off.length === 0 ? (f.has("ufw") ? "ufw" : f.has("firewall-cmd") ? "firewalld" : null) : null;
+  return { which, off, unknown };
+}
+
 function linux(f: FirewallFacts): Plan {
   const fixed = f.port !== 0;
   const port = f.port ?? 49494;
   const portNote = fixed
     ? []
     : ['Your port changes every run ("a free one each time"), so only UDP 1900 was allowed. Pick 49494 in `castable setup`, then run `castable firewall` again.'];
-  if (f.has("ufw")) {
+  const { which, off, unknown } = linuxFirewall(f);
+  if (which === "ufw") {
     return {
       steps: [
         { say: "Allowing UDP 1900 (finding the receiver) in ufw", program: "sudo", args: ["ufw", "allow", "1900/udp"] },
@@ -119,7 +154,7 @@ function linux(f: FirewallFacts): Plan {
       notes: portNote,
     };
   }
-  if (f.has("firewall-cmd")) {
+  if (which === "firewalld") {
     return {
       steps: [
         {
@@ -132,11 +167,17 @@ function linux(f: FirewallFacts): Plan {
       notes: portNote,
     };
   }
+  // Nothing is on (or nothing could be shown to be on): say so, instead of
+  // planning rules for a firewall that isn't enforcing them.
+  const installed = (["ufw", "firewall-cmd"] as const).filter((p) => f.has(p));
+  const offText = off.length ? `${off.join(" and ")} ${off.length > 1 ? "are" : "is"} installed but not running` : "";
+  const unknownText = unknown.length ? `couldn't tell whether ${unknown.join(" and ")} is running` : "";
+  const why = [offText, unknownText].filter(Boolean).join(", and ") || "no firewall is running";
   return {
     steps: [],
-    notes: [
-      `No ufw or firewalld here. If another firewall is on, allow UDP 1900 and TCP ${fixed ? port : "(your port)"} in it; with none, there's nothing to allow.`,
-    ],
+    notes: installed.length
+      ? [`${why}, so no rules were added. Turn on the firewall you use, then run \`castable firewall\` again.`]
+      : [`No ufw or firewalld here. If another firewall is on, allow UDP 1900 and TCP ${fixed ? port : "(your port)"} in it; with none, there's nothing to allow.`],
   };
 }
 
@@ -156,14 +197,15 @@ export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate">): Step[] 
       return [windowsElevated("Removing Castable's Windows Firewall rules (Windows asks for permission)", [REMOVE_WIN_RULES])];
     case "darwin":
       return [{ say: "Removing castable-receiver from the macOS firewall", program: "sudo", args: [SOCKETFILTERFW, "--remove", f.receiver] }];
-    case "linux":
-      if (f.has("ufw")) {
+    case "linux": {
+      const which = linuxFirewall(f).which;
+      if (which === "ufw") {
         return [
           { say: "Removing the UDP 1900 rule from ufw", program: "sudo", args: ["ufw", "delete", "allow", "1900/udp"] },
           ...(fixed ? [{ say: `Removing the TCP ${port} rule from ufw`, program: "sudo", args: ["ufw", "delete", "allow", `${port}/tcp`] }] : []),
         ];
       }
-      if (f.has("firewall-cmd")) {
+      if (which === "firewalld") {
         return [
           {
             say: "Removing Castable's rules from firewalld",
@@ -174,5 +216,6 @@ export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate">): Step[] 
         ];
       }
       return [];
+    }
   }
 }

@@ -85,14 +85,14 @@ impl Groups {
 
     /// [`Groups::sync`] against a given network list.
     ///
-    /// Tracked per interface, as the OS keeps memberships, so no outcome
-    /// depends on an error code (Windows and Linux report a repeated join
-    /// differently):
+    /// Tracked per interface, as the OS keeps memberships. A repeated join is
+    /// recognised by its `AddrInUse` error (the membership outlived the old
+    /// address); any other failure is retried on the next scan:
     /// - a new interface is joined; if that fails it is tried again next scan;
     /// - an interface whose address changed (a new DHCP lease) leaves by the
-    ///   old address and joins by the new one. Either may fail because the
-    ///   membership outlived the old address; it is in the group either way,
-    ///   so it keeps announcing, now with the new address;
+    ///   old address and joins by the new one. If the rejoin fails with
+    ///   anything but a duplicate membership, the interface is dropped, so
+    ///   the next scan retries the join instead of assuming it is joined;
     /// - the startup "any" join is left before joining real interfaces, so it
     ///   never makes the default interface's join a duplicate.
     fn sync_to(&mut self, socket: &UdpSocket, now: BTreeMap<String, Ipv4Addr>) -> bool {
@@ -115,11 +115,27 @@ impl Groups {
                 Some(old) if old == ip => {}
                 Some(old) => {
                     let _ = sock.leave_multicast_v4(&MULTICAST, &old);
-                    if let Err(e) = sock.join_multicast_v4(&MULTICAST, &ip) {
-                        tracing::debug!(%name, %ip, error = %e, "ssdp: rejoin after an address change (still a member)");
+                    let joined = match sock.join_multicast_v4(&MULTICAST, &ip) {
+                        Ok(()) => true,
+                        // The membership outlived the old address, so the
+                        // join is a duplicate: it is in the group either way.
+                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                            tracing::debug!(%name, %ip, error = %e, "ssdp: rejoin after an address change (still a member)");
+                            true
+                        }
+                        Err(e) => {
+                            tracing::debug!(%name, %ip, error = %e, "ssdp: can't rejoin after an address change; will retry");
+                            false
+                        }
+                    };
+                    if joined {
+                        tracing::info!(%name, from = %old, to = %ip, "ssdp: network address changed");
+                        self.joined.insert(name, ip);
+                    } else {
+                        // Left absent, so the next rescan retries the join
+                        // instead of seeing old == ip and doing nothing.
+                        self.joined.remove(&name);
                     }
-                    tracing::info!(%name, from = %old, to = %ip, "ssdp: network address changed");
-                    self.joined.insert(name, ip);
                     changed = true;
                 }
                 None => match sock.join_multicast_v4(&MULTICAST, &ip) {
@@ -244,8 +260,9 @@ mod tests {
         lan_networks().into_iter().next()
     }
 
-    /// A network whose address changed keeps announcing with the new one,
-    /// whatever the OS says about leaving the old address or joining again.
+    /// A network whose address changed keeps announcing with the new one when
+    /// the rejoin succeeds or the membership is already there (a duplicate
+    /// join); a real rejoin failure drops it instead (see the test below).
     #[tokio::test]
     async fn an_address_change_keeps_the_network() {
         let Some((name, ip)) = first_network() else { return }; // no network here
@@ -259,6 +276,27 @@ mod tests {
         assert!(!groups.sync_to(&socket, [(name.clone(), ip)].into()), "nothing changed the second time");
         assert!(groups.sync_to(&socket, BTreeMap::new()), "the network went");
         assert!(groups.joined.is_empty());
+    }
+
+    /// A rejoin that really fails drops the network, so the next rescan
+    /// retries the join instead of assuming it is still joined. Needs no
+    /// real network: 192.0.2.0/24 is TEST-NET-1, never assigned to an
+    /// interface, so the join fails with a real error, not a duplicate.
+    #[tokio::test]
+    async fn a_failed_rejoin_is_retried_on_the_next_scan() {
+        let socket = bind(0).unwrap();
+        let mut groups = Groups::new();
+        let name = "test0".to_string();
+        // As if the interface was joined on an old address (its lease changed).
+        groups.joined.insert(name.clone(), Ipv4Addr::new(192, 0, 2, 99));
+        let now: BTreeMap<String, Ipv4Addr> = [(name.clone(), Ipv4Addr::new(192, 0, 2, 1))].into();
+        groups.sync_to(&socket, now.clone());
+        assert!(
+            !groups.joined.contains_key(&name),
+            "a failed rejoin must leave the network unjoined, so the next scan retries"
+        );
+        groups.sync_to(&socket, now);
+        assert!(!groups.joined.contains_key(&name), "the retry must not record the network as joined either");
     }
 
     /// The startup "any" join is left first, so the real interface's join isn't a duplicate.

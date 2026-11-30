@@ -259,16 +259,22 @@ async fn run(
             },
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else {
-                    // The player went away (its window closed, or it quit): for a player
-                    // started for this cast, that is the close (its process may have
-                    // exited long ago: iina-cli does at once). A stale one is dropped by gen.
-                    if on_replace == OnReplace::Quit {
+                    // The player went away (its window closed, or it quit): that is
+                    // the close, whether the player was started for this cast or
+                    // is an embedded one shared by every cast (its process may
+                    // have exited long ago: iina-cli does at once). But not when
+                    // the controls are already closed: then we are tearing this
+                    // session down (a new load, a stop), and the EOF is ours —
+                    // `close` drops the controls first, then kills the process,
+                    // so by the time its socket ends the channel is closed.
+                    // A stale one is dropped by gen.
+                    if !controls.is_closed() {
                         handle.player_event(PlayerEvent::Closed { gen });
                     }
                     return;
                 };
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                if on_replace == OnReplace::Quit && closed_by_player(&msg) {
+                if !controls.is_closed() && closed_by_player(&msg) {
                     handle.player_event(PlayerEvent::Closed { gen });
                     continue;
                 }

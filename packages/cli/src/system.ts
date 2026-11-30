@@ -148,6 +148,32 @@ export function onPath(name: string): boolean {
     .some((dir) => endings.some((end) => existsSync(join(dir, name + end))));
 }
 
+/**
+ * Whether a Linux firewall is actually enabled, when that can be told.
+ * `ufw status` prints "Status: active" / "Status: inactive";
+ * `firewall-cmd --state` prints "running" / "not running" — and exits
+ * non-zero when not running, so spawnSync, not execFileSync. Undefined when
+ * the check can't run (no permission, no daemon to ask): the planner then
+ * falls back to what's installed instead of guessing.
+ */
+export function firewallActive(program: string): boolean | undefined {
+  if (program !== "ufw" && program !== "firewall-cmd") return undefined;
+  const [args, active, inactive]: [string[], RegExp, RegExp] =
+    program === "ufw"
+      ? [["status"], /^Status:\s*active\b/m, /^Status:\s*inactive\b/m]
+      : [["--state"], /^running$/, /^not running$/];
+  try {
+    const r = spawnSync(program, args, { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] });
+    if (r.error) return undefined;
+    const out = (r.stdout ?? "").trim();
+    if (active.test(out)) return true;
+    if (inactive.test(out)) return false;
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The package managers the wizard can run on this computer. */
 export const availableRunners = (): Runner[] => (Object.keys(RUNNERS) as Runner[]).filter(onPath);
 
@@ -408,6 +434,15 @@ export function ownedByMe(path: string): boolean {
   if (typeof process.getuid !== "function") return true;
   try {
     return lstatSync(path).uid === process.getuid();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `path` is a file, not a folder (a directory-valued $CASTABLE_CONFIG is not). */
+export function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
   } catch {
     return false;
   }

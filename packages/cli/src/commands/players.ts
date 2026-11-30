@@ -33,7 +33,12 @@ function use(bin: string, name: string): number {
     console.error(`${name} isn't installed: \`castable players install ${name}\` installs it and switches to it.`);
     return 1;
   }
-  sys.updateSettings(bin, { player: name });
+  try {
+    sys.updateSettings(bin, { player: name });
+  } catch (e) {
+    console.error(`Couldn't switch to ${name} (${e instanceof Error ? e.message : e}).`);
+    return 1;
+  }
   console.log(`Using ${name}. A running \`castable start\` picks it up when restarted (s, then save).`);
   return 0;
 }
@@ -60,7 +65,14 @@ async function install(bin: string, name: string): Promise<number> {
         console.error(failed);
         return 1;
       }
-      sys.recordInstalled(bin, name, plan.command);
+      try {
+        sys.recordInstalled(bin, name, plan.command);
+      } catch (e) {
+        console.error(
+          `${name} is installed, but Castable couldn't record it (${e instanceof Error ? e.message : e}), so \`castable players -D\` won't know to take it back.`,
+        );
+        return 1;
+      }
       return use(bin, name);
     }
   }
@@ -78,12 +90,43 @@ export async function removeInstalled(bin: string, removals: readonly PlayerRemo
   } catch {
     players = null;
   }
+  /**
+   * A removed player that was in use is replaced by the best one left. A
+   * receiver or settings failure is a problem, not a throw, so the rest of
+   * the removals (and a reset built on them) still run.
+   */
+  const switchAway = (name: string): void => {
+    let inUse: boolean;
+    try {
+      inUse = current(bin) === name;
+    } catch (e) {
+      problems.push(`${name}: couldn't check which player is in use (${e instanceof Error ? e.message : e}), so the setting was left alone`);
+      return;
+    }
+    if (!inUse) return;
+    try {
+      const next = fallbackPlayer(sys.listPlayers(bin), name);
+      sys.updateSettings(bin, { player: next });
+      console.log(`  ${name} was in use: switched to ${next}.`);
+    } catch (e) {
+      problems.push(`${name}: was in use, but switching away failed (${e instanceof Error ? e.message : e})`);
+    }
+  };
+  /** Forgets the ledger entry; a write failure is a problem, not a throw. */
+  const forget = (name: string): void => {
+    try {
+      sys.forgetInstalled(bin, name);
+    } catch (e) {
+      problems.push(`${name}: couldn't forget it (${e instanceof Error ? e.message : e})`);
+    }
+  };
   for (const r of removals) {
     const { name, command } = r;
     const step = removalStep(r, players);
     if (step === "forget") {
       console.log(`  ${name} is already gone: forgetting it.`);
-      sys.forgetInstalled(bin, name);
+      forget(name);
+      switchAway(name);
       continue;
     }
     if (step === "by-hand" || !command) {
@@ -95,12 +138,8 @@ export async function removeInstalled(bin: string, removals: readonly PlayerRemo
       problems.push(failed);
       continue;
     }
-    sys.forgetInstalled(bin, name);
-    if (current(bin) === name) {
-      const next = fallbackPlayer(sys.listPlayers(bin), name);
-      sys.updateSettings(bin, { player: next });
-      console.log(`  ${name} was in use: switched to ${next}.`);
-    }
+    forget(name);
+    switchAway(name);
   }
   return problems;
 }
