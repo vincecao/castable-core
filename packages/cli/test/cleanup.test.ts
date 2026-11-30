@@ -194,5 +194,7 @@ test("reset keeps firewall records for a later uninstall", () => {
 
 
 test("a known empty record never falls back to deleting unowned rules", () => {
-  assert.deepEqual(uninstallPlan(facts({ has: () => true, recorded: [] })).firewall, []);
+  const plan = uninstallPlan(facts({ has: () => true, recorded: [] }));
+  assert.deepEqual(plan.firewall, []);
+  assert.match(plan.notes.join(" "), /Rules from older Castable releases may still need manual removal/);
 });

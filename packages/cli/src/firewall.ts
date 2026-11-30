@@ -31,6 +31,7 @@ export interface LinuxFirewallRule {
 
 export const FIREWALL_RULES_DIR = "firewall-rules";
 export const LEGACY_FIREWALL_NOTE = "No saved firewall rule record. Rules added on a previous backend or port may still need manual removal.";
+export const TRACKED_FIREWALL_NOTE = "Cleanup covers recorded rules. Rules from older Castable releases may still need manual removal.";
 export const validFirewallZone = (zone: string) => /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(zone);
 export const ruleKey = ({ backend, port, zone }: LinuxFirewallRule) => `${backend}-${port}${zone ? `-${zone}` : ""}`;
 

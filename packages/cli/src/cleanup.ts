@@ -6,7 +6,7 @@
 //   uninstall = firewall -D + reset + the programs and their release folder
 
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
-import { FIREWALL_RULES_DIR, LEGACY_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "./firewall.ts";
+import { FIREWALL_RULES_DIR, LEGACY_FIREWALL_NOTE, TRACKED_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "./firewall.ts";
 import type { Os } from "./help.ts";
 import { removalsOf, type Installed, type PlayerRemoval } from "./players.ts";
 
@@ -135,7 +135,7 @@ export function uninstallPlan(f: UninstallFacts): UninstallPlan {
   if (f.os === "linux" && firewall.length) {
     notes.push("The firewall rules are by port: if another app needs UDP 1900 (another DLNA or UPnP app), allow it again.");
   }
-  if (f.os === "linux" && !f.recorded) notes.push(LEGACY_FIREWALL_NOTE);
+  if (f.os === "linux") notes.push(f.recorded ? TRACKED_FIREWALL_NOTE : LEGACY_FIREWALL_NOTE);
   if (f.os === "win32") notes.push("Networks you set to Private stay Private (Settings › Network & internet).");
   if (f.os === "darwin") notes.push("Your terminal keeps its Local Network permission (System Settings › Privacy & Security › Local Network).");
   notes.push("The downloaded archive stays: delete it as you would any download.");

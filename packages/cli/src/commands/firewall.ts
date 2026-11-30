@@ -1,7 +1,7 @@
 // castable firewall [--private]: let phones through this computer's firewall.
 // castable firewall -D: take those rules out again (uninstall runs this too).
 
-import { firewallPlan, LEGACY_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "../firewall.ts";
+import { firewallPlan, LEGACY_FIREWALL_NOTE, TRACKED_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "../firewall.ts";
 import { publicNetworks, thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
 import { askYes, confirm, lower, receiver, report, runStep, type Run } from "./io.ts";
@@ -93,9 +93,9 @@ async function allow(bin: string, makePrivate: boolean): Promise<number> {
 async function remove(bin: string, yes: boolean): Promise<number> {
   const recorded = os === "linux" ? sys.readFirewallRules(bin) : undefined;
   const steps = undoFirewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, ...(recorded ? { recorded } : {}) });
-  if (os === "linux" && !recorded) console.log(`  note: ${LEGACY_FIREWALL_NOTE}`);
+  if (os === "linux") console.log(`  note: ${recorded ? TRACKED_FIREWALL_NOTE : LEGACY_FIREWALL_NOTE}`);
   if (!steps.length) {
-    console.log("No firewall rules to remove here.");
+    console.log(recorded ? "No recorded firewall rules to remove." : "No firewall removal commands found.");
     return 0;
   }
   console.log("castable firewall -D will:");
