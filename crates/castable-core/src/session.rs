@@ -497,7 +497,7 @@ impl Session {
     }
 
     pub fn handle(&mut self, input: Input) -> Result<Outcome, UpnpError> {
-        let before = (self.transport_state(), self.cast().map(|c| c.gen));
+        let before = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
         let (phase, result) = match input {
             Input::Sender(cmd) => phase.on_sender(cmd, &mut self.last_gen),
@@ -513,7 +513,7 @@ impl Session {
         // A refusal hands the phase back unchanged, so there is nothing to restore.
         self.phase = phase;
         let commands = result?;
-        let after = (self.transport_state(), self.cast().map(|c| c.gen));
+        let after = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         Ok(Outcome { commands, changed: before != after })
     }
 }

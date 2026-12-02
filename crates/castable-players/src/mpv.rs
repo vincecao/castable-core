@@ -433,8 +433,12 @@ fn tracks(list: &[serde_json::Value]) -> Vec<MediaTrack> {
         .collect()
 }
 
+/// Whether the loaded file supports an absolute seek, from mpv's `seekable` and `partially-seekable`.
 #[derive(Default)]
 struct Seekability {
+    /// A shared mpv replays the previous file's values when we start observing, so
+    /// only property changes after this file's `file-loaded` describe this cast.
+    loaded: bool,
     seekable: Option<bool>,
     cache_only: Option<bool>,
     reported: Option<bool>,
@@ -442,8 +446,17 @@ struct Seekability {
 
 impl Seekability {
     fn observe(&mut self, msg: &serde_json::Value) -> Option<bool> {
-        if msg["event"] != "property-change" {
-            return None;
+        match msg["event"].as_str()? {
+            "file-loaded" => {
+                *self = Self { loaded: true, ..Self::default() };
+                return None;
+            }
+            "end-file" => {
+                *self = Self::default();
+                return None;
+            }
+            "property-change" if self.loaded => {}
+            _ => return None,
         }
         match msg["name"].as_str()? {
             "seekable" => self.seekable = msg["data"].as_bool(),
@@ -576,11 +589,18 @@ mod tests {
     #[test]
     fn a_cache_only_stream_is_not_fully_seekable() {
         let mut seeking = Seekability::default();
-        let mut update = |name, data| seeking.observe(&json!({"event":"property-change","name":name,"data":data}));
-        assert_eq!(update("seekable", false), Some(false));
-        assert_eq!(update("partially-seekable", true), None);
-        assert_eq!(update("seekable", true), None);
-        assert_eq!(update("partially-seekable", false), Some(true));
+        let mut feed = |msg: serde_json::Value| seeking.observe(&msg);
+        let change = |name, data| json!({"event":"property-change","name":name,"data":data});
+        // The previous cast's values, replayed when a shared mpv is observed again.
+        assert_eq!(feed(change("seekable", false)), None);
+        assert_eq!(feed(json!({"event":"file-loaded"})), None);
+        assert_eq!(feed(change("seekable", false)), Some(false));
+        assert_eq!(feed(change("partially-seekable", true)), None);
+        assert_eq!(feed(change("seekable", true)), None);
+        assert_eq!(feed(change("partially-seekable", false)), Some(true));
+        // The next file starts clean: a stale `false` from before its load is ignored.
+        assert_eq!(feed(json!({"event":"end-file","reason":"stop"})), None);
+        assert_eq!(feed(change("seekable", false)), None);
     }
 
     #[test]

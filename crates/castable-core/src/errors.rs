@@ -121,7 +121,7 @@ codes! {
     InvalidArgs = 602, Control, "invalid_args", "the phone sent a command with missing or bad values";
     ActionFailed = 603, Control, "action_failed", "the command failed";
     NotNow = 604, Control, "not_now", "that command doesn't apply right now (nothing is loaded, say)";
-    SeekNotSupported = 605, Control, "seek_not_supported", "this video can't be seeked (a live stream)";
+    SeekNotSupported = 605, Control, "seek_not_supported", "this video can't be seeked (a live stream, or a sequential stream with no full timeline)";
     SeekOutOfRange = 606, Control, "seek_out_of_range", "the seek goes past the end of the video";
     MimeNotAccepted = 607, Control, "mime_not_accepted", "the receiver doesn't accept this kind of media";
     InvalidInstance = 608, Control, "invalid_instance", "the phone addressed a player this receiver doesn't have";
