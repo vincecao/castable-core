@@ -38,7 +38,9 @@ impl FakePlayer {
                 self.playing = false;
                 self.loading = None;
             }
-            PlayerCommand::Seek { .. } => assert!(self.shown.is_some(), "Seek sent with nothing loaded"),
+            PlayerCommand::Seek { .. } | PlayerCommand::SeekBuffered { .. } => {
+                assert!(self.shown.is_some(), "Seek sent with nothing loaded")
+            }
             // Not part of the transport model.
             PlayerCommand::SetVolume { .. }
             | PlayerCommand::SetMuted { .. }

@@ -122,6 +122,8 @@ impl Actor {
                         duration_s = duration.map(|d| d.as_secs_f64()),
                         "player event"
                     );
+                } else if let PlayerEvent::BufferedSeekRanges { ranges, .. } = &event {
+                    tracing::trace!(event = kind, gen, count = ranges.len(), "player event");
                 } else if let PlayerEvent::Info { info, .. } = &event {
                     log_info(gen, info);
                 } else if let PlayerEvent::LoadFailed { error, .. } = &event {
@@ -334,6 +336,15 @@ fn log_command(c: &PlayerCommand) {
             "player command"
         ),
         PlayerCommand::Seek { to } => tracing::info!(command = "seek", to_s = to.as_secs_f64(), "player command"),
+        PlayerCommand::SeekBuffered { id, from, to } => {
+            tracing::info!(
+                command = "seek_buffered",
+                id,
+                from_s = from.as_secs_f64(),
+                to_s = to.as_secs_f64(),
+                "player command"
+            )
+        }
         PlayerCommand::Play => tracing::info!(command = "play", "player command"),
         PlayerCommand::Pause => tracing::info!(command = "pause", "player command"),
         PlayerCommand::Stop => tracing::info!(command = "stop", "player command"),

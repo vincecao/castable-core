@@ -28,7 +28,7 @@ pub use media_info::{AudioInfo, MediaInfo, VideoInfo};
 pub use renderer::{Action, ReceiverView, Renderer, Reply};
 pub use service::Service;
 pub use session::{
-    AfterLoad, Cast, Gen, Input, Outcome, Phase, PhaseView, Playback, PlayerCommand, PlayerEvent, ScreenAction,
-    ScreenCommand, SenderCommand, Session, TransportState, Unloaded, View,
+    AfterLoad, BufferedRange, Cast, Gen, Input, Outcome, Phase, PhaseView, Playback, PlayerCommand, PlayerEvent,
+    ScreenAction, ScreenCommand, SenderCommand, Session, TransportState, Unloaded, View,
 };
 pub use tracks::{MediaTrack, TrackKind};

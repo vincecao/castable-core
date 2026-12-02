@@ -27,6 +27,21 @@ use std::time::Duration;
 #[serde(transparent)]
 pub struct Gen(pub u64);
 
+/// The player can seek within this region without a full media timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferedRange {
+    #[serde(rename = "startSecs", with = "crate::time::secs")]
+    pub start: Duration,
+    #[serde(rename = "endSecs", with = "crate::time::secs")]
+    pub end: Duration,
+}
+
+impl BufferedRange {
+    pub fn contains(&self, position: Duration) -> bool {
+        self.start <= position && position <= self.end
+    }
+}
+
 /// The media currently cast to the receiver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cast {
@@ -35,6 +50,10 @@ pub struct Cast {
     pub position: Duration,
     pub duration: Option<Duration>,
     unseekable: bool,
+    buffered_seek_ranges: Vec<BufferedRange>,
+    /// The id of the buffered seek the player is still confirming.
+    buffered_seek_pending: Option<u64>,
+    buffered_seek_serial: u64,
     /// What the player reported about the media (resolution, codecs, ...).
     pub info: MediaInfo,
     /// Playback speed (1.0 is normal).
@@ -47,6 +66,14 @@ impl Cast {
     /// A cache-only seek is not an absolute seek over the entire cast.
     pub fn can_seek(&self) -> bool {
         !self.unseekable && !self.media.is_live()
+    }
+
+    fn buffered_ranges(&self) -> &[BufferedRange] {
+        if self.unseekable && !self.media.is_live() {
+            &self.buffered_seek_ranges
+        } else {
+            &[]
+        }
     }
 }
 
@@ -131,6 +158,10 @@ pub enum PhaseView<'a> {
         duration_secs: Option<f64>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         unseekable: bool,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        buffered_seek_ranges: &'a [BufferedRange],
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        buffered_seek_pending: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         info: Option<&'a MediaInfo>,
         /// A short quality badge from `info`: "1080p · HDR10".
@@ -222,6 +253,21 @@ pub enum PlayerEvent {
         gen: Gen,
         seekable: bool,
     },
+    BufferedSeekRanges {
+        gen: Gen,
+        ranges: Vec<BufferedRange>,
+    },
+    BufferedSeekFinished {
+        gen: Gen,
+        id: u64,
+        #[serde(
+            rename = "positionSecs",
+            default,
+            with = "crate::time::opt_secs",
+            skip_serializing_if = "Option::is_none"
+        )]
+        position: Option<Duration>,
+    },
     Ended {
         gen: Gen,
     },
@@ -251,6 +297,8 @@ impl PlayerEvent {
             PlayerEvent::LoadFailed { .. } => "load_failed",
             PlayerEvent::Progress { .. } => "progress",
             PlayerEvent::Seekability { .. } => "seekability",
+            PlayerEvent::BufferedSeekRanges { .. } => "buffered_seek_ranges",
+            PlayerEvent::BufferedSeekFinished { .. } => "buffered_seek_finished",
             PlayerEvent::Ended { .. } => "ended",
             PlayerEvent::Closed { .. } => "closed",
             PlayerEvent::Info { .. } => "info",
@@ -264,6 +312,8 @@ impl PlayerEvent {
             | PlayerEvent::LoadFailed { gen, .. }
             | PlayerEvent::Progress { gen, .. }
             | PlayerEvent::Seekability { gen, .. }
+            | PlayerEvent::BufferedSeekRanges { gen, .. }
+            | PlayerEvent::BufferedSeekFinished { gen, .. }
             | PlayerEvent::Ended { gen }
             | PlayerEvent::Closed { gen }
             | PlayerEvent::Info { gen, .. }
@@ -296,6 +346,12 @@ pub enum ScreenAction {
     Pause,
     Stop,
     Seek {
+        #[serde(rename = "toSecs", with = "crate::time::secs")]
+        to: Duration,
+    },
+    SeekBuffered {
+        #[serde(rename = "fromSecs", with = "crate::time::secs")]
+        from: Duration,
         #[serde(rename = "toSecs", with = "crate::time::secs")]
         to: Duration,
     },
@@ -345,6 +401,7 @@ impl ScreenAction {
             ScreenAction::Pause => "pause",
             ScreenAction::Stop => "stop",
             ScreenAction::Seek { .. } => "seek",
+            ScreenAction::SeekBuffered { .. } => "seek_buffered",
             ScreenAction::Close => "close",
             ScreenAction::SetVolume { .. } => "volume",
             ScreenAction::SetMuted { .. } => "mute",
@@ -386,6 +443,13 @@ pub enum PlayerCommand {
     Pause,
     Stop,
     Seek {
+        #[serde(rename = "toSecs", with = "crate::time::secs")]
+        to: Duration,
+    },
+    SeekBuffered {
+        id: u64,
+        #[serde(rename = "fromSecs", with = "crate::time::secs")]
+        from: Duration,
         #[serde(rename = "toSecs", with = "crate::time::secs")]
         to: Duration,
     },
@@ -466,6 +530,8 @@ impl Session {
                 position_secs: cast.position.as_secs_f64(),
                 duration_secs: cast.duration.map(|d| d.as_secs_f64()),
                 unseekable: cast.unseekable,
+                buffered_seek_ranges: cast.buffered_ranges(),
+                buffered_seek_pending: cast.buffered_seek_pending.is_some(),
                 info: Some(&cast.info).filter(|i| !i.is_empty()),
                 quality_label: cast.info.short_label(),
                 rate: cast.rate,
@@ -531,6 +597,9 @@ impl Phase {
             position: Duration::ZERO,
             duration: None,
             unseekable: false,
+            buffered_seek_ranges: Vec::new(),
+            buffered_seek_pending: None,
+            buffered_seek_serial: 0,
             info: MediaInfo::default(),
             rate: 1.0,
             tracks: Vec::new(),
@@ -598,6 +667,7 @@ impl Phase {
             }
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
                 cast.position = Duration::ZERO;
+                cast.buffered_seek_pending = None;
                 let commands = if playback == Playback::Stopped { vec![] } else { vec![P::Stop] };
                 ok((Phase::Loaded { cast, playback: Playback::Stopped }, commands))
             }
@@ -639,6 +709,25 @@ impl Phase {
             (phase, A::Play | A::Pause | A::Stop | A::Seek { .. }) => {
                 unreachable!("handled as a phone's command: {phase:?}")
             }
+            (
+                Phase::Loaded { mut cast, playback: playback @ (Playback::Playing | Playback::Paused) },
+                A::SeekBuffered { from, to },
+            ) => {
+                let commands = if cast.buffered_seek_pending.is_none()
+                    && cast.position == from
+                    && from != to
+                    && cast.buffered_ranges().iter().any(|range| range.contains(from) && range.contains(to))
+                {
+                    cast.buffered_seek_serial += 1;
+                    let id = cast.buffered_seek_serial;
+                    cast.buffered_seek_pending = Some(id);
+                    vec![PlayerCommand::SeekBuffered { id, from, to }]
+                } else {
+                    vec![]
+                };
+                (Phase::Loaded { cast, playback }, Ok(commands))
+            }
+            (phase, A::SeekBuffered { .. }) => (phase, Ok(vec![])),
             // Back to waiting: whatever was loaded or loading is stopped.
             (Phase::Idle, A::Close) => (Phase::Idle, Ok(vec![])),
             (Phase::Unloaded { .. }, A::Close) => (Phase::Idle, Ok(vec![])),
@@ -713,13 +802,33 @@ impl Phase {
                 cast.unseekable = !seekable;
                 if !seekable {
                     cast.duration = None;
+                } else {
+                    cast.buffered_seek_ranges.clear();
+                    cast.buffered_seek_pending = None;
                 }
                 (phase, vec![])
+            }
+            (Phase::Loaded { mut cast, playback }, PlayerEvent::BufferedSeekRanges { ranges, .. }) => {
+                if cast.unseekable && !cast.media.is_live() {
+                    cast.buffered_seek_ranges = ranges;
+                }
+                (Phase::Loaded { cast, playback }, vec![])
+            }
+            (Phase::Loaded { mut cast, playback }, PlayerEvent::BufferedSeekFinished { id, position, .. }) => {
+                // A completion from before a Stop belongs to a seek already abandoned.
+                if cast.buffered_seek_pending == Some(id) {
+                    cast.buffered_seek_pending = None;
+                    if let Some(position) = position {
+                        cast.position = position;
+                    }
+                }
+                (Phase::Loaded { cast, playback }, vec![])
             }
             // Stop too: a Play sent just before the end can reach the player
             // after it, and a browser restarts an ended video on play().
             (Phase::Loaded { mut cast, playback: Playback::Playing }, PlayerEvent::Ended { .. }) => {
                 cast.position = Duration::ZERO;
+                cast.buffered_seek_pending = None;
                 (Phase::Loaded { cast, playback: Playback::Stopped }, vec![PlayerCommand::Stop])
             }
             // Facts about the media: kept with the cast, no state change.
