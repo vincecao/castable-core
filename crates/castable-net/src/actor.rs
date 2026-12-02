@@ -122,6 +122,8 @@ impl Actor {
                         duration_s = duration.map(|d| d.as_secs_f64()),
                         "player event"
                     );
+                } else if let PlayerEvent::BufferedSeekRanges { ranges, .. } = &event {
+                    tracing::trace!(event = kind, gen, count = ranges.len(), "player event");
                 } else if let PlayerEvent::Info { info, .. } = &event {
                     log_info(gen, info);
                 } else if let PlayerEvent::LoadFailed { error, .. } = &event {

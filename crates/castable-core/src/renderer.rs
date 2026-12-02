@@ -593,6 +593,25 @@ mod tests {
         r.on_player(PlayerEvent::Seekability { gen, seekable: true });
         r.on_player(PlayerEvent::Progress { gen, position: seconds(21), duration: Some(seconds(80)) });
         assert_eq!(r.act(Action::Seek(seconds(10))).unwrap().commands, [PlayerCommand::Seek { to: seconds(10) }]);
+
+        r.on_player(PlayerEvent::Seekability { gen, seekable: false });
+        let ranges = vec![
+            crate::BufferedRange { start: seconds(10), end: seconds(30) },
+            crate::BufferedRange { start: seconds(40), end: seconds(50) },
+        ];
+        r.on_player(PlayerEvent::BufferedSeekRanges { gen, ranges });
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["bufferedSeekRanges"][0], serde_json::json!({"startSecs":10.0,"endSecs":30.0}));
+        assert!(view.get("durationSecs").is_none());
+        assert!(!r.available_actions().contains("Seek"));
+        let seek = |gen, to| ScreenCommand { gen, command: ScreenAction::Seek { to: seconds(to) } };
+        assert_eq!(r.on_screen(seek(gen, 15)).unwrap().commands, [PlayerCommand::Seek { to: seconds(15) }]);
+        assert_eq!(r.on_screen(seek(gen, 25)).unwrap().commands, [PlayerCommand::Seek { to: seconds(25) }]);
+        assert_eq!(r.on_screen(seek(gen, 45)).unwrap_err(), UpnpError::SeekModeNotSupported);
+        assert_eq!(r.act(Action::Seek(seconds(25))).unwrap_err(), UpnpError::SeekModeNotSupported);
+        assert!(r.on_screen(seek(Gen(2), 25)).unwrap().commands.is_empty());
+        r.on_player(PlayerEvent::BufferedSeekRanges { gen, ranges: vec![] });
+        assert_eq!(r.on_screen(seek(gen, 25)).unwrap_err(), UpnpError::SeekModeNotSupported);
     }
 
     #[test]

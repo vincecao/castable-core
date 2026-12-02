@@ -7,7 +7,8 @@
 
 use crate::diagnose::{classify, tidy, Tail};
 use castable_net::{
-    CastError, ErrorCode, Gen, Handle, MediaDescriptor, MediaInfo, MediaTrack, PlayerCommand, PlayerEvent, TrackKind,
+    BufferedRange, CastError, ErrorCode, Gen, Handle, MediaDescriptor, MediaInfo, MediaTrack, PlayerCommand, PlayerEvent,
+    TrackKind,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -238,8 +239,17 @@ async fn run(
     let mut info_due: Option<tokio::time::Instant> = None;
     let (mut loaded, mut duration, mut last_progress) = (false, None, Instant::now());
     let mut seeking = Seekability::default();
+    let mut buffered = Vec::new();
+    let mut cache_tick = tokio::time::interval(Duration::from_secs(1));
+    cache_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cache_pending = false;
+    // Only a demuxer that reports seekable=false guarantees a cache-only seek on a miss.
     loop {
         tokio::select! {
+            _ = cache_tick.tick(), if on_replace == OnReplace::KeepRunning && seeking.seekable == Some(false) && !cache_pending => {
+                cache_pending = true;
+                let _ = write.write_all(b"{\"command\":[\"get_property\",\"demuxer-cache-state\"],\"request_id\":20}\n").await;
+            }
             () = async { tokio::time::sleep_until(info_due.unwrap_or_else(tokio::time::Instant::now)).await }, if info_due.is_some() => {
                 info_due = None;
                 if let Some(report) = info.take_notable() {
@@ -280,6 +290,21 @@ async fn run(
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
                 if let Some(seekable) = seeking.observe(&msg) {
                     handle.player_event(PlayerEvent::Seekability { gen, seekable });
+                }
+                if msg["request_id"] == 20 {
+                    cache_pending = false;
+                    if seeking.seekable == Some(false) {
+                        let ranges = buffered_ranges(&msg["data"]["seekable-ranges"]);
+                        if ranges != buffered {
+                            buffered.clone_from(&ranges);
+                            handle.player_event(PlayerEvent::BufferedSeekRanges { gen, ranges });
+                        }
+                    }
+                    continue;
+                }
+                if seeking.seekable != Some(false) && !buffered.is_empty() {
+                    buffered.clear();
+                    handle.player_event(PlayerEvent::BufferedSeekRanges { gen, ranges: Vec::new() });
                 }
                 if info.observe(&msg) {
                     info_due = Some(tokio::time::Instant::now() + INFO_SETTLE);
@@ -473,6 +498,19 @@ impl Seekability {
     }
 }
 
+fn buffered_ranges(value: &serde_json::Value) -> Vec<BufferedRange> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|range| {
+            let start = Duration::try_from_secs_f64(range["start"].as_f64()?).ok()?;
+            let end = Duration::try_from_secs_f64(range["end"].as_f64()?).ok()?;
+            (start < end).then_some(BufferedRange { start, end })
+        })
+        .collect()
+}
+
 /// Turns one mpv message into an event, if it is one.
 fn read_event(
     gen: Gen,
@@ -601,6 +639,21 @@ mod tests {
         // The next file starts clean: a stale `false` from before its load is ignored.
         assert_eq!(feed(json!({"event":"end-file","reason":"stop"})), None);
         assert_eq!(feed(change("seekable", false)), None);
+    }
+
+    #[test]
+    fn buffered_ranges_keep_separate_valid_intervals() {
+        let ranges = buffered_ranges(&json!([
+            {"start": 0.25, "end": 2.5},
+            {"start": 10, "end": 11},
+            {"start": -1, "end": 1},
+            {"start": 3, "end": 2},
+            {"start": 5}
+        ]));
+        assert_eq!(ranges, [
+            BufferedRange { start: Duration::from_millis(250), end: Duration::from_millis(2500) },
+            BufferedRange { start: Duration::from_secs(10), end: Duration::from_secs(11) },
+        ]);
     }
 
     #[test]

@@ -87,6 +87,8 @@ export type ReceiverView = {
       durationSecs?: number;
       /** True for a sequential stream or one the player can seek only within its cache. */
       unseekable?: boolean;
+      /** Local buffered seeks only; does not imply a full timeline. */
+      bufferedSeekRanges?: BufferedRange[];
       /** What the player reported: resolution, codecs, bitrates. */
       info?: MediaInfo;
       /** A short badge from `info`: "1080p", "4K · HDR10"; a picture of no standard size shows its size, "2592×1080". */
@@ -98,6 +100,8 @@ export type ReceiverView = {
     }
   | { phase: "unloaded"; gen: Gen; title: string; media: MediaDescriptor; error?: CastError }
 );
+
+export type BufferedRange = { startSecs: number; endSecs: number };
 
 /** Identifies one load; events from an older load are ignored by the core. */
 export type Gen = number;
@@ -121,6 +125,7 @@ export type PlayerEvent =
   | { type: "loadFailed"; gen: Gen; error: ErrorReport }
   | { type: "progress"; gen: Gen; positionSecs: number; durationSecs?: number }
   | { type: "seekability"; gen: Gen; seekable: boolean }
+  | { type: "bufferedSeekRanges"; gen: Gen; ranges: BufferedRange[] }
   | { type: "ended"; gen: Gen }
   /** The player went away (its process exited, its window was closed): nothing is loaded. */
   | { type: "closed"; gen: Gen }

@@ -27,6 +27,21 @@ use std::time::Duration;
 #[serde(transparent)]
 pub struct Gen(pub u64);
 
+/// The player can seek within this region without a full media timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferedRange {
+    #[serde(rename = "startSecs", with = "crate::time::secs")]
+    pub start: Duration,
+    #[serde(rename = "endSecs", with = "crate::time::secs")]
+    pub end: Duration,
+}
+
+impl BufferedRange {
+    pub fn contains(&self, position: Duration) -> bool {
+        self.start <= position && position <= self.end
+    }
+}
+
 /// The media currently cast to the receiver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cast {
@@ -35,6 +50,7 @@ pub struct Cast {
     pub position: Duration,
     pub duration: Option<Duration>,
     unseekable: bool,
+    buffered_seek_ranges: Vec<BufferedRange>,
     /// What the player reported about the media (resolution, codecs, ...).
     pub info: MediaInfo,
     /// Playback speed (1.0 is normal).
@@ -47,6 +63,14 @@ impl Cast {
     /// A cache-only seek is not an absolute seek over the entire cast.
     pub fn can_seek(&self) -> bool {
         !self.unseekable && !self.media.is_live()
+    }
+
+    fn buffered_ranges(&self) -> &[BufferedRange] {
+        if self.unseekable && !self.media.is_live() {
+            &self.buffered_seek_ranges
+        } else {
+            &[]
+        }
     }
 }
 
@@ -131,6 +155,8 @@ pub enum PhaseView<'a> {
         duration_secs: Option<f64>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         unseekable: bool,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        buffered_seek_ranges: &'a [BufferedRange],
         #[serde(skip_serializing_if = "Option::is_none")]
         info: Option<&'a MediaInfo>,
         /// A short quality badge from `info`: "1080p · HDR10".
@@ -222,6 +248,10 @@ pub enum PlayerEvent {
         gen: Gen,
         seekable: bool,
     },
+    BufferedSeekRanges {
+        gen: Gen,
+        ranges: Vec<BufferedRange>,
+    },
     Ended {
         gen: Gen,
     },
@@ -251,6 +281,7 @@ impl PlayerEvent {
             PlayerEvent::LoadFailed { .. } => "load_failed",
             PlayerEvent::Progress { .. } => "progress",
             PlayerEvent::Seekability { .. } => "seekability",
+            PlayerEvent::BufferedSeekRanges { .. } => "buffered_seek_ranges",
             PlayerEvent::Ended { .. } => "ended",
             PlayerEvent::Closed { .. } => "closed",
             PlayerEvent::Info { .. } => "info",
@@ -264,6 +295,7 @@ impl PlayerEvent {
             | PlayerEvent::LoadFailed { gen, .. }
             | PlayerEvent::Progress { gen, .. }
             | PlayerEvent::Seekability { gen, .. }
+            | PlayerEvent::BufferedSeekRanges { gen, .. }
             | PlayerEvent::Ended { gen }
             | PlayerEvent::Closed { gen }
             | PlayerEvent::Info { gen, .. }
@@ -466,6 +498,7 @@ impl Session {
                 position_secs: cast.position.as_secs_f64(),
                 duration_secs: cast.duration.map(|d| d.as_secs_f64()),
                 unseekable: cast.unseekable,
+                buffered_seek_ranges: cast.buffered_ranges(),
                 info: Some(&cast.info).filter(|i| !i.is_empty()),
                 quality_label: cast.info.short_label(),
                 rate: cast.rate,
@@ -531,6 +564,7 @@ impl Phase {
             position: Duration::ZERO,
             duration: None,
             unseekable: false,
+            buffered_seek_ranges: Vec::new(),
             info: MediaInfo::default(),
             rate: 1.0,
             tracks: Vec::new(),
@@ -632,6 +666,12 @@ impl Phase {
     /// the renderer and the receiver handle them before they get here.
     fn on_screen(self, action: ScreenAction, last_gen: &mut u64) -> (Phase, Result<Vec<PlayerCommand>, UpnpError>) {
         use ScreenAction as A;
+        if let (Phase::Loaded { cast, playback: Playback::Playing | Playback::Paused }, A::Seek { to }) = (&self, &action) {
+            if cast.buffered_ranges().iter().any(|range| range.contains(cast.position) && range.contains(*to)) {
+                // Only the player can confirm where a buffered seek actually lands.
+                return (self, Ok(vec![PlayerCommand::Seek { to: *to }]));
+            }
+        }
         if let Some(cmd) = action.as_sender() {
             return self.on_sender(cmd, last_gen);
         }
@@ -713,8 +753,16 @@ impl Phase {
                 cast.unseekable = !seekable;
                 if !seekable {
                     cast.duration = None;
+                } else {
+                    cast.buffered_seek_ranges.clear();
                 }
                 (phase, vec![])
+            }
+            (Phase::Loaded { mut cast, playback }, PlayerEvent::BufferedSeekRanges { ranges, .. }) => {
+                if cast.unseekable && !cast.media.is_live() {
+                    cast.buffered_seek_ranges = ranges;
+                }
+                (Phase::Loaded { cast, playback }, vec![])
             }
             // Stop too: a Play sent just before the end can reach the player
             // after it, and a browser restarts an ended video on play().
