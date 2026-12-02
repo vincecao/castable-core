@@ -24,7 +24,8 @@ mod ssdp;
 pub use castable_core::device::{NameError, MAX_NAME_CHARS};
 pub use castable_core::{
     AudioInfo, BufferedRange, CastError, DeviceInfo, ErrorCategory, ErrorCode, Gen, MediaDescriptor, MediaInfo,
-    MediaTrack, PlayerCommand, PlayerEvent, PlayerKey, ScreenAction, ScreenCommand, SenderCommand, TrackKind, VideoInfo,
+    MediaTrack, PlayerCommand, PlayerEvent, PlayerKey, ScreenAction, ScreenCommand, SenderCommand, TrackKind,
+    VideoInfo,
 };
 pub use player::{run, Control, Player};
 

@@ -666,7 +666,9 @@ impl Phase {
     /// the renderer and the receiver handle them before they get here.
     fn on_screen(self, action: ScreenAction, last_gen: &mut u64) -> (Phase, Result<Vec<PlayerCommand>, UpnpError>) {
         use ScreenAction as A;
-        if let (Phase::Loaded { cast, playback: Playback::Playing | Playback::Paused }, A::Seek { to }) = (&self, &action) {
+        if let (Phase::Loaded { cast, playback: Playback::Playing | Playback::Paused }, A::Seek { to }) =
+            (&self, &action)
+        {
             if cast.buffered_ranges().iter().any(|range| range.contains(cast.position) && range.contains(*to)) {
                 // Only the player can confirm where a buffered seek actually lands.
                 return (self, Ok(vec![PlayerCommand::Seek { to: *to }]));

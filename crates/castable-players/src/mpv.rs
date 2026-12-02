@@ -7,12 +7,13 @@
 
 use crate::diagnose::{classify, tidy, Tail};
 use castable_net::{
-    BufferedRange, CastError, ErrorCode, Gen, Handle, MediaDescriptor, MediaInfo, MediaTrack, PlayerCommand, PlayerEvent,
-    TrackKind,
+    BufferedRange, CastError, ErrorCode, Gen, Handle, MediaDescriptor, MediaInfo, MediaTrack, PlayerCommand,
+    PlayerEvent, TrackKind,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
+const SEEK_POSITION_RESPONSE: i64 = 21;
 
 /// The IPC messages for one control.
 pub fn encode(ctl: &PlayerCommand) -> Vec<String> {
@@ -306,6 +307,16 @@ async fn run(
                     buffered.clear();
                     handle.player_event(PlayerEvent::BufferedSeekRanges { gen, ranges: Vec::new() });
                 }
+                if on_replace == OnReplace::KeepRunning && seeking.seekable == Some(false)
+                    && msg["event"] == "playback-restart"
+                {
+                    // A paused seek may not produce another time-pos notification after the throttle.
+                    let request = format!("{{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":{SEEK_POSITION_RESPONSE}}}\n");
+                    let _ = write.write_all(request.as_bytes()).await;
+                }
+                if msg["request_id"] == SEEK_POSITION_RESPONSE && seeking.seekable != Some(false) {
+                    continue;
+                }
                 if info.observe(&msg) {
                     info_due = Some(tokio::time::Instant::now() + INFO_SETTLE);
                     continue;
@@ -521,6 +532,11 @@ fn read_event(
     last_progress: &mut Instant,
 ) -> Option<PlayerEvent> {
     let secs = |v: &serde_json::Value| v.as_f64().filter(|s| s.is_finite() && *s >= 0.0).map(Duration::from_secs_f64);
+    if *loaded && msg["request_id"] == SEEK_POSITION_RESPONSE {
+        let position = secs(&msg["data"])?;
+        *last_progress = Instant::now();
+        return Some(PlayerEvent::Progress { gen, position, duration: None });
+    }
     match (msg["event"].as_str(), msg["name"].as_str()) {
         (Some("file-loaded"), _) => {
             *loaded = true;
@@ -650,10 +666,13 @@ mod tests {
             {"start": 3, "end": 2},
             {"start": 5}
         ]));
-        assert_eq!(ranges, [
-            BufferedRange { start: Duration::from_millis(250), end: Duration::from_millis(2500) },
-            BufferedRange { start: Duration::from_secs(10), end: Duration::from_secs(11) },
-        ]);
+        assert_eq!(
+            ranges,
+            [
+                BufferedRange { start: Duration::from_millis(250), end: Duration::from_millis(2500) },
+                BufferedRange { start: Duration::from_secs(10), end: Duration::from_secs(11) },
+            ]
+        );
     }
 
     #[test]
@@ -669,6 +688,11 @@ mod tests {
             read(json!({"event":"property-change","name":"time-pos","data":30.0})),
             Some(PlayerEvent::Progress { .. })
         ));
+        assert_eq!(read(json!({"event":"property-change","name":"time-pos","data":28.0})), None);
+        assert_eq!(
+            read(json!({"request_id": SEEK_POSITION_RESPONSE, "data":28.0})),
+            Some(PlayerEvent::Progress { gen: Gen(1), position: Duration::from_secs(28), duration: None })
+        );
         assert_eq!(read(json!({"event":"end-file","reason":"eof"})), Some(PlayerEvent::Ended { gen: Gen(1) }));
         assert_eq!(
             read(json!({"event":"end-file","reason":"error","file_error":"loading failed"})),

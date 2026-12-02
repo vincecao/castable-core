@@ -116,9 +116,16 @@ Inputs come from two sides and produce **`PlayerCommand`s** for whoever plays th
 | Input | Type | Comes from |
 | --- | --- | --- |
 | Sender commands | `SenderCommand` (`SetUri`, `Play`, `Pause`, `Stop`, `Seek`) | A phone, via SOAP. Volume and mute skip the session: the renderer turns them straight into `SetVolume` / `SetMuted` |
-| Screen presses | `ScreenCommand { gen, command: ScreenAction }` | The receiver's own screen, remote or keyboard. `gen` is the cast the screen showed; a press on a replaced cast is dropped. `ScreenAction` is what a phone can ask (`Play`, `Pause`, `Stop`, `Seek`, handled exactly as a phone's) plus the screen's own: `Close` (the back button: back to `Idle`, stopping the player), `SetRate` (within `RATES`, 0.25–4), `SelectTrack { kind, id }`, and three that aren't the cast's: `SetVolume` / `SetMuted` (the renderer's mixer, as a phone's RenderingControl) and `SetSleepTimer { minutes }` (the receiver's clock, below) |
-| Player events | `PlayerEvent` (`Loaded`, `LoadFailed`, `Progress`, `Seekability`, `Ended`, `Closed`, `Info`, `Tracks`) — each tagged with a `Gen` | The player. `Closed`: it went away (process exited, window closed), so nothing is loaded. `Seekability`: whether the player can seek over the whole video rather than only within a cache (a sequential stream can't); it may arrive while loading or just after `Loaded`, and a change tells UPnP subscribers the available actions changed. `Info`: what it found out about the media (`MediaInfo`: resolution, codecs, fps, bitrates, HDR, audio format, container, decoder: a hardware one or `software`); merged into the cast and shown in the loaded view; its badge (`qualityLabel`) names standard frames ("1080p", a 1920×800 crop too, "4K · HDR10") and gives any other size as is ("2592×1080"), never a class it may not have. `Tracks`: the audio, video and subtitle tracks (`MediaTrack`, ids are the player's own), selected ones marked |
+| Screen presses | `ScreenCommand { gen, command: ScreenAction }` | The receiver's screen, remote or keyboard. A press for a replaced cast is dropped. Transport presses follow the sender rules except for buffered seeks (below). The screen can also close the cast, change speed or tracks, adjust volume or mute, and set a sleep timer. |
+| Player events | `PlayerEvent` (`Loaded`, `LoadFailed`, `Progress`, `Seekability`, `BufferedSeekRanges`, `Ended`, `Closed`, `Info`, `Tracks`) — each tagged with a `Gen` | The player reports playback, full seekability, retained ranges, media info and tracks. `Closed` means the player went away. `Info` includes the properties used by the loaded view and its quality badge. |
 | Output | `PlayerCommand` (`Load{gen,media}`, `Play`, `Pause`, `Stop`, `Seek`, `SetVolume`, `SetMuted`, `SetRate`, `SelectTrack`) | → the player |
+
+For sequential playback, `Seekability` still removes full duration and DLNA
+`Seek`. Embedded mpv may additionally emit `BufferedSeekRanges`, a snapshot of
+the regions retained in memory. A local screen `Seek` can move within the same
+retained region while playing or paused; a phone's SOAP `Seek` cannot. The
+screen position is updated from the player's confirmed progress, not the
+requested target.
 
 A cast carries its speed (`rate`, 1 on every new cast) and its `tracks`; a `SelectTrack` marks the
 choice at once (the player's next `Tracks` confirms it). The screen draws `Renderer::view()`: the
