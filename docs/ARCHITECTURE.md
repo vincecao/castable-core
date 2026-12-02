@@ -117,15 +117,17 @@ Inputs come from two sides and produce **`PlayerCommand`s** for whoever plays th
 | --- | --- | --- |
 | Sender commands | `SenderCommand` (`SetUri`, `Play`, `Pause`, `Stop`, `Seek`) | A phone, via SOAP. Volume and mute skip the session: the renderer turns them straight into `SetVolume` / `SetMuted` |
 | Screen presses | `ScreenCommand { gen, command: ScreenAction }` | The receiver's screen, remote or keyboard. A press for a replaced cast is dropped. Transport presses follow the sender rules except for buffered seeks (below). The screen can also close the cast, change speed or tracks, adjust volume or mute, and set a sleep timer. |
-| Player events | `PlayerEvent` (`Loaded`, `LoadFailed`, `Progress`, `Seekability`, `BufferedSeekRanges`, `Ended`, `Closed`, `Info`, `Tracks`) — each tagged with a `Gen` | The player reports playback, full seekability, retained ranges, media info and tracks. `Closed` means the player went away. `Info` includes the properties used by the loaded view and its quality badge. |
-| Output | `PlayerCommand` (`Load{gen,media}`, `Play`, `Pause`, `Stop`, `Seek`, `SetVolume`, `SetMuted`, `SetRate`, `SelectTrack`) | → the player |
+| Player events | `PlayerEvent` (`Loaded`, `LoadFailed`, `Progress`, `Seekability`, `BufferedSeekRanges`, `BufferedSeekFinished`, `Ended`, `Closed`, `Info`, `Tracks`) — each tagged with a `Gen` | The player reports playback, full seekability, retained ranges, buffered-seek completion, media info and tracks. `Closed` means the player went away. `Info` includes the properties used by the loaded view and its quality badge. |
+| Output | `PlayerCommand` (`Load{gen,media}`, `Play`, `Pause`, `Stop`, `Seek`, `SeekBuffered{id,from,to}`, `SetVolume`, `SetMuted`, `SetRate`, `SelectTrack`) | → the player |
 
 For sequential playback, `Seekability` still removes full duration and DLNA
 `Seek`. Embedded mpv may additionally emit `BufferedSeekRanges`, a snapshot of
 the regions retained in memory. A local `SeekBuffered` can move within the same
 retained region while playing or paused; a phone's SOAP `Seek` cannot. Only one
-buffered seek is pending at a time. `BufferedSeekFinished` clears it and updates
-elapsed time only when the player confirms a position.
+buffered seek is pending at a time, and it carries an `id`: `BufferedSeekFinished`
+clears it only when its `id` matches (a completion from before a Stop is ignored),
+and updates elapsed time only when the player confirms a position. If the player
+does not confirm in time, it reads `time-pos` back before it accepts another seek.
 
 A cast carries its speed (`rate`, 1 on every new cast) and its `tracks`; a `SelectTrack` marks the
 choice at once (the player's next `Tracks` confirms it). The screen draws `Renderer::view()`: the
