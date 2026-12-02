@@ -336,6 +336,14 @@ fn log_command(c: &PlayerCommand) {
             "player command"
         ),
         PlayerCommand::Seek { to } => tracing::info!(command = "seek", to_s = to.as_secs_f64(), "player command"),
+        PlayerCommand::SeekBuffered { from, to } => {
+            tracing::info!(
+                command = "seek_buffered",
+                from_s = from.as_secs_f64(),
+                to_s = to.as_secs_f64(),
+                "player command"
+            )
+        }
         PlayerCommand::Play => tracing::info!(command = "play", "player command"),
         PlayerCommand::Pause => tracing::info!(command = "pause", "player command"),
         PlayerCommand::Stop => tracing::info!(command = "stop", "player command"),

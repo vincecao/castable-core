@@ -13,7 +13,27 @@ use castable_net::{
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
-const SEEK_POSITION_RESPONSE: i64 = 21;
+struct PendingSeek {
+    id: i64,
+    deadline: tokio::time::Instant,
+    phase: SeekPhase,
+}
+
+#[derive(PartialEq, Eq)]
+enum SeekPhase {
+    Seeking,
+    Restarting,
+    Confirming,
+}
+
+fn seconds(value: &serde_json::Value) -> Option<Duration> {
+    Duration::try_from_secs_f64(value.as_f64()?).ok()
+}
+
+fn can_seek_buffered(ranges: &[BufferedRange], position: Duration, from: Duration, to: Duration) -> bool {
+    (if to > from { to > position } else { to < position })
+        && ranges.iter().any(|range| range.contains(position) && range.contains(to))
+}
 
 /// The IPC messages for one control.
 pub fn encode(ctl: &PlayerCommand) -> Vec<String> {
@@ -23,6 +43,7 @@ pub fn encode(ctl: &PlayerCommand) -> Vec<String> {
         PlayerCommand::Pause => vec![set("pause", "true")],
         PlayerCommand::Stop => vec![set("pause", "true"), r#"{"command":["seek",0,"absolute"]}"#.into()],
         PlayerCommand::Seek { to } => vec![format!(r#"{{"command":["seek",{},"absolute"]}}"#, to.as_secs_f64())],
+        PlayerCommand::SeekBuffered { .. } => vec![], // handled by the IPC loop, with cache and completion checks
         PlayerCommand::SetVolume { volume: v } => vec![set("volume", &v.to_string())],
         PlayerCommand::SetMuted { muted: m } => vec![set("mute", &m.to_string())],
         PlayerCommand::SetRate { rate } => vec![set("speed", &rate.to_string())],
@@ -244,12 +265,19 @@ async fn run(
     let mut cache_tick = tokio::time::interval(Duration::from_secs(1));
     cache_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut cache_pending = false;
+    let mut pending: Option<PendingSeek> = None;
+    let mut next_seek_id = 21;
+    let mut position = None;
     // Only a demuxer that reports seekable=false guarantees a cache-only seek on a miss.
     loop {
         tokio::select! {
             _ = cache_tick.tick(), if on_replace == OnReplace::KeepRunning && seeking.seekable == Some(false) && !cache_pending => {
                 cache_pending = true;
                 let _ = write.write_all(b"{\"command\":[\"get_property\",\"demuxer-cache-state\"],\"request_id\":20}\n").await;
+            }
+            () = async { tokio::time::sleep_until(pending.as_ref().unwrap().deadline).await }, if pending.is_some() => {
+                pending = None;
+                handle.player_event(PlayerEvent::BufferedSeekFinished { gen, position: None });
             }
             () = async { tokio::time::sleep_until(info_due.unwrap_or_else(tokio::time::Instant::now)).await }, if info_due.is_some() => {
                 info_due = None;
@@ -258,7 +286,30 @@ async fn run(
                 }
             }
             ctl = controls.recv() => match ctl {
+                Some(PlayerCommand::SeekBuffered { from, to }) => {
+                    if pending.is_none() && on_replace == OnReplace::KeepRunning && seeking.seekable == Some(false)
+                        && position.is_some_and(|position| can_seek_buffered(&buffered, position, from, to))
+                    {
+                        let id = next_seek_id;
+                        next_seek_id += 1;
+                        let request = format!(r#"{{"command":["seek",{},"absolute"],"request_id":{id}}}"#, to.as_secs_f64());
+                        if write.write_all(format!("{request}\n").as_bytes()).await.is_ok() {
+                            pending = Some(PendingSeek {
+                                id,
+                                deadline: tokio::time::Instant::now() + Duration::from_secs(3),
+                                phase: SeekPhase::Seeking,
+                            });
+                            continue;
+                        }
+                    }
+                    if pending.is_none() {
+                        handle.player_event(PlayerEvent::BufferedSeekFinished { gen, position: None });
+                    }
+                }
                 Some(ctl) => {
+                    if matches!(ctl, PlayerCommand::Stop) {
+                        pending = None;
+                    }
                     for msg in encode(&ctl) {
                         let _ = write.write_all(format!("{msg}\n").as_bytes()).await;
                     }
@@ -289,6 +340,16 @@ async fn run(
                     return;
                 };
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                let event = msg["event"].as_str();
+                if matches!(event, Some("start-file" | "end-file")) {
+                    position = None;
+                    if pending.take().is_some() {
+                        handle.player_event(PlayerEvent::BufferedSeekFinished { gen, position: None });
+                    }
+                }
+                if event == Some("property-change") && msg["name"] == "time-pos" {
+                    position = seconds(&msg["data"]);
+                }
                 if let Some(seekable) = seeking.observe(&msg) {
                     handle.player_event(PlayerEvent::Seekability { gen, seekable });
                 }
@@ -307,14 +368,36 @@ async fn run(
                     buffered.clear();
                     handle.player_event(PlayerEvent::BufferedSeekRanges { gen, ranges: Vec::new() });
                 }
-                if on_replace == OnReplace::KeepRunning && seeking.seekable == Some(false)
-                    && msg["event"] == "playback-restart"
-                {
-                    // A paused seek may not produce another time-pos notification after the throttle.
-                    let request = format!("{{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":{SEEK_POSITION_RESPONSE}}}\n");
-                    let _ = write.write_all(request.as_bytes()).await;
+                if let Some(seek) = &mut pending {
+                    let response = msg["request_id"] == seek.id;
+                    let mut finish = None;
+                    if response && msg["error"] != "success" {
+                        finish = Some(None);
+                    } else if response && seek.phase == SeekPhase::Confirming {
+                        finish = Some(seconds(&msg["data"]));
+                    } else if event == Some("seek") && seek.phase == SeekPhase::Seeking {
+                        seek.phase = SeekPhase::Restarting;
+                    } else if event == Some("playback-restart") && seek.phase == SeekPhase::Restarting {
+                        seek.phase = SeekPhase::Confirming;
+                        // Separate request ID from the seek command's own acknowledgement.
+                        seek.id = next_seek_id;
+                        next_seek_id += 1;
+                        let request = format!("{{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":{}}}\n", seek.id);
+                        if write.write_all(request.as_bytes()).await.is_err() {
+                            finish = Some(None);
+                        }
+                    }
+                    if let Some(confirmed) = finish {
+                        pending = None;
+                        if let Some(confirmed) = confirmed {
+                            position = Some(confirmed);
+                            last_progress = Instant::now();
+                        }
+                        handle.player_event(PlayerEvent::BufferedSeekFinished { gen, position: confirmed });
+                    }
                 }
-                if msg["request_id"] == SEEK_POSITION_RESPONSE && seeking.seekable != Some(false) {
+                // Don't replace a pending target with a throttled pre-seek position.
+                if pending.is_some() && event == Some("property-change") && msg["name"] == "time-pos" {
                     continue;
                 }
                 if info.observe(&msg) {
@@ -531,12 +614,7 @@ fn read_event(
     duration: &mut Option<Duration>,
     last_progress: &mut Instant,
 ) -> Option<PlayerEvent> {
-    let secs = |v: &serde_json::Value| v.as_f64().filter(|s| s.is_finite() && *s >= 0.0).map(Duration::from_secs_f64);
-    if *loaded && msg["request_id"] == SEEK_POSITION_RESPONSE {
-        let position = secs(&msg["data"])?;
-        *last_progress = Instant::now();
-        return Some(PlayerEvent::Progress { gen, position, duration: None });
-    }
+    let secs = seconds;
     match (msg["event"].as_str(), msg["name"].as_str()) {
         (Some("file-loaded"), _) => {
             *loaded = true;
@@ -689,10 +767,6 @@ mod tests {
             Some(PlayerEvent::Progress { .. })
         ));
         assert_eq!(read(json!({"event":"property-change","name":"time-pos","data":28.0})), None);
-        assert_eq!(
-            read(json!({"request_id": SEEK_POSITION_RESPONSE, "data":28.0})),
-            Some(PlayerEvent::Progress { gen: Gen(1), position: Duration::from_secs(28), duration: None })
-        );
         assert_eq!(read(json!({"event":"end-file","reason":"eof"})), Some(PlayerEvent::Ended { gen: Gen(1) }));
         assert_eq!(
             read(json!({"event":"end-file","reason":"error","file_error":"loading failed"})),

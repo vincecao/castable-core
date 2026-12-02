@@ -595,6 +595,7 @@ mod tests {
         assert_eq!(r.act(Action::Seek(seconds(10))).unwrap().commands, [PlayerCommand::Seek { to: seconds(10) }]);
 
         r.on_player(PlayerEvent::Seekability { gen, seekable: false });
+        r.on_player(PlayerEvent::Progress { gen, position: seconds(21), duration: Some(seconds(80)) });
         let ranges = vec![
             crate::BufferedRange { start: seconds(10), end: seconds(30) },
             crate::BufferedRange { start: seconds(40), end: seconds(50) },
@@ -604,14 +605,35 @@ mod tests {
         assert_eq!(view["bufferedSeekRanges"][0], serde_json::json!({"startSecs":10.0,"endSecs":30.0}));
         assert!(view.get("durationSecs").is_none());
         assert!(!r.available_actions().contains("Seek"));
-        let seek = |gen, to| ScreenCommand { gen, command: ScreenAction::Seek { to: seconds(to) } };
-        assert_eq!(r.on_screen(seek(gen, 15)).unwrap().commands, [PlayerCommand::Seek { to: seconds(15) }]);
-        assert_eq!(r.on_screen(seek(gen, 25)).unwrap().commands, [PlayerCommand::Seek { to: seconds(25) }]);
-        assert_eq!(r.on_screen(seek(gen, 45)).unwrap_err(), UpnpError::SeekModeNotSupported);
+        let seek = |gen, from, to| ScreenCommand {
+            gen,
+            command: ScreenAction::SeekBuffered { from: seconds(from), to: seconds(to) },
+        };
+        r.act(Action::Pause).unwrap();
+        assert!(r.on_screen(seek(gen, 21, 45)).unwrap().commands.is_empty());
+        assert_eq!(
+            r.on_screen(seek(gen, 21, 23)).unwrap().commands,
+            [PlayerCommand::SeekBuffered { from: seconds(21), to: seconds(23) }]
+        );
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["positionSecs"], 21.0);
+        assert_eq!(view["bufferedSeekPending"], true);
+        assert!(r.on_screen(seek(gen, 21, 23)).unwrap().commands.is_empty());
+        r.on_player(PlayerEvent::BufferedSeekFinished { gen, position: Some(seconds(23)) });
+        assert_eq!(serde_json::to_value(r.view()).unwrap()["positionSecs"], 23.0);
+        assert!(r.on_screen(seek(gen, 21, 23)).unwrap().commands.is_empty());
+        assert_eq!(
+            r.on_screen(seek(gen, 23, 21)).unwrap().commands,
+            [PlayerCommand::SeekBuffered { from: seconds(23), to: seconds(21) }]
+        );
+        r.on_player(PlayerEvent::BufferedSeekFinished { gen, position: None });
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["positionSecs"], 23.0);
+        assert!(view.get("bufferedSeekPending").is_none());
         assert_eq!(r.act(Action::Seek(seconds(25))).unwrap_err(), UpnpError::SeekModeNotSupported);
-        assert!(r.on_screen(seek(Gen(2), 25)).unwrap().commands.is_empty());
+        assert!(r.on_screen(seek(Gen(2), 23, 25)).unwrap().commands.is_empty());
         r.on_player(PlayerEvent::BufferedSeekRanges { gen, ranges: vec![] });
-        assert_eq!(r.on_screen(seek(gen, 25)).unwrap_err(), UpnpError::SeekModeNotSupported);
+        assert!(r.on_screen(seek(gen, 23, 25)).unwrap().commands.is_empty());
     }
 
     #[test]

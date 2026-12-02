@@ -122,10 +122,10 @@ Inputs come from two sides and produce **`PlayerCommand`s** for whoever plays th
 
 For sequential playback, `Seekability` still removes full duration and DLNA
 `Seek`. Embedded mpv may additionally emit `BufferedSeekRanges`, a snapshot of
-the regions retained in memory. A local screen `Seek` can move within the same
-retained region while playing or paused; a phone's SOAP `Seek` cannot. The
-screen position is updated from the player's confirmed progress, not the
-requested target.
+the regions retained in memory. A local `SeekBuffered` can move within the same
+retained region while playing or paused; a phone's SOAP `Seek` cannot. Only one
+buffered seek is pending at a time. `BufferedSeekFinished` clears it and updates
+elapsed time only when the player confirms a position.
 
 A cast carries its speed (`rate`, 1 on every new cast) and its `tracks`; a `SelectTrack` marks the
 choice at once (the player's next `Tracks` confirms it). The screen draws `Renderer::view()`: the
