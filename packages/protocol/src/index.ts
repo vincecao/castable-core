@@ -114,7 +114,7 @@ export type PlayerCommand =
   | { type: "pause" }
   | { type: "stop" }
   | { type: "seek"; toSecs: number }
-  | { type: "seekBuffered"; fromSecs: number; toSecs: number }
+  | { type: "seekBuffered"; id: number; fromSecs: number; toSecs: number }
   | { type: "setVolume"; volume: number }
   | { type: "setMuted"; muted: boolean }
   | { type: "setRate"; rate: number }
@@ -128,7 +128,7 @@ export type PlayerEvent =
   | { type: "progress"; gen: Gen; positionSecs: number; durationSecs?: number }
   | { type: "seekability"; gen: Gen; seekable: boolean }
   | { type: "bufferedSeekRanges"; gen: Gen; ranges: BufferedRange[] }
-  | { type: "bufferedSeekFinished"; gen: Gen; positionSecs?: number }
+  | { type: "bufferedSeekFinished"; gen: Gen; id: number; positionSecs?: number }
   | { type: "ended"; gen: Gen }
   /** The player went away (its process exited, its window was closed): nothing is loaded. */
   | { type: "closed"; gen: Gen }

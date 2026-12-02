@@ -51,7 +51,9 @@ pub struct Cast {
     pub duration: Option<Duration>,
     unseekable: bool,
     buffered_seek_ranges: Vec<BufferedRange>,
-    buffered_seek_pending: bool,
+    /// The id of the buffered seek the player is still confirming.
+    buffered_seek_pending: Option<u64>,
+    buffered_seek_serial: u64,
     /// What the player reported about the media (resolution, codecs, ...).
     pub info: MediaInfo,
     /// Playback speed (1.0 is normal).
@@ -257,6 +259,7 @@ pub enum PlayerEvent {
     },
     BufferedSeekFinished {
         gen: Gen,
+        id: u64,
         #[serde(
             rename = "positionSecs",
             default,
@@ -444,6 +447,7 @@ pub enum PlayerCommand {
         to: Duration,
     },
     SeekBuffered {
+        id: u64,
         #[serde(rename = "fromSecs", with = "crate::time::secs")]
         from: Duration,
         #[serde(rename = "toSecs", with = "crate::time::secs")]
@@ -527,7 +531,7 @@ impl Session {
                 duration_secs: cast.duration.map(|d| d.as_secs_f64()),
                 unseekable: cast.unseekable,
                 buffered_seek_ranges: cast.buffered_ranges(),
-                buffered_seek_pending: cast.buffered_seek_pending,
+                buffered_seek_pending: cast.buffered_seek_pending.is_some(),
                 info: Some(&cast.info).filter(|i| !i.is_empty()),
                 quality_label: cast.info.short_label(),
                 rate: cast.rate,
@@ -594,7 +598,8 @@ impl Phase {
             duration: None,
             unseekable: false,
             buffered_seek_ranges: Vec::new(),
-            buffered_seek_pending: false,
+            buffered_seek_pending: None,
+            buffered_seek_serial: 0,
             info: MediaInfo::default(),
             rate: 1.0,
             tracks: Vec::new(),
@@ -662,7 +667,7 @@ impl Phase {
             }
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
                 cast.position = Duration::ZERO;
-                cast.buffered_seek_pending = false;
+                cast.buffered_seek_pending = None;
                 let commands = if playback == Playback::Stopped { vec![] } else { vec![P::Stop] };
                 ok((Phase::Loaded { cast, playback: Playback::Stopped }, commands))
             }
@@ -708,13 +713,15 @@ impl Phase {
                 Phase::Loaded { mut cast, playback: playback @ (Playback::Playing | Playback::Paused) },
                 A::SeekBuffered { from, to },
             ) => {
-                let commands = if !cast.buffered_seek_pending
+                let commands = if cast.buffered_seek_pending.is_none()
                     && cast.position == from
                     && from != to
                     && cast.buffered_ranges().iter().any(|range| range.contains(from) && range.contains(to))
                 {
-                    cast.buffered_seek_pending = true;
-                    vec![PlayerCommand::SeekBuffered { from, to }]
+                    cast.buffered_seek_serial += 1;
+                    let id = cast.buffered_seek_serial;
+                    cast.buffered_seek_pending = Some(id);
+                    vec![PlayerCommand::SeekBuffered { id, from, to }]
                 } else {
                     vec![]
                 };
@@ -797,7 +804,7 @@ impl Phase {
                     cast.duration = None;
                 } else {
                     cast.buffered_seek_ranges.clear();
-                    cast.buffered_seek_pending = false;
+                    cast.buffered_seek_pending = None;
                 }
                 (phase, vec![])
             }
@@ -807,9 +814,10 @@ impl Phase {
                 }
                 (Phase::Loaded { cast, playback }, vec![])
             }
-            (Phase::Loaded { mut cast, playback }, PlayerEvent::BufferedSeekFinished { position, .. }) => {
-                if cast.buffered_seek_pending {
-                    cast.buffered_seek_pending = false;
+            (Phase::Loaded { mut cast, playback }, PlayerEvent::BufferedSeekFinished { id, position, .. }) => {
+                // A completion from before a Stop belongs to a seek already abandoned.
+                if cast.buffered_seek_pending == Some(id) {
+                    cast.buffered_seek_pending = None;
                     if let Some(position) = position {
                         cast.position = position;
                     }
@@ -820,7 +828,7 @@ impl Phase {
             // after it, and a browser restarts an ended video on play().
             (Phase::Loaded { mut cast, playback: Playback::Playing }, PlayerEvent::Ended { .. }) => {
                 cast.position = Duration::ZERO;
-                cast.buffered_seek_pending = false;
+                cast.buffered_seek_pending = None;
                 (Phase::Loaded { cast, playback: Playback::Stopped }, vec![PlayerCommand::Stop])
             }
             // Facts about the media: kept with the cast, no state change.

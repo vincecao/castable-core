@@ -613,20 +613,24 @@ mod tests {
         assert!(r.on_screen(seek(gen, 21, 45)).unwrap().commands.is_empty());
         assert_eq!(
             r.on_screen(seek(gen, 21, 23)).unwrap().commands,
-            [PlayerCommand::SeekBuffered { from: seconds(21), to: seconds(23) }]
+            [PlayerCommand::SeekBuffered { id: 1, from: seconds(21), to: seconds(23) }]
         );
         let view = serde_json::to_value(r.view()).unwrap();
         assert_eq!(view["positionSecs"], 21.0);
         assert_eq!(view["bufferedSeekPending"], true);
         assert!(r.on_screen(seek(gen, 21, 23)).unwrap().commands.is_empty());
-        r.on_player(PlayerEvent::BufferedSeekFinished { gen, position: Some(seconds(23)) });
+        r.on_player(PlayerEvent::BufferedSeekFinished { gen, id: 1, position: Some(seconds(23)) });
         assert_eq!(serde_json::to_value(r.view()).unwrap()["positionSecs"], 23.0);
         assert!(r.on_screen(seek(gen, 21, 23)).unwrap().commands.is_empty());
         assert_eq!(
             r.on_screen(seek(gen, 23, 21)).unwrap().commands,
-            [PlayerCommand::SeekBuffered { from: seconds(23), to: seconds(21) }]
+            [PlayerCommand::SeekBuffered { id: 2, from: seconds(23), to: seconds(21) }]
         );
-        r.on_player(PlayerEvent::BufferedSeekFinished { gen, position: None });
+        // A completion of an earlier, abandoned seek neither frees nor moves the current one.
+        r.on_player(PlayerEvent::BufferedSeekFinished { gen, id: 1, position: Some(seconds(40)) });
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!((view["positionSecs"].clone(), view["bufferedSeekPending"].clone()), (23.0.into(), true.into()));
+        r.on_player(PlayerEvent::BufferedSeekFinished { gen, id: 2, position: None });
         let view = serde_json::to_value(r.view()).unwrap();
         assert_eq!(view["positionSecs"], 23.0);
         assert!(view.get("bufferedSeekPending").is_none());
