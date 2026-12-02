@@ -99,6 +99,11 @@ export const protocol = {
     },
     {
       "gen": 1,
+      "seekable": false,
+      "type": "seekability"
+    },
+    {
+      "gen": 1,
       "type": "ended"
     },
     {

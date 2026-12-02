@@ -349,6 +349,9 @@ impl Renderer {
             Phase::Loaded { .. } => &["Play", "Stop", "Seek"],
             Phase::Unloaded { .. } => &["Play", "Stop"],
         };
+        if actions.last() == Some(&"Seek") && self.session.cast().is_some_and(|cast| !cast.can_seek()) {
+            return actions[..actions.len() - 1].join(",");
+        }
         actions.join(",")
     }
 
@@ -570,6 +573,28 @@ mod tests {
         let pos = r.act(Action::GetPositionInfo).unwrap().out;
         assert_eq!(pos[1], ("TrackDuration", "0:01:30".to_string()));
         assert!(r.last_change(Service::AvTransport).contains("TransportState val=&quot;PLAYING&quot;"));
+    }
+
+    #[test]
+    fn a_sequential_stream_keeps_elapsed_time_but_cannot_seek() {
+        let mut r = Renderer::new();
+        r.act(Action::SetUri { uri: "http://media.example.com/stream.ts".into(), metadata: String::new() }).unwrap();
+        r.act(Action::Play).unwrap();
+        let gen = Gen(1);
+        let seconds = Duration::from_secs;
+        r.on_player(PlayerEvent::Loaded { gen, duration: Some(seconds(30)) });
+        r.on_player(PlayerEvent::Seekability { gen, seekable: false });
+        r.on_player(PlayerEvent::Progress { gen, position: seconds(20), duration: Some(seconds(80)) });
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["positionSecs"], 20.0);
+        assert_eq!(view["unseekable"], true);
+        assert!(view.get("durationSecs").is_none());
+        assert!(!r.available_actions().contains("Seek"));
+        assert_eq!(r.act(Action::Seek(seconds(10))).unwrap_err(), UpnpError::SeekModeNotSupported);
+
+        r.on_player(PlayerEvent::Seekability { gen, seekable: true });
+        r.on_player(PlayerEvent::Progress { gen, position: seconds(21), duration: Some(seconds(80)) });
+        assert_eq!(r.act(Action::Seek(seconds(10))).unwrap().commands, [PlayerCommand::Seek { to: seconds(10) }]);
     }
 
     #[test]

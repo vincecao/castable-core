@@ -85,6 +85,8 @@ export type ReceiverView = {
       playback: "stopped" | "playing" | "paused";
       positionSecs: number;
       durationSecs?: number;
+      /** True for a sequential stream or one the player can seek only within its cache. */
+      unseekable?: boolean;
       /** What the player reported: resolution, codecs, bitrates. */
       info?: MediaInfo;
       /** A short badge from `info`: "1080p", "4K · HDR10"; a picture of no standard size shows its size, "2592×1080". */
@@ -118,6 +120,7 @@ export type PlayerEvent =
   | { type: "loaded"; gen: Gen; durationSecs?: number }
   | { type: "loadFailed"; gen: Gen; error: ErrorReport }
   | { type: "progress"; gen: Gen; positionSecs: number; durationSecs?: number }
+  | { type: "seekability"; gen: Gen; seekable: boolean }
   | { type: "ended"; gen: Gen }
   /** The player went away (its process exited, its window was closed): nothing is loaded. */
   | { type: "closed"; gen: Gen }

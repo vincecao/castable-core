@@ -546,5 +546,25 @@ export const views = [
     "title": "Evening news",
     "transportState": "PLAYING",
     "volume": 50
+  },
+  {
+    "gen": 3,
+    "media": {
+      "delivery": {
+        "type": "onDemand"
+      },
+      "kind": "video",
+      "title": "Converted stream",
+      "url": "http://192.0.2.10/converted.ts"
+    },
+    "muted": false,
+    "phase": "loaded",
+    "playback": "playing",
+    "positionSecs": 20.0,
+    "rate": 1.0,
+    "title": "Converted stream",
+    "transportState": "PLAYING",
+    "unseekable": true,
+    "volume": 50
   }
 ] as const satisfies readonly ReceiverView[];
