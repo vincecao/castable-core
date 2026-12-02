@@ -107,7 +107,7 @@ impl Renderer {
                 .filter(|_| self.session().cast().is_some());
         };
         let seek = |by: f64| {
-            if cast.media.is_live() {
+            if !cast.can_seek() {
                 return None;
             }
             // A duration of 0 means the player doesn't know it yet (a stream), not "ends at 0".
@@ -155,7 +155,7 @@ impl Renderer {
             (
                 K::SeekBack | K::SeekForward | K::StepBack | K::StepForward | K::JumpBack | K::JumpForward,
                 Phase::Loaded { cast, .. },
-            ) if cast.media.is_live() => "a live stream can't seek",
+            ) if !cast.can_seek() => "this stream can't seek",
             _ => "does nothing now",
         }
     }

@@ -67,6 +67,23 @@ fn views() -> String {
     step(&mut s, &mut out, Input::Sender(SenderCommand::SetUri(live)));
     step(&mut s, &mut out, Input::Sender(SenderCommand::Play));
     step(&mut s, &mut out, Input::Player(PlayerEvent::Loaded { gen: Gen(2), duration: None }));
+    // TS remux with a growing end estimate; the preview shows only elapsed time.
+    let mut sequential = MediaDescriptor::video("http://192.0.2.10/converted.ts");
+    sequential.title = Some("Converted stream".into());
+    for input in [
+        Input::Sender(SenderCommand::SetUri(sequential)),
+        Input::Sender(SenderCommand::Play),
+        Input::Player(PlayerEvent::Loaded { gen: Gen(3), duration: Some(Duration::from_secs(40)) }),
+        Input::Player(PlayerEvent::Seekability { gen: Gen(3), seekable: false }),
+        Input::Player(PlayerEvent::Progress {
+            gen: Gen(3),
+            position: Duration::from_secs(20),
+            duration: Some(Duration::from_secs(80)),
+        }),
+    ] {
+        s.handle(input).unwrap();
+    }
+    out.push(screen(&s, 50, false, None));
     serde_json::to_string_pretty(&out).unwrap()
 }
 
@@ -179,6 +196,7 @@ fn protocol() -> String {
             position: Duration::from_secs(12),
             duration: Some(Duration::from_secs(90)),
         },
+        PlayerEvent::Seekability { gen: Gen(1), seekable: false },
         PlayerEvent::Ended { gen: Gen(1) },
         PlayerEvent::Closed { gen: Gen(1) },
         PlayerEvent::Info { gen: Gen(1), info: Box::new(sample_info()) },

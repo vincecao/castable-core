@@ -223,8 +223,9 @@ async fn run(
     };
     let (read, mut write) = tokio::io::split(stream);
     let mut lines = BufReader::new(read).lines();
-    for (id, name) in
-        [(1, "duration"), (2, "time-pos"), (3, "track-list")].into_iter().chain(INFO_PROPERTIES.iter().copied())
+    for (id, name) in [(1, "duration"), (2, "time-pos"), (3, "track-list"), (4, "seekable"), (5, "partially-seekable")]
+        .into_iter()
+        .chain(INFO_PROPERTIES.iter().copied())
     {
         let watch = format!(r#"{{"command":["observe_property",{id},"{name}"]}}"#);
         let _ = write.write_all(format!("{watch}\n").as_bytes()).await;
@@ -236,6 +237,7 @@ async fn run(
     // mpv reports properties one by one, in bursts: report once they settle.
     let mut info_due: Option<tokio::time::Instant> = None;
     let (mut loaded, mut duration, mut last_progress) = (false, None, Instant::now());
+    let mut seeking = Seekability::default();
     loop {
         tokio::select! {
             () = async { tokio::time::sleep_until(info_due.unwrap_or_else(tokio::time::Instant::now)).await }, if info_due.is_some() => {
@@ -276,6 +278,9 @@ async fn run(
                     return;
                 };
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                if let Some(seekable) = seeking.observe(&msg) {
+                    handle.player_event(PlayerEvent::Seekability { gen, seekable });
+                }
                 if info.observe(&msg) {
                     info_due = Some(tokio::time::Instant::now() + INFO_SETTLE);
                     continue;
@@ -428,6 +433,46 @@ fn tracks(list: &[serde_json::Value]) -> Vec<MediaTrack> {
         .collect()
 }
 
+/// Whether the loaded file supports an absolute seek, from mpv's `seekable` and `partially-seekable`.
+#[derive(Default)]
+struct Seekability {
+    /// A shared mpv replays the previous file's values when we start observing, so
+    /// only property changes after this file's `file-loaded` describe this cast.
+    loaded: bool,
+    seekable: Option<bool>,
+    cache_only: Option<bool>,
+    reported: Option<bool>,
+}
+
+impl Seekability {
+    fn observe(&mut self, msg: &serde_json::Value) -> Option<bool> {
+        match msg["event"].as_str()? {
+            "file-loaded" => {
+                *self = Self { loaded: true, ..Self::default() };
+                return None;
+            }
+            "end-file" => {
+                *self = Self::default();
+                return None;
+            }
+            "property-change" if self.loaded => {}
+            _ => return None,
+        }
+        match msg["name"].as_str()? {
+            "seekable" => self.seekable = msg["data"].as_bool(),
+            "partially-seekable" => self.cache_only = msg["data"].as_bool(),
+            _ => return None,
+        }
+        // mpv also marks a cache-only stream as seekable; it has no full timeline.
+        let full = match (self.seekable, self.cache_only) {
+            (Some(false), _) | (_, Some(true)) => false,
+            (Some(true), Some(false)) => true,
+            _ => return None,
+        };
+        (self.reported.replace(full) != Some(full)).then_some(full)
+    }
+}
+
 /// Turns one mpv message into an event, if it is one.
 fn read_event(
     gen: Gen,
@@ -539,6 +584,23 @@ mod tests {
         assert_eq!(encode(&audio), [r#"{"command":["set_property","aid","2"]}"#]);
         let subs_off = PlayerCommand::SelectTrack { kind: TrackKind::Subtitle, id: None };
         assert_eq!(encode(&subs_off), [r#"{"command":["set_property","sid","no"]}"#]);
+    }
+
+    #[test]
+    fn a_cache_only_stream_is_not_fully_seekable() {
+        let mut seeking = Seekability::default();
+        let mut feed = |msg: serde_json::Value| seeking.observe(&msg);
+        let change = |name, data| json!({"event":"property-change","name":name,"data":data});
+        // The previous cast's values, replayed when a shared mpv is observed again.
+        assert_eq!(feed(change("seekable", false)), None);
+        assert_eq!(feed(json!({"event":"file-loaded"})), None);
+        assert_eq!(feed(change("seekable", false)), Some(false));
+        assert_eq!(feed(change("partially-seekable", true)), None);
+        assert_eq!(feed(change("seekable", true)), None);
+        assert_eq!(feed(change("partially-seekable", false)), Some(true));
+        // The next file starts clean: a stale `false` from before its load is ignored.
+        assert_eq!(feed(json!({"event":"end-file","reason":"stop"})), None);
+        assert_eq!(feed(change("seekable", false)), None);
     }
 
     #[test]

@@ -349,7 +349,8 @@ impl Renderer {
             Phase::Loaded { .. } => &["Play", "Stop", "Seek"],
             Phase::Unloaded { .. } => &["Play", "Stop"],
         };
-        actions.join(",")
+        let can_seek = self.session.cast().is_none_or(|cast| cast.can_seek());
+        actions.iter().filter(|action| can_seek || **action != "Seek").copied().collect::<Vec<_>>().join(",")
     }
 
     /// The LastChange event body for `service`, ready to put in a GENA NOTIFY.
@@ -570,6 +571,53 @@ mod tests {
         let pos = r.act(Action::GetPositionInfo).unwrap().out;
         assert_eq!(pos[1], ("TrackDuration", "0:01:30".to_string()));
         assert!(r.last_change(Service::AvTransport).contains("TransportState val=&quot;PLAYING&quot;"));
+    }
+
+    #[test]
+    fn a_sequential_stream_keeps_elapsed_time_but_cannot_seek() {
+        let mut r = Renderer::new();
+        r.act(Action::SetUri { uri: "http://media.example.com/stream.ts".into(), metadata: String::new() }).unwrap();
+        r.act(Action::Play).unwrap();
+        let gen = Gen(1);
+        let seconds = Duration::from_secs;
+        r.on_player(PlayerEvent::Loaded { gen, duration: Some(seconds(30)) });
+        r.on_player(PlayerEvent::Seekability { gen, seekable: false });
+        r.on_player(PlayerEvent::Progress { gen, position: seconds(20), duration: Some(seconds(80)) });
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["positionSecs"], 20.0);
+        assert_eq!(view["unseekable"], true);
+        assert!(view.get("durationSecs").is_none());
+        assert!(!r.available_actions().contains("Seek"));
+        assert_eq!(r.act(Action::Seek(seconds(10))).unwrap_err(), UpnpError::SeekModeNotSupported);
+
+        r.on_player(PlayerEvent::Seekability { gen, seekable: true });
+        r.on_player(PlayerEvent::Progress { gen, position: seconds(21), duration: Some(seconds(80)) });
+        assert_eq!(r.act(Action::Seek(seconds(10))).unwrap().commands, [PlayerCommand::Seek { to: seconds(10) }]);
+    }
+
+    #[test]
+    fn losing_seek_notifies_subscribers_and_a_closed_player_restarts_at_zero() {
+        let mut r = Renderer::new();
+        r.act(Action::SetUri { uri: "http://media.example.com/stream.ts".into(), metadata: String::new() }).unwrap();
+        r.act(Action::Play).unwrap();
+        let gen = Gen(1);
+        let seconds = Duration::from_secs;
+        // mpv reports it after file-loaded; it can also arrive while the cast still loads.
+        assert!(r.on_player(PlayerEvent::Seekability { gen, seekable: false }).notify.contains(&Service::AvTransport));
+        assert!(!r.last_change(Service::AvTransport).contains("Seek"));
+        r.on_player(PlayerEvent::Loaded { gen, duration: Some(seconds(30)) });
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["unseekable"], true);
+        assert!(view.get("durationSecs").is_none());
+        assert!(r.on_player(PlayerEvent::Seekability { gen, seekable: true }).notify.contains(&Service::AvTransport));
+        assert!(r.available_actions().contains("Seek"));
+
+        r.on_player(PlayerEvent::Seekability { gen, seekable: false });
+        r.on_player(PlayerEvent::Progress { gen, position: seconds(20), duration: None });
+        r.on_player(PlayerEvent::Closed { gen });
+        r.act(Action::Play).unwrap();
+        let reload = r.on_player(PlayerEvent::Loaded { gen: Gen(2), duration: Some(seconds(30)) });
+        assert!(!reload.commands.iter().any(|c| matches!(c, PlayerCommand::Seek { .. })));
     }
 
     #[test]

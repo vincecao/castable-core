@@ -168,6 +168,8 @@ impl World {
         }
         for &gen in &self.player.issued {
             v.push(Input::Player(PlayerEvent::Loaded { gen, duration: Some(Duration::from_secs(60)) }));
+            v.push(Input::Player(PlayerEvent::Seekability { gen, seekable: false }));
+            v.push(Input::Player(PlayerEvent::Seekability { gen, seekable: true }));
             v.push(Input::Player(PlayerEvent::LoadFailed {
                 gen,
                 error: CastError::with_detail(ErrorCode::NotFound, "404"),

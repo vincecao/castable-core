@@ -37,7 +37,7 @@ Every error Castable reports has a code. The first digit is its category, the sa
 | E602 | `invalid_args` | the phone sent a command with missing or bad values |
 | E603 | `action_failed` | the command failed |
 | E604 | `not_now` | that command doesn't apply right now (nothing is loaded, say) |
-| E605 | `seek_not_supported` | this video can't be seeked (a live stream) |
+| E605 | `seek_not_supported` | this video can't be seeked (a live stream, or a sequential stream with no full timeline) |
 | E606 | `seek_out_of_range` | the seek goes past the end of the video |
 | E607 | `mime_not_accepted` | the receiver doesn't accept this kind of media |
 | E608 | `invalid_instance` | the phone addressed a player this receiver doesn't have |

@@ -34,12 +34,20 @@ pub struct Cast {
     pub media: MediaDescriptor,
     pub position: Duration,
     pub duration: Option<Duration>,
+    unseekable: bool,
     /// What the player reported about the media (resolution, codecs, ...).
     pub info: MediaInfo,
     /// Playback speed (1.0 is normal).
     pub rate: f64,
     /// The tracks the player found, with the selected ones marked.
     pub tracks: Vec<MediaTrack>,
+}
+
+impl Cast {
+    /// A cache-only seek is not an absolute seek over the entire cast.
+    pub fn can_seek(&self) -> bool {
+        !self.unseekable && !self.media.is_live()
+    }
 }
 
 /// What to do once loading finishes.
@@ -121,6 +129,8 @@ pub enum PhaseView<'a> {
         position_secs: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         duration_secs: Option<f64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        unseekable: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         info: Option<&'a MediaInfo>,
         /// A short quality badge from `info`: "1080p · HDR10".
@@ -207,6 +217,11 @@ pub enum PlayerEvent {
         )]
         duration: Option<Duration>,
     },
+    /// Whether the player supports an absolute seek rather than only its cache.
+    Seekability {
+        gen: Gen,
+        seekable: bool,
+    },
     Ended {
         gen: Gen,
     },
@@ -235,6 +250,7 @@ impl PlayerEvent {
             PlayerEvent::Loaded { .. } => "loaded",
             PlayerEvent::LoadFailed { .. } => "load_failed",
             PlayerEvent::Progress { .. } => "progress",
+            PlayerEvent::Seekability { .. } => "seekability",
             PlayerEvent::Ended { .. } => "ended",
             PlayerEvent::Closed { .. } => "closed",
             PlayerEvent::Info { .. } => "info",
@@ -247,6 +263,7 @@ impl PlayerEvent {
             PlayerEvent::Loaded { gen, .. }
             | PlayerEvent::LoadFailed { gen, .. }
             | PlayerEvent::Progress { gen, .. }
+            | PlayerEvent::Seekability { gen, .. }
             | PlayerEvent::Ended { gen }
             | PlayerEvent::Closed { gen }
             | PlayerEvent::Info { gen, .. }
@@ -448,6 +465,7 @@ impl Session {
                 playback: *playback,
                 position_secs: cast.position.as_secs_f64(),
                 duration_secs: cast.duration.map(|d| d.as_secs_f64()),
+                unseekable: cast.unseekable,
                 info: Some(&cast.info).filter(|i| !i.is_empty()),
                 quality_label: cast.info.short_label(),
                 rate: cast.rate,
@@ -479,7 +497,7 @@ impl Session {
     }
 
     pub fn handle(&mut self, input: Input) -> Result<Outcome, UpnpError> {
-        let before = (self.transport_state(), self.cast().map(|c| c.gen));
+        let before = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
         let (phase, result) = match input {
             Input::Sender(cmd) => phase.on_sender(cmd, &mut self.last_gen),
@@ -495,7 +513,7 @@ impl Session {
         // A refusal hands the phase back unchanged, so there is nothing to restore.
         self.phase = phase;
         let commands = result?;
-        let after = (self.transport_state(), self.cast().map(|c| c.gen));
+        let after = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         Ok(Outcome { commands, changed: before != after })
     }
 }
@@ -512,6 +530,7 @@ impl Phase {
             media: media.clone(),
             position: Duration::ZERO,
             duration: None,
+            unseekable: false,
             info: MediaInfo::default(),
             rate: 1.0,
             tracks: Vec::new(),
@@ -542,7 +561,8 @@ impl Phase {
             // and restores the speed and track selection too.
             (Phase::Unloaded { cast, why }, S::Play) => {
                 let resume = if why == Unloaded::PlayerClosed && !cast.media.is_live() {
-                    Some((cast.position, cast.rate, cast.tracks))
+                    let at = if cast.can_seek() { cast.position } else { Duration::ZERO };
+                    Some((at, cast.rate, cast.tracks))
                 } else {
                     None
                 };
@@ -586,7 +606,7 @@ impl Phase {
             // Seek: live media can't seek. Many senders seek right after casting,
             // while it still loads: remember where to start, like a Play.
             (phase @ (Phase::Loading { .. } | Phase::Loaded { .. }), S::Seek { .. })
-                if phase.cast().is_some_and(|c| c.media.is_live()) =>
+                if phase.cast().is_some_and(|c| !c.can_seek()) =>
             {
                 (phase, Err(UpnpError::SeekModeNotSupported))
             }
@@ -645,8 +665,8 @@ impl Phase {
         }
         match (self, ev) {
             (Phase::Loading { mut cast, then, restore_tracks }, PlayerEvent::Loaded { duration, .. }) => {
-                cast.duration = duration;
-                if duration.is_some_and(|d| cast.position > d) {
+                cast.duration = duration.filter(|_| cast.can_seek());
+                if !cast.can_seek() || cast.duration.is_some_and(|d| cast.position > d) {
                     cast.position = Duration::ZERO; // a seek past the end: start at the start
                 }
                 let mut commands = Vec::new();
@@ -680,8 +700,21 @@ impl Phase {
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::Progress { position, duration, .. }) => {
                 cast.position = position;
-                cast.duration = duration.or(cast.duration);
+                if cast.can_seek() {
+                    cast.duration = duration.or(cast.duration);
+                }
                 (Phase::Loaded { cast, playback }, vec![])
+            }
+            (mut phase @ (Phase::Loading { .. } | Phase::Loaded { .. }), PlayerEvent::Seekability { seekable, .. }) => {
+                let cast = match &mut phase {
+                    Phase::Loading { cast, .. } | Phase::Loaded { cast, .. } => cast,
+                    _ => unreachable!(),
+                };
+                cast.unseekable = !seekable;
+                if !seekable {
+                    cast.duration = None;
+                }
+                (phase, vec![])
             }
             // Stop too: a Play sent just before the end can reach the player
             // after it, and a browser restarts an ended video on play().
