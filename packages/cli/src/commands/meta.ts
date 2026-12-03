@@ -39,7 +39,7 @@ export const COMMANDS = [
   },
   {
     name: "firewall",
-    args: "[--private]",
+    args: "",
     summary: "let phones through this computer's firewall (asks for permission)",
     undo: "remove those firewall rules again",
     key: "f",
@@ -85,18 +85,15 @@ export interface Flags {
   /** `-D` / `--delete`: the command's reverse. */
   undo: boolean;
   yes: boolean;
-  /** firewall: also set Public networks to Private. */
-  private: boolean;
   /** Everything that isn't a flag, in order. */
   rest: string[];
 }
 
 export function parseFlags(args: readonly string[]): Flags {
-  const f: Flags = { undo: false, yes: false, private: false, rest: [] };
+  const f: Flags = { undo: false, yes: false, rest: [] };
   for (const a of args) {
     if (a === "-D" || a === "--delete") f.undo = true;
     else if (a === "--yes" || a === "-y") f.yes = true;
-    else if (a === "--private") f.private = true;
     else f.rest.push(a);
   }
   return f;

@@ -18,8 +18,6 @@ export interface FirewallFacts {
    * Optional: without it, what's installed is what's planned, as before.
    */
   active?: (program: string) => boolean | undefined;
-  /** Windows: also set Public networks to Private. */
-  makePrivate: boolean;
 }
 
 type UfwRule = { backend: "ufw"; port: number; zone?: never };
@@ -32,7 +30,7 @@ export type LinuxFirewallRule = UfwRule | FirewalldRule;
 type LinuxFirewallTarget = { backend: LinuxFirewallRule["backend"]; port: number };
 
 export const FIREWALL_RULES_DIR = "firewall-rules";
-export const LEGACY_FIREWALL_NOTE = "No saved firewall rule record. Rules added on a previous backend or port may still need manual removal.";
+export const LEGACY_FIREWALL_NOTE = "No saved firewall rule record. No unowned rules will be removed; review any old Castable rules manually.";
 export const TRACKED_FIREWALL_NOTE = "Cleanup covers recorded rules. Rules from older Castable releases may still need manual removal.";
 
 export const validFirewallZone = (zone: string) => /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(zone);
@@ -64,6 +62,9 @@ export interface Step {
   say: string;
   program: string;
   args: string[];
+  /** Unencoded elevated commands shown before consent. */
+  preview?: readonly string[];
+  removes?: LinuxFirewallRule;
   /** Persistent Linux rule this step adds. */
   rule?: LinuxFirewallTarget;
 }
@@ -89,7 +90,7 @@ export const WIN_DECLINED = 2;
 
 /** Every Windows Firewall rule for castable-receiver.exe, any copy (help.ts / system.ts read them too). */
 export const WIN_RULES = "Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule";
-const REMOVE_WIN_RULES = `${WIN_RULES} | Remove-NetFirewallRule`;
+const REMOVE_WIN_RULES = "Get-NetFirewallRule -PolicyStore PersistentStore -Name 'Castable.DLNA.SSDP','Castable.DLNA.HTTP' -ErrorAction SilentlyContinue | Remove-NetFirewallRule";
 
 /** Runs `body` as administrator (one UAC prompt); exit 0 done, 1 failed, WIN_DECLINED when the prompt is declined. */
 function windowsElevated(say: string, body: string[]): Step {
@@ -100,21 +101,18 @@ function windowsElevated(say: string, body: string[]): Step {
     "  exit $p.ExitCode",
     `} catch { exit ${WIN_DECLINED} }`,
   ].join("\n");
-  return { say, program: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePs(outer)] };
+  return { say, program: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePs(outer)], preview: body };
 }
 
-/**
- * The elevated part: removes every rule for castable-receiver.exe (a Block
- * rule from a cancelled prompt beats any Allow), then allows this copy on
- * private networks, and optionally makes Public networks Private.
- */
-export function windowsAdminLines(receiver: string, makePrivate: boolean): string[] {
+/** Only these media-listener rules belong to this command; leave admin policy alone. */
+export function windowsAdminLines(receiver: string, port: number | undefined): string[] {
+  const scope = `-Direction Inbound -Action Allow -Profile Private -RemoteAddress LocalSubnet -Program ${psQuote(receiver)}`;
   return [
     REMOVE_WIN_RULES,
-    `New-NetFirewallRule -DisplayName 'Castable receiver' -Direction Inbound -Action Allow -Profile Private -Program ${psQuote(receiver)} | Out-Null`,
-    ...(makePrivate
-      ? ["Get-NetConnectionProfile | Where-Object NetworkCategory -eq 'Public' | Set-NetConnectionProfile -NetworkCategory Private"]
-      : []),
+    `New-NetFirewallRule -Name 'Castable.DLNA.SSDP' -DisplayName 'Castable DLNA discovery' -Protocol UDP -LocalPort 1900 ${scope} | Out-Null`,
+    ...(port === 0 ? [] : [
+      `New-NetFirewallRule -Name 'Castable.DLNA.HTTP' -DisplayName 'Castable DLNA control' -Protocol TCP -LocalPort ${port ?? 49494} ${scope} | Out-Null`,
+    ]),
   ];
 }
 
@@ -122,13 +120,13 @@ function windows(f: FirewallFacts): Plan {
   return {
     steps: [
       windowsElevated(
-        f.makePrivate
-          ? "Allowing castable-receiver in Windows Firewall and setting Public networks to Private (Windows asks for permission)"
-          : "Allowing castable-receiver in Windows Firewall on private networks (Windows asks for permission)",
-        windowsAdminLines(f.receiver, f.makePrivate),
+        "Allowing Castable DLNA on directly connected Private networks (Windows asks for permission)",
+        windowsAdminLines(f.receiver, f.port),
       ),
     ],
     notes: [
+      ...(f.port === 0 ? ["Only SSDP was allowed. Pick a fixed TCP port in Castable setup before adding an inbound TCP rule."] : []),
+      "Review legacy Castable rules separately. This command does not remove pre-existing Allow or Block rules.",
       "Another firewall or antivirus (Norton, McAfee, Kaspersky, ESET...) needs castable-receiver allowed in its own settings too.",
     ],
   };
@@ -206,48 +204,40 @@ export function firewallPlan(f: FirewallFacts): Plan {
  * Takes out what `firewallPlan` put in. Linux rules are by port, so another
  * app that needs UDP 1900 (another DLNA app) loses it too: said in a note.
  */
-export function undoFirewallPlan(f: Omit<FirewallFacts, "makePrivate"> & { recorded?: readonly LinuxFirewallRule[] }): Step[] {
+export function undoFirewallPlan(f: FirewallFacts & { recorded?: readonly LinuxFirewallRule[] }): Step[] {
   switch (f.os) {
     case "win32":
       return [windowsElevated("Removing Castable's Windows Firewall rules (Windows asks for permission)", [REMOVE_WIN_RULES])];
     case "darwin":
       return [{ say: "Removing castable-receiver from the macOS firewall", program: "sudo", args: [SOCKETFILTERFW, "--remove", f.receiver] }];
     case "linux": {
-      if (f.recorded !== undefined) {
-        const ufw = f.recorded.filter((rule) => rule.backend === "ufw").map((rule) => rule.port);
-        const firewalld = f.recorded.filter((rule) => rule.backend === "firewalld");
-        return [...ufwRemoval(ufw), ...firewalldRemoval(firewalld, firewalld.length > 0 && f.active?.("firewall-cmd") === false)];
-      }
-      const { which, installed, off } = linuxFirewall(f);
-      // The rules are persistent. A disabled backend can still have them.
-      const backend = which ?? installed[0];
-      const ports = linuxPorts(f.port);
-      if (backend === "ufw") return ufwRemoval(ports);
-      if (backend === "firewalld") {
-        return firewalldRemoval(ports.map((port) => ({ port, zone: null })), off.includes("firewalld"));
-      }
-      return [];
+      const ufw = f.recorded?.filter((rule) => rule.backend === "ufw") ?? [];
+      const firewalld = f.recorded?.filter((rule) => rule.backend === "firewalld") ?? [];
+      return [...ufwRemoval(ufw), ...firewalldRemoval(firewalld, firewalld.length > 0 && f.active?.("firewall-cmd") === false)];
     }
   }
 }
 
-function ufwRemoval(ports: number[]): Step[] {
-  return ports.map((receiverPort) => {
-    const port = ufwPort(receiverPort);
-    return { say: `Removing the ${port} rule from ufw`, program: "sudo", args: ["ufw", "delete", "allow", port] };
-  });
+function ufwRemoval(rules: UfwRule[]): Step[] {
+  return rules.map((rule) => ({
+    say: `Removing a saved UFW rule (${ufwPort(rule.port)})`,
+    program: "sudo",
+    args: ["ufw", "delete", "allow", ufwPort(rule.port)],
+    removes: rule,
+  }));
 }
-
-function firewalldRemoval(rules: { port: number; zone: string | null }[], offline: boolean): Step[] {
+function firewalldRemoval(rules: FirewalldRule[], offline: boolean): Step[] {
   if (!rules.length) return [];
   const command = offline ? ["firewall-offline-cmd"] : ["firewall-cmd", "--permanent"];
   return [
-    ...rules.map(({ port, zone }) => {
+    ...rules.map((rule) => {
+      const { port, zone } = rule;
       const arg = firewalldRuleArg("remove", port);
       return {
-        say: `Removing a saved firewalld rule (${arg}${zone ? ` in ${zone}` : ""})`,
+        say: `Removing a saved firewalld rule (${arg} in ${zone})`,
         program: "sudo",
-        args: [...command, ...(zone ? [`--zone=${zone}`] : []), arg],
+        args: [...command, `--zone=${zone}`, arg],
+        removes: rule,
       };
     }),
     ...(offline ? [] : [reloadFirewalld()]),

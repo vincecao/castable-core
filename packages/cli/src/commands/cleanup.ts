@@ -9,8 +9,8 @@ import { resetPlan, uninstallPlan, type ResetFacts, type ResetPlan } from "../cl
 import { removalLine, removalsOf } from "../players.ts";
 import { thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
-import { removeFirewallRules } from "./firewall.ts";
-import { confirm, lower, receiver, report, type Run } from "./io.ts";
+import { removeFirewallRules, showFirewallCommands } from "./firewall.ts";
+import { confirm, receiver, report, type Run } from "./io.ts";
 import { parseFlags } from "./meta.ts";
 import { removeInstalled } from "./players.ts";
 
@@ -100,18 +100,18 @@ export const uninstall: Run = async (args) => {
     ...(recorded ? { recorded } : {}),
   });
   console.log("castable uninstall will:");
-  for (const step of plan.firewall) console.log(`  · ${lower(step.say)}`);
+  if (plan.firewall.length) showFirewallCommands(plan.firewall);
   showReset(plan.reset);
   for (const path of [...plan.extras, ...plan.programs]) console.log(`  · delete ${path}`);
   if (plan.folder) console.log(`  · delete ${plan.folder} once it's empty`);
   // Before the question: a note can change the answer (Linux rules are by port, so another app loses UDP 1900 too).
   for (const note of [...plan.reset.notes, ...plan.notes]) console.log(`  note: ${note}`);
-  if (!(await confirm(f.yes))) {
+  if (!(await confirm(f.yes && !plan.firewall.length, "Apply the uninstall plan shown above?"))) {
     console.log("Nothing changed.");
     return 0;
   }
   const problems = removeFirewallRules(bin, plan.firewall, recorded ?? [], "castable uninstall");
-  if (recorded?.length && problems.length) return report(problems, "");
+  if (problems.length) return report(problems, "");
   problems.push(...await runReset(bin, plan.reset, false));
   for (const path of plan.extras) {
     const failed = sys.removeFile(path);

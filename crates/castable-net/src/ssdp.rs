@@ -32,13 +32,19 @@ fn location(ip: IpAddr, http_port: u16) -> String {
     format!("http://{ip}:{http_port}{DESCRIPTION_PATH}")
 }
 
-fn serves(http: SocketAddr, ip: Ipv4Addr) -> bool {
-    matches!(http.ip(), IpAddr::V4(bound) if bound.is_unspecified() || bound == ip)
+#[derive(Clone, Copy)]
+pub(crate) struct HttpEndpoint {
+    pub port: u16,
+    pub ipv4: Option<Ipv4Addr>,
+}
+
+fn serves(bound: Option<Ipv4Addr>, ip: Ipv4Addr) -> bool {
+    bound.is_some_and(|b| b.is_unspecified() || b == ip)
 }
 
 /// A running interface's first IPv4 address the HTTP listener serves. Exclude
 /// loopback, link-local, and point-to-point interfaces (e.g. cellular or VPN).
-fn lan_networks(http: SocketAddr) -> Networks {
+fn lan_networks(bound: Option<Ipv4Addr>) -> Networks {
     let Ok(interfaces) = if_addrs::get_if_addrs() else { return Networks::new() };
     let mut networks = Networks::new();
     for i in interfaces {
@@ -46,7 +52,7 @@ fn lan_networks(http: SocketAddr) -> Networks {
             continue;
         }
         if let IpAddr::V4(ip) = i.ip() {
-            if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && serves(http, ip) {
+            if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && serves(bound, ip) {
                 networks.entry(i.name).or_insert(ip);
             }
         }
@@ -156,7 +162,7 @@ async fn announce(
 
 pub async fn run(
     mut devices: watch::Receiver<DeviceInfo>,
-    http: SocketAddr,
+    http: HttpEndpoint,
     port: Option<u16>,
     mut shutdown: watch::Receiver<bool>,
     mut refresh: watch::Receiver<()>,
@@ -182,10 +188,10 @@ pub async fn run(
         } else {
             DiscoveryStatus::Disabled
         };
-        Discovery::update(&discovery, status, Some(http.port()), addresses(&lan_networks(http)));
+        Discovery::update(&discovery, status, Some(http.port), addresses(&lan_networks(http.ipv4)));
     };
 
-    let http_port = http.port();
+    let http_port = http.port;
     let mut joined = Networks::new();
     let mut device = devices.borrow_and_update().clone();
     // First tick announces immediately after the socket is bound.
@@ -198,7 +204,7 @@ pub async fn run(
                 let Ok((n, peer)) = r else { continue };
                 let Some(search) = parse_search(&String::from_utf8_lossy(&buf[..n])) else { continue };
                 let Some(ip) = local_ip_for(peer.ip()) else { continue };
-                if !matches!(ip, IpAddr::V4(ip) if serves(http, ip)) { continue }
+                if !matches!(ip, IpAddr::V4(ip) if serves(http.ipv4, ip)) { continue }
                 let replies = search_responses(&device, &search, &location(ip, http_port));
                 if replies.is_empty() { continue }
                 tracing::debug!(peer = %peer.ip(), st = %search.st, replies = replies.len(), "ssdp search");
@@ -230,7 +236,7 @@ pub async fn run(
                 return;
             }
         };
-        let networks = lan_networks(http);
+        let networks = lan_networks(http.ipv4);
         let changed = sync_groups(&socket, &mut joined, &networks, rejoin);
         let previous = discovery.borrow().status;
         let status = if networks.is_empty() {
@@ -253,7 +259,7 @@ mod tests {
     use super::*;
 
     fn first_network() -> Option<(String, Ipv4Addr)> {
-        lan_networks((Ipv4Addr::UNSPECIFIED, 0).into()).into_iter().next()
+        lan_networks(Some(Ipv4Addr::UNSPECIFIED)).into_iter().next()
     }
 
     #[tokio::test]

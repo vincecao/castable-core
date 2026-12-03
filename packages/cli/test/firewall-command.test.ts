@@ -73,6 +73,8 @@ case "$*" in
   "env LC_ALL=C firewall-cmd --get-default-zone") printf "home-net\\n" ;;
   "env LC_ALL=C firewall-cmd --permanent --zone=home-net --query-service=ssdp") printf "yes\\n" ;;
   "env LC_ALL=C firewall-cmd --permanent --zone=home-net --query-port=50000/tcp") printf "no\\n"; exit 1 ;;
+  "env LC_ALL=C firewall-offline-cmd --zone=home-net --query-service=ssdp") printf "yes\\n" ;;
+  "env LC_ALL=C firewall-offline-cmd --zone=home-net --query-port=50000/tcp") printf "no\\n"; exit 1 ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o700 });
@@ -83,6 +85,8 @@ esac
     assert.equal(zone, "home-net");
     assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 0 }), true);
     assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 50000 }), false);
+    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 0 }, true), true);
+    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 50000 }, true), false);
     assert.throws(() => firewallRuleExists({ backend: "firewalld", zone: "other", port: 0 }), /Could not inspect/);
   } finally {
     if (original === undefined) delete process.env.PATH;

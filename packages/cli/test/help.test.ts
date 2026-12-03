@@ -22,7 +22,7 @@ test("each OS gets its own firewall steps, with the receiver's real path", () =>
 
 test("help shows exactly what `castable firewall` runs, so the two can't drift", () => {
   const win = networkHelp({ os: "win32", receiver: "C:\\$Apps\\castable-receiver.exe", port: undefined });
-  for (const line of windowsAdminLines("C:\\$Apps\\castable-receiver.exe", false)) assert.ok(win.includes(line), line);
+  for (const line of windowsAdminLines("C:\\$Apps\\castable-receiver.exe", undefined)) assert.ok(win.includes(line), line);
   assert.ok(!win.includes('"C:\\$Apps'), "a $ in the path is never inside PowerShell double quotes");
   assert.equal(shellLine({ say: "", program: "sudo", args: ["ufw", "allow", "1900/udp"] }), "sudo ufw allow 1900/udp");
 });

@@ -191,7 +191,7 @@ export function firewalldZone(): string {
   return result.output;
 }
 
-export function firewallRuleExists(rule: LinuxFirewallRule): boolean {
+export function firewallRuleExists(rule: LinuxFirewallRule, offline = false): boolean {
   if (rule.backend === "ufw") {
     const result = queryFirewall(["ufw", "show", "added"]);
     if (result.status !== 0) throw new Error("Could not inspect existing UFW rules.");
@@ -204,7 +204,8 @@ export function firewallRuleExists(rule: LinuxFirewallRule): boolean {
     });
   }
   const query = firewalldRuleArg("query", rule.port);
-  const result = queryFirewall(["firewall-cmd", "--permanent", `--zone=${rule.zone}`, query]);
+  const command = offline ? ["firewall-offline-cmd"] : ["firewall-cmd", "--permanent"];
+  const result = queryFirewall([...command, `--zone=${rule.zone}`, query]);
   if (result.status === 0 && result.output === "yes") return true;
   if (result.status === 1 && result.output === "no") return false;
   throw new Error("Could not inspect the existing firewalld rule.");

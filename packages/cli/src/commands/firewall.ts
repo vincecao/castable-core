@@ -1,10 +1,10 @@
-// castable firewall [--private]: let phones through this computer's firewall.
+// castable firewall: let phones through this computer's firewall.
 // castable firewall -D: take those rules out again (uninstall runs this too).
 
-import { firewallPlan, LEGACY_FIREWALL_NOTE, TRACKED_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "../firewall.ts";
+import { firewallPlan, LEGACY_FIREWALL_NOTE, shellLine, TRACKED_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "../firewall.ts";
 import { publicNetworks, thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
-import { askYes, confirm, lower, receiver, report, runStep, type Run } from "./io.ts";
+import { confirm, receiver, report, runStep, type Run } from "./io.ts";
 import { parseFlags } from "./meta.ts";
 
 /**
@@ -19,14 +19,27 @@ export function publicLeftMessage(nets: string[]): string | null {
   return (
     `${names} ${nets.length > 1 ? "are" : "is"} still set to Public, so phones on ${nets.length > 1 ? "those networks" : "that network"} ` +
     `still can't find the receiver: the firewall rule only covers Private networks. ` +
-    `Set it to Private — step 1 in \`castable help\` (Settings › Network & internet › Wi-Fi (or Ethernet) › your network › Network profile type: Private).`
+    `Only on a network you trust, set that specific connection to Private — step 1 in \`castable help\` (Settings › Network & internet › Wi-Fi (or Ethernet) › your network › Network profile type: Private).`
   );
+}
+
+export function showFirewallCommands(steps: readonly Step[]) {
+  console.log("Review these firewall commands carefully before confirming:");
+  for (const step of steps) {
+    for (const command of step.preview ?? [shellLine(step)]) console.log(`  ${command}`);
+  }
 }
 
 function runSteps(steps: Step[], again: string): string[] {
   return steps.flatMap((step) => {
-    const failed = runStep(step, again);
-    return failed ? [`${step.say}: ${failed}`] : [];
+    try {
+      const rule = step.removes;
+      if (rule && !sys.firewallRuleExists(rule, step.args[0] === "firewall-offline-cmd")) return [];
+      const failed = runStep(step, again);
+      return failed ? [`${step.say}: ${failed}`] : [];
+    } catch (error) {
+      return [`${step.say}: ${error}`];
+    }
   });
 }
 
@@ -36,62 +49,52 @@ export function removeFirewallRules(bin: string, steps: Step[], recorded: LinuxF
   return problems.length ? problems : sys.forgetFirewallRules(bin, recorded);
 }
 
-async function allow(bin: string, makePrivate: boolean): Promise<number> {
-  // Networks still Public after the question: the Private-only rule doesn't
-  // cover them, so "Done" would be the opposite of the truth.
-  let stillPublic: string[] = [];
-  if (os === "win32" && !makePrivate) {
-    const nets = publicNetworks(sys.windowsNetworkLines());
-    if (nets.length) {
-      const names = nets.map((n) => `"${n}"`).join(", ");
-      console.log(`${names} ${nets.length > 1 ? "are" : "is"} set to Public, so Windows hides this computer there.`);
-      makePrivate = await askYes("Set it to Private too? Only do this on a home or work network you trust.");
-      if (!makePrivate) stillPublic = nets;
-    }
-  }
-  const plan = firewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, makePrivate });
+async function allow(bin: string): Promise<number> {
+  const stillPublic = os === "win32" ? publicNetworks(sys.windowsNetworkLines()) : [];
+  const plan = firewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive });
   let zone: string | undefined;
+  const steps: { command: Step; rule?: LinuxFirewallRule }[] = [];
+  if (plan.steps.some((step) => step.rule)) console.log("Checking current firewall settings (read-only; may ask for your password).");
   for (const step of plan.steps) {
-    let command = step;
-    let rule: LinuxFirewallRule | undefined;
-    if (step.rule?.backend === "firewalld") {
-      zone ??= sys.firewalldZone();
-      rule = { backend: "firewalld", port: step.rule.port, zone };
-      command = { ...step, args: [...step.args, `--zone=${zone}`] };
-    } else if (step.rule) {
-      rule = { backend: "ufw", port: step.rule.port };
+    if (!step.rule) {
+      steps.push({ command: step });
+      continue;
     }
-    if (rule) {
-      const alreadyConfigured = sys.firewallRuleExists(rule);
-      sys.recordFirewallRules(bin, []);
-      if (alreadyConfigured) {
-        console.log(`Already configured: ${step.say}.`);
-        continue;
-      }
+    const { backend, port } = step.rule;
+    const rule: LinuxFirewallRule = backend === "ufw" ? { backend, port } : { backend, port, zone: zone ??= sys.firewalldZone() };
+    if (sys.firewallRuleExists(rule)) {
+      console.log(`Already configured: ${step.say}.`);
+      continue;
     }
+    const command = rule.backend === "firewalld" ? { ...step, args: [...step.args, `--zone=${rule.zone}`] } : step;
+    steps.push({ command, rule });
+  }
+  for (const note of plan.notes) console.log(`  · ${note}`);
+  if (!steps.length) return 0;
+  if (os === "linux") {
+    console.log(zone ? `Scope: firewalld zone ${zone}. Confirm it covers only the trusted LAN.` :
+      "Scope: all interfaces in UFW. Continue only if all attached networks are trusted; otherwise scope rules manually.");
+  }
+  showFirewallCommands(steps.map(({ command }) => command));
+  if (!(await confirm(false, "Apply the firewall commands shown above?"))) {
+    console.log("Nothing changed.");
+    return 0;
+  }
+  for (const { command, rule } of steps) {
+    // Recheck after the confirmation prompt so we never claim a rule an admin just added.
+    if (rule && sys.firewallRuleExists(rule)) continue;
+    if (rule) sys.recordFirewallRules(bin, [rule]);
     const failed = runStep(command, "castable firewall");
     if (failed) {
       console.error(`${failed} \`castable help\` shows the commands to run by hand.`);
       return 1;
     }
-    if (rule) {
-      try {
-        sys.recordFirewallRules(bin, [rule]);
-      } catch (error) {
-        const undo = undoFirewallPlan({ os, receiver: bin, port: undefined, has: sys.onPath, active: sys.firewallActive, recorded: [rule] });
-        return report([`Could not save the firewall rule record: ${error}`, ...runSteps(undo, "castable firewall")], "");
-      }
-    }
   }
-  if (plan.steps.length) {
-    console.log(os === "linux" ? "Firewall rules saved." :
-      publicLeftMessage(stillPublic) ?? "Done. Phones on this network can find the receiver now: no restart needed.");
-  }
-  for (const note of plan.notes) console.log(`  · ${note}`);
+  console.log(publicLeftMessage(stillPublic) ?? "Firewall rules saved. Test discovery from the sender.");
   return 0;
 }
 
-async function remove(bin: string, yes: boolean): Promise<number> {
+async function remove(bin: string): Promise<number> {
   const recorded = os === "linux" ? sys.readFirewallRules(bin) : undefined;
   const steps = undoFirewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, ...(recorded ? { recorded } : {}) });
   if (os === "linux") console.log(`  note: ${recorded ? TRACKED_FIREWALL_NOTE : LEGACY_FIREWALL_NOTE}`);
@@ -99,19 +102,19 @@ async function remove(bin: string, yes: boolean): Promise<number> {
     console.log(recorded ? "No recorded firewall rules to remove." : "No firewall removal commands found.");
     return 0;
   }
-  console.log("castable firewall -D will:");
-  for (const s of steps) console.log(`  · ${lower(s.say)}`);
-  if (os === "linux") console.log("  note: the rules are by port, so another app that needs UDP 1900 loses it too.");
-  if (!(await confirm(yes))) {
+  showFirewallCommands(steps);
+  if (os === "linux") console.log("These rules are shared by port; check that no other app still needs them.");
+  if (!(await confirm(false, "Remove the firewall rules shown above?"))) {
     console.log("Nothing changed.");
     return 0;
   }
-  return report(removeFirewallRules(bin, steps, recorded ?? [], "castable firewall -D"), recorded || os !== "linux" ? "Castable's firewall rules are removed." : "Firewall cleanup commands completed.");
+  return report(removeFirewallRules(bin, steps, recorded ?? [], "castable firewall -D"), "Castable's firewall rules are removed.");
 }
 
 export const firewall: Run = async (args) => {
   const bin = receiver();
   if (!bin) return 1;
   const f = parseFlags(args);
-  return f.undo ? remove(bin, f.yes) : allow(bin, f.private);
+  if (f.rest.length) return report(["Unsupported firewall arguments. Select a trusted network in system settings; Castable does not change network profiles."], "");
+  return f.undo ? remove(bin) : allow(bin);
 };

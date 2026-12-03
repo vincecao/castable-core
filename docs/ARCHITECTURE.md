@@ -223,6 +223,10 @@ announcement on a joined interface; it does not prove another device received it
 session. It tries the current TCP port first and publishes the actual port through the same watch.
 An explicit different TCP port is bound before either live listener is stopped, so a conflict
 leaves the existing receiver running. The SSDP port is independent of the advertised HTTP port.
+The bind keeps the original address and IPv6 scope; SSDP only advertises address families the
+socket actually serves. HTTP port ownership is exclusive, unlike SSDP's shared UDP port.
+Start, refresh, restart and shutdown do not run the CLI firewall planner or perform NAT mapping.
+DLNA HTTP is unauthenticated; embed on a trusted LAN or use loopback with SSDP disabled.
 
 **The actor** (`actor.rs`) is the only owner of the `Session`. HTTP handlers and the player send it
 messages over channels; it applies them in order, so there are no locks and no races on state.
@@ -377,29 +381,28 @@ an enabled Block rule. The README's "Phones can't find it" says the same for eve
 `screen`, `panel` or `terminal`). The usage line, `castable help`, the dispatcher and the status
 keys are all derived from it, so they can't disagree. `index.ts` maps each name to its runner, one
 module each, and every runner returns an exit code instead of exiting, so the status can run one
-and come back. Flags are parsed once (`parseFlags`: `-D`/`--delete`, `--yes`, `--private`). The
+and come back. Flags are parsed once (`parseFlags`: `-D`/`--delete`, `--yes`). The
 runners are thin: they gather facts, call a pure planner, show the plan, ask, and run it.
 
 | Command | Primitive (pure) | Reverse | Built from |
 | --- | --- | --- | --- |
-| `firewall [--private]` | `firewallPlan` (`firewall.ts`) | `-D`: `undoFirewallPlan` | |
+| `firewall` | `firewallPlan` (`firewall.ts`) | `-D`: `undoFirewallPlan` | |
 | `players [install NAME \| use NAME]` | `installPlan`, `playersText` (`players.ts`), `patchToml` | `-D [NAME]`: `removeCommand` over the ledger | |
 | `reset` | `resetPlan` (`cleanup.ts`) | | `players -D` (`removeInstalled`) + deletes |
 | `uninstall` | `uninstallPlan` (`cleanup.ts`) | | `firewall -D` + `reset` + the programs |
 | `setup` | the wizard (`wizard.ts`) | | `sys.installPlayer` + `recordInstalled` + `updateSettings`, as `players install`/`use` |
 
 - **firewall**: on Windows one elevated PowerShell (a UAC prompt via `Start-Process -Verb RunAs`,
-  the script passed as `-EncodedCommand`) removes every rule for `castable-receiver.exe` and allows
-  this copy on private networks, and, when asked (a prompt, or `--private`), sets Public networks to
-  Private; on macOS `sudo socketfilterfw --add/--unblockapp`; on Linux `sudo ufw allow` or
-  `firewall-cmd --add-service=ssdp --add-port`. `-D` takes them out (`--remove`, `ufw delete`,
-  `--remove-service`). Exit 2 from the Windows step means the prompt was declined. `castable help`
-  prints these same steps (`shellLine`), never a copy. On Linux, the CLI checks for a matching existing rule before
-  adding and recording a new rule. Cleanup uses the recorded backend, zone,
-  and ports, keeps the record after a failure, and
-  falls back to the current firewall for older installations with a note about manual cleanup.
-  Reset preserves the record and leaves a linked config folder intact when it holds those records.
-  Uninstall stops before deleting files when recorded firewall cleanup fails.
+  the script passed as `-EncodedCommand`) replaces only Castable's named rules for this
+  executable's SSDP and configured TCP port, limited to `LocalSubnet` on Private networks. It
+  does not change profiles or override existing policy. macOS uses `sudo socketfilterfw
+  --add/--unblockapp`; Linux uses `sudo ufw allow` or `firewall-cmd --add-service=ssdp --add-port`.
+  All changes and removals are previewed before a separate confirmation. On Linux, the CLI
+  records absent rules before applying them and does not claim existing rules. Cleanup uses
+  the recorded backend, zone and ports, treats already absent rules as cleaned and retains
+  the record after failure. It does not guess at legacy ownership. Reset preserves the record
+  and a linked config folder that holds it. Uninstall stops before deleting files if firewall
+  cleanup fails. Windows and macOS cleanup does not alter network privacy permissions.
 - **players**: `install` runs the player's `install` from players.toml only when it is brew or
   winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the
   ledger, then switches to it; anything else is shown as what to run by hand. `use` sets `player`

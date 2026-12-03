@@ -2,8 +2,9 @@ use crate::{http, ssdp, Discovery, DiscoveryStatus};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -25,16 +26,71 @@ pub(crate) struct Network {
     pub restart: mpsc::Receiver<Restart>,
 }
 
-pub(crate) async fn bind_http(addr: SocketAddr, fallback: bool) -> io::Result<(TcpListener, SocketAddr)> {
-    let listener = match TcpListener::bind(addr).await {
-        Err(e) if fallback && e.kind() == io::ErrorKind::AddrInUse && addr.port() != 0 => {
-            tracing::warn!(port = addr.port(), "HTTP port taken; using a free one");
-            TcpListener::bind(SocketAddr::new(addr.ip(), 0)).await?
+pub(crate) struct BoundHttp {
+    listener: TcpListener,
+    pub addr: SocketAddr,
+    ipv4: Option<Ipv4Addr>,
+}
+
+pub(crate) fn bind_http(mut addr: SocketAddr, fallback: bool) -> io::Result<BoundHttp> {
+    // TCP is not shared. On BSD, SO_REUSEADDR can allow a wildcard socket
+    // to overlap an existing specific-address listener.
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    socket.set_reuse_address(true)?;
+    #[cfg(windows)]
+    exclusive_address(&socket)?;
+    if let Err(error) = socket.bind(&addr.into()) {
+        let occupied = error.kind() == io::ErrorKind::AddrInUse;
+        // Winsock can report an exclusive reservation as WSAEACCES.
+        #[cfg(windows)]
+        let occupied = occupied || error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEACCES);
+        if !fallback || addr.port() == 0 || !occupied {
+            return Err(error);
         }
-        bound => bound?,
+        tracing::warn!(port = addr.port(), "HTTP port unavailable; using a free one");
+        addr.set_port(0);
+        socket.bind(&addr.into())?;
+    }
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    let ipv4 = match addr {
+        SocketAddr::V4(v4) => Some(*v4.ip()),
+        SocketAddr::V6(v6) if !socket.only_v6()? => {
+            if v6.ip().is_unspecified() {
+                Some(Ipv4Addr::UNSPECIFIED)
+            } else {
+                v6.ip().to_ipv4_mapped()
+            }
+        }
+        SocketAddr::V6(_) => None,
     };
-    let local = listener.local_addr()?;
-    Ok((listener, local))
+    let listener = TcpListener::from_std(socket.into())?;
+    let addr = listener.local_addr()?;
+    Ok(BoundHttp { listener, addr, ipv4 })
+}
+
+#[cfg(windows)]
+fn exclusive_address(socket: &Socket) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, WSAGetLastError, SOL_SOCKET, SO_EXCLUSIVEADDRUSE};
+    let enabled = 1i32;
+    // SAFETY: socket is live, and the option reads exactly one initialized int.
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&raw const enabled).cast(),
+            size_of_val(&enabled) as i32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        // SAFETY: WSAGetLastError reads this thread's last socket error.
+        Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+    }
 }
 
 struct Listeners {
@@ -51,14 +107,14 @@ impl Listeners {
 }
 
 impl Network {
-    fn listen(&mut self, listener: TcpListener, addr: SocketAddr) -> Listeners {
+    fn listen(&mut self, bound: BoundHttp) -> Listeners {
         let (stop, stopped) = watch::channel(false);
-        let http = tokio::spawn(serve(listener, self.ctx.clone(), stopped.clone()));
+        let http = tokio::spawn(serve(bound.listener, self.ctx.clone(), stopped.clone()));
         // Events before the new socket exists are covered by its initial announcement.
         self.refresh.borrow_and_update();
         let ssdp = tokio::spawn(ssdp::run(
             self.ctx.device.clone(),
-            addr,
+            ssdp::HttpEndpoint { port: bound.addr.port(), ipv4: bound.ipv4 },
             self.ssdp_port,
             stopped,
             self.refresh.clone(),
@@ -67,8 +123,9 @@ impl Network {
         Listeners { stop, http, ssdp }
     }
 
-    pub async fn run(mut self, listener: TcpListener, mut addr: SocketAddr) {
-        let mut running = Some(self.listen(listener, addr));
+    pub async fn run(mut self, bound: BoundHttp) {
+        let mut addr = bound.addr;
+        let mut running = Some(self.listen(bound));
         loop {
             let restart = tokio::select! {
                 biased;
@@ -76,10 +133,13 @@ impl Network {
                 request = self.restart.recv() => request,
             };
             let Some(Restart { port, reply }) = restart else { break };
-            let requested = SocketAddr::new(addr.ip(), port.map_or(addr.port(), NonZeroU16::get));
+            let mut requested = addr;
+            if let Some(port) = port {
+                requested.set_port(port.get());
+            }
             // A rejected port change must not disrupt the working listener.
             let prebound = if requested != addr {
-                match bind_http(requested, false).await {
+                match bind_http(requested, false) {
                     Ok(bound) => Some(bound),
                     Err(error) => {
                         let _ = reply.send(Err(error));
@@ -99,13 +159,13 @@ impl Network {
             }
             let result = match prebound {
                 Some(bound) => Ok(bound),
-                None => bind_http(requested, port.is_none()).await,
+                None => bind_http(requested, port.is_none()),
             };
             match result {
-                Ok((listener, bound)) => {
-                    addr = bound;
+                Ok(bound) => {
+                    addr = bound.addr;
                     Discovery::update(&self.discovery, DiscoveryStatus::Checking, Some(addr.port()), Vec::new());
-                    running = Some(self.listen(listener, addr));
+                    running = Some(self.listen(bound));
                     let _ = reply.send(Ok(addr));
                 }
                 Err(error) => {
@@ -117,6 +177,7 @@ impl Network {
         if let Some(listeners) = running {
             listeners.stop().await;
         }
+        Discovery::update(&self.discovery, DiscoveryStatus::Disabled, None, Vec::new());
     }
 }
 

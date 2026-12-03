@@ -5,6 +5,16 @@
 //! receives [`Command`]s from [`Receiver::commands`] and reports back through
 //! [`Handle::player_event`].
 //!
+//! # Network trust
+//!
+//! DLNA HTTP control is unauthenticated. Run it only on a trusted network;
+//! never forward its ports to the internet. The default HTTP bind accepts
+//! connections on all IPv4 interfaces; disabling SSDP does not restrict HTTP.
+//! For local-only embedding, bind `Config::http` to loopback and set
+//! `Config::ssdp_port` to `None`. Start, refresh and restart do not change the
+//! firewall, network profile or router. Only give the player media sources
+//! from senders you trust: URL admission is not an outbound network sandbox.
+//!
 //! ```no_run
 //! # async fn demo() -> std::io::Result<()> {
 //! let mut rx = castable_net::start(castable_net::Config::named("Living room")).await?;
@@ -86,6 +96,8 @@ pub enum DiscoveryStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discovery {
     pub status: DiscoveryStatus,
+    /// Increases with each change so asynchronously delivered snapshots can be ordered.
+    pub revision: u64,
     /// Actual TCP port, absent while rebinding or unable to listen.
     pub http_port: Option<u16>,
     /// Current IPv4 addresses for manual connection, not verified from another device.
@@ -98,7 +110,7 @@ impl Discovery {
             if current.status == status && current.http_port == http_port && current.addresses == addresses {
                 return false;
             }
-            *current = Self { status, http_port, addresses };
+            *current = Self { status, revision: current.revision + 1, http_port, addresses };
             true
         });
     }
@@ -200,11 +212,12 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let actor = actor::Actor::spawn(cmd_tx, views_tx);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let (listener, http_addr) = network::bind_http(config.http, true).await?;
+    let bound = network::bind_http(config.http, true)?;
+    let http_addr = bound.addr;
     let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });
     let status = if config.ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };
     let (discovery_tx, discovery) =
-        watch::channel(Discovery { status, http_port: Some(http_addr.port()), addresses: Vec::new() });
+        watch::channel(Discovery { status, revision: 0, http_port: Some(http_addr.port()), addresses: Vec::new() });
     let (refresh, refresh_rx) = watch::channel(());
     let (restart, requests) = mpsc::channel(1);
     let network = network::Network {
@@ -215,7 +228,7 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
         shutdown: shutdown_rx,
         restart: requests,
     };
-    tokio::spawn(network.run(listener, http_addr));
+    tokio::spawn(network.run(bound));
     tracing::info!(name = %device.friendly_name, udn = %device.udn, %http_addr, "receiver started");
     Ok(Receiver {
         commands,

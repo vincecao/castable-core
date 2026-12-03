@@ -183,8 +183,43 @@ async fn bad_subscriptions_are_refused() {
     let r = http(rx.http_addr, "SUBSCRIBE", "/evt/avt", &[("CALLBACK", "<http://127.0.0.1:1/>"), ("NT", "wrong")], "")
         .await;
     assert_eq!(r.status, 412);
+    let r = http(
+        rx.http_addr,
+        "SUBSCRIBE",
+        "/evt/avt",
+        &[("CALLBACK", "<http://192.0.2.20:49495/events>"), ("NT", "upnp:event")],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 412, "a callback cannot target a different host");
     let r = http(rx.http_addr, "SUBSCRIBE", "/evt/avt", &[("SID", "uuid:unknown")], "").await;
     assert_eq!(r.status, 412);
+}
+
+#[tokio::test]
+async fn http_only_exposes_dlna_routes_and_hands_only_web_media_to_the_player() {
+    let mut rx = castable_net::start(local_config()).await.unwrap();
+    let addr = rx.http_addr;
+    assert_eq!(http(addr, "GET", "/sample.mp4", &[], "").await.status, 404, "not a file server");
+    assert_eq!(http(addr, "CONNECT", "media.example.com:80", &[], "").await.status, 404, "not a proxy");
+    for uri in ["file:///example.mp4", "smb://192.0.2.20/share.mp4", "http://localhost/example.mp4"] {
+        let response = avt(addr, "SetAVTransportURI", &format!("<CurrentURI>{uri}</CurrentURI>")).await;
+        assert_eq!(response.status, 500);
+        assert!(response.body.contains("<errorCode>402</errorCode>"), "{}", response.body);
+        assert!(matches!(rx.commands.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+    let uri = "http://192.0.2.20/sample.mp4";
+    let response = avt(
+        addr,
+        "SetAVTransportURI",
+        &format!("<CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let PlayerCommand::Load { media, .. } = next_command(&mut rx.commands).await else {
+        panic!("expected a media load");
+    };
+    assert_eq!(media.url, uri);
 }
 
 #[cfg(unix)] // On Windows a reusable UDP socket can also bind non-exclusive ports.
@@ -271,6 +306,9 @@ async fn restart_rebinds_http_and_ssdp_without_replacing_the_receiver() {
     let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut block)).await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&block[..n]).contains(&format!("LOCATION: http://{bound}/desc.xml")));
     rx.handle.shutdown().await;
+    assert_eq!(rx.discovery.borrow().http_port, None);
+    assert!(rx.discovery.borrow().addresses.is_empty());
+    assert_eq!(rx.discovery.borrow().status, DiscoveryStatus::Disabled);
     assert!(TcpStream::connect(bound).await.is_err());
     assert_eq!(rx.handle.restart_network(None).await.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
 }
@@ -281,7 +319,7 @@ async fn an_explicit_port_change_preserves_the_listener_on_conflict() {
     let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let requested = taken.local_addr().unwrap();
     let port = NonZeroU16::new(requested.port());
-    assert_eq!(rx.handle.restart_network(port).await.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+    assert!(rx.handle.restart_network(port).await.is_err());
     assert_eq!(http(rx.http_addr, "GET", "/desc.xml", &[], "").await.status, 200);
     assert_eq!(rx.discovery.borrow().http_port, Some(rx.http_addr.port()));
 
@@ -293,6 +331,51 @@ async fn an_explicit_port_change_preserves_the_listener_on_conflict() {
     assert_eq!(rx.discovery.borrow().http_port, Some(rebound.port()));
     assert_eq!(http(rebound, "GET", "/desc.xml", &[], "").await.status, 200);
     rx.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_wildcard_rebind_cannot_claim_another_listeners_port() {
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reserved = occupied.local_addr().unwrap();
+    let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, reserved.port()));
+    let rx = castable_net::start(Config { http: wildcard, ..local_config() }).await.unwrap();
+    assert_ne!(rx.http_addr.port(), reserved.port(), "startup must not share the occupied port");
+    let mut endpoint = reserved;
+    endpoint.set_port(rx.http_addr.port());
+    assert!(rx.handle.restart_network(NonZeroU16::new(reserved.port())).await.is_err());
+    assert_eq!(http(endpoint, "GET", "/desc.xml", &[], "").await.status, 200);
+    assert_eq!(rx.discovery.borrow().http_port, Some(endpoint.port()));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ipv4_search_can_reach_a_dual_stack_http_listener() {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut rx =
+        castable_net::start(Config { http: "[::]:0".parse().unwrap(), ssdp_port: Some(port), ..local_config() })
+            .await
+            .unwrap();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, rx.http_addr.port()));
+    // The machine's IPV6_V6ONLY default controls whether this socket is dual stack.
+    let dual_stack = TcpStream::connect(addr).await.is_ok();
+    tokio::time::timeout(Duration::from_secs(2), rx.discovery.wait_for(|d| d.status != DiscoveryStatus::Checking))
+        .await
+        .unwrap()
+        .unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let search = b"M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: upnp:rootdevice\r\n\r\n";
+    client.send_to(search, ("127.0.0.1", port)).await.unwrap();
+    let mut block = [0; 2048];
+    let answer = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut block)).await;
+    if dual_stack {
+        let (n, _) = answer.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&block[..n]).contains(&format!("LOCATION: http://{addr}/desc.xml")));
+        assert_eq!(http(addr, "GET", "/desc.xml", &[], "").await.status, 200);
+    } else {
+        assert!(answer.is_err(), "IPv6-only listeners cannot advertise IPv4");
+    }
 }
 
 /// An app draws its screen from `views`; presses on that screen come back
