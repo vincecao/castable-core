@@ -46,6 +46,7 @@ export const views = [
   },
   {
     "durationSecs": 1500.0,
+    "format": "mp4",
     "gen": 1,
     "media": {
       "delivery": {
@@ -66,7 +67,9 @@ export const views = [
     "volume": 50
   },
   {
+    "downloadBps": 8500000,
     "durationSecs": 1500.0,
+    "format": "hls",
     "gen": 1,
     "info": {
       "audio": {
@@ -147,7 +150,9 @@ export const views = [
     "volume": 50
   },
   {
+    "downloadBps": 8500000,
     "durationSecs": 1500.0,
+    "format": "hls",
     "gen": 1,
     "info": {
       "audio": {
@@ -228,7 +233,9 @@ export const views = [
     "volume": 50
   },
   {
+    "downloadBps": 8500000,
     "durationSecs": 1500.0,
+    "format": "hls",
     "gen": 1,
     "info": {
       "audio": {
@@ -309,7 +316,9 @@ export const views = [
     "volume": 50
   },
   {
+    "downloadBps": 8500000,
     "durationSecs": 1500.0,
+    "format": "hls",
     "gen": 1,
     "info": {
       "audio": {
@@ -392,6 +401,7 @@ export const views = [
   },
   {
     "durationSecs": 1500.0,
+    "format": "hls",
     "gen": 1,
     "info": {
       "audio": {
@@ -529,6 +539,7 @@ export const views = [
     "volume": 50
   },
   {
+    "format": "hls",
     "gen": 2,
     "media": {
       "delivery": {
@@ -548,6 +559,7 @@ export const views = [
     "volume": 50
   },
   {
+    "format": "mpegts",
     "gen": 3,
     "media": {
       "delivery": {

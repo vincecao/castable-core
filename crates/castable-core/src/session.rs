@@ -56,6 +56,8 @@ pub struct Cast {
     buffered_seek_serial: u64,
     /// What the player reported about the media (resolution, codecs, ...).
     pub info: MediaInfo,
+    format_hint: Option<&'static str>,
+    download_bps: Option<u64>,
     /// Playback speed (1.0 is normal).
     pub rate: f64,
     /// The tracks the player found, with the selected ones marked.
@@ -164,6 +166,12 @@ pub enum PhaseView<'a> {
         buffered_seek_pending: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         info: Option<&'a MediaInfo>,
+        /// Container reported by the player, or inferred from the sender's media descriptor.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        format: Option<&'a str>,
+        /// Latest measured input throughput in bits per second.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        download_bps: Option<u64>,
         /// A short quality badge from `info`: "1080p · HDR10".
         #[serde(skip_serializing_if = "Option::is_none")]
         quality_label: Option<String>,
@@ -248,6 +256,12 @@ pub enum PlayerEvent {
         )]
         duration: Option<Duration>,
     },
+    /// Latest measured input throughput in bits per second, or unknown.
+    DownloadSpeed {
+        gen: Gen,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bps: Option<u64>,
+    },
     /// Whether the player supports an absolute seek rather than only its cache.
     Seekability {
         gen: Gen,
@@ -296,6 +310,7 @@ impl PlayerEvent {
             PlayerEvent::Loaded { .. } => "loaded",
             PlayerEvent::LoadFailed { .. } => "load_failed",
             PlayerEvent::Progress { .. } => "progress",
+            PlayerEvent::DownloadSpeed { .. } => "download_speed",
             PlayerEvent::Seekability { .. } => "seekability",
             PlayerEvent::BufferedSeekRanges { .. } => "buffered_seek_ranges",
             PlayerEvent::BufferedSeekFinished { .. } => "buffered_seek_finished",
@@ -311,6 +326,7 @@ impl PlayerEvent {
             PlayerEvent::Loaded { gen, .. }
             | PlayerEvent::LoadFailed { gen, .. }
             | PlayerEvent::Progress { gen, .. }
+            | PlayerEvent::DownloadSpeed { gen, .. }
             | PlayerEvent::Seekability { gen, .. }
             | PlayerEvent::BufferedSeekRanges { gen, .. }
             | PlayerEvent::BufferedSeekFinished { gen, .. }
@@ -533,6 +549,8 @@ impl Session {
                 buffered_seek_ranges: cast.buffered_ranges(),
                 buffered_seek_pending: cast.buffered_seek_pending.is_some(),
                 info: Some(&cast.info).filter(|i| !i.is_empty()),
+                format: cast.info.container.as_deref().or(cast.format_hint),
+                download_bps: if *playback == Playback::Stopped { None } else { cast.download_bps },
                 quality_label: cast.info.short_label(),
                 rate: cast.rate,
                 tracks: &cast.tracks,
@@ -601,6 +619,8 @@ impl Phase {
             buffered_seek_pending: None,
             buffered_seek_serial: 0,
             info: MediaInfo::default(),
+            format_hint: media.format(),
+            download_bps: None,
             rate: 1.0,
             tracks: Vec::new(),
         };
@@ -668,6 +688,7 @@ impl Phase {
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
                 cast.position = Duration::ZERO;
                 cast.buffered_seek_pending = None;
+                cast.download_bps = None;
                 let commands = if playback == Playback::Stopped { vec![] } else { vec![P::Stop] };
                 ok((Phase::Loaded { cast, playback: Playback::Stopped }, commands))
             }
@@ -794,6 +815,14 @@ impl Phase {
                 }
                 (Phase::Loaded { cast, playback }, vec![])
             }
+            (mut phase @ (Phase::Loading { .. } | Phase::Loaded { .. }), PlayerEvent::DownloadSpeed { bps, .. }) => {
+                let cast = match &mut phase {
+                    Phase::Loading { cast, .. } | Phase::Loaded { cast, .. } => cast,
+                    _ => unreachable!(),
+                };
+                cast.download_bps = bps;
+                (phase, vec![])
+            }
             (mut phase @ (Phase::Loading { .. } | Phase::Loaded { .. }), PlayerEvent::Seekability { seekable, .. }) => {
                 let cast = match &mut phase {
                     Phase::Loading { cast, .. } | Phase::Loaded { cast, .. } => cast,
@@ -829,6 +858,7 @@ impl Phase {
             (Phase::Loaded { mut cast, playback: Playback::Playing }, PlayerEvent::Ended { .. }) => {
                 cast.position = Duration::ZERO;
                 cast.buffered_seek_pending = None;
+                cast.download_bps = None;
                 (Phase::Loaded { cast, playback: Playback::Stopped }, vec![PlayerCommand::Stop])
             }
             // Facts about the media: kept with the cast, no state change.

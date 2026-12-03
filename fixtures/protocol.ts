@@ -98,6 +98,15 @@ export const protocol = {
       "type": "progress"
     },
     {
+      "bps": 8500000,
+      "gen": 1,
+      "type": "downloadSpeed"
+    },
+    {
+      "gen": 1,
+      "type": "downloadSpeed"
+    },
+    {
       "gen": 1,
       "seekable": false,
       "type": "seekability"

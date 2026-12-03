@@ -306,6 +306,7 @@ async fn run(
     for (id, name) in [(1, "duration"), (2, "time-pos"), (3, "track-list"), (4, "seekable"), (5, "partially-seekable")]
         .into_iter()
         .chain(INFO_PROPERTIES.iter().copied())
+        .chain([(6, "cache-speed")])
     {
         let watch = format!(r#"{{"command":["observe_property",{id},"{name}"]}}"#);
         let _ = write.write_all(format!("{watch}\n").as_bytes()).await;
@@ -685,6 +686,10 @@ fn read_event(
             *last_progress = Instant::now();
             Some(PlayerEvent::Progress { gen, position, duration: *duration })
         }
+        (Some("property-change"), Some("cache-speed")) if *loaded => {
+            let bps = msg["data"].as_u64().and_then(|bytes| bytes.checked_mul(8));
+            Some(PlayerEvent::DownloadSpeed { gen, bps })
+        }
         (Some("property-change"), Some("track-list")) => {
             Some(PlayerEvent::Tracks { gen, tracks: tracks(msg["data"].as_array()?) })
         }
@@ -789,6 +794,18 @@ mod tests {
         // The next file starts clean: a stale `false` from before its load is ignored.
         assert_eq!(feed(json!({"event":"end-file","reason":"stop"})), None);
         assert_eq!(feed(change("seekable", false)), None);
+    }
+
+    #[test]
+    fn cache_speed_reports_bits_per_second_for_the_loaded_file_only() {
+        let (mut loaded, mut duration, mut last) = (false, None, Instant::now());
+        let mut feed = |msg| read_event(Gen(1), &msg, OnReplace::KeepRunning, &mut loaded, &mut duration, &mut last);
+        let change = |data| json!({"event": "property-change", "name": "cache-speed", "data": data});
+        assert_eq!(feed(change(json!(100_000))), None);
+        feed(json!({"event": "file-loaded"}));
+        for (data, bps) in [(json!(100_000), Some(800_000)), (json!(0), Some(0)), (json!(null), None)] {
+            assert_eq!(feed(change(data)), Some(PlayerEvent::DownloadSpeed { gen: Gen(1), bps }));
+        }
     }
 
     #[test]
