@@ -397,14 +397,22 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
 - **firewall**: on Windows one elevated PowerShell (a UAC prompt via `Start-Process -Verb RunAs`,
   the script passed as `-EncodedCommand`) replaces only Castable's named rules for this
   executable's SSDP and configured TCP port, limited to `LocalSubnet` on Private networks. It
-  does not change profiles or override existing policy. macOS uses `sudo socketfilterfw
-  --add/--unblockapp`; Linux uses `sudo ufw allow` or `firewall-cmd --add-service=ssdp --add-port`.
-  All changes and removals are previewed before a separate confirmation. On Linux, a rule
-  is recorded as owned only after a successful add. Cleanup uses the recorded backend, zone
-  and ports, checks runtime and permanent firewalld rules independently, and retains the
-  record after failure. Reset preserves the record and a linked config folder that holds it.
-  Uninstall stops before deleting files if firewall cleanup fails. Windows and macOS
-  cleanup does not alter network privacy permissions.
+  does not change profiles or override existing policy. Its rule IDs are per executable path, so
+  two copies keep independent rules. macOS uses `sudo socketfilterfw --add/--unblockapp`; Linux
+  uses `sudo ufw allow` or `firewall-cmd --add-service=ssdp --add-port`.
+  All changes and removals are previewed before a separate confirmation. firewalld is changed one
+  store at a time (saved, then running) and never reloaded: `--reload` would replace the running
+  configuration and drop rules that exist only there. A Linux rule is recorded as owned only
+  after a successful add, and per store (`firewalld-<store>-<port>-<zone>`), so an entry an
+  administrator already had in one store is never removed with the other. A record without a
+  store (older releases) covers both. Cleanup uses the recorded backend, zone, ports and stores,
+  and retains the record after failure. Reset preserves the record and a linked config folder
+  that holds it. Uninstall stops before deleting files if firewall cleanup fails. Windows and
+  macOS cleanup does not alter network privacy permissions.
+  `firewall -D` and uninstall then offer, apart from the owned rules and default No, what they
+  cannot prove is still theirs: a still-matching Linux add that was interrupted before its record
+  was kept (a `.pending` receipt), or Windows rules whose ID is the hash of a program path that no
+  longer exists (a moved or deleted copy). Each is shown with its exact commands, path and IDs.
   `firewall -D --legacy` is a separate, opt-in preview for unrecorded rules matching the exact
   Windows executable or the current Linux ports and default zone. Uninstall never assumes
   legacy ownership.

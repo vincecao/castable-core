@@ -22,14 +22,20 @@ export interface FirewallFacts {
   active?: (program: string) => boolean | undefined;
 }
 
-type UfwRule = { backend: "ufw"; port: number; zone?: never };
-type FirewalldRule = { backend: "firewalld"; port: number; zone: string };
+type UfwRule = { backend: "ufw"; port: number; zone?: never; scope?: never };
+type FirewalldTarget = { backend: "firewalld"; port: number; zone: string };
+
+export type FirewalldStore = "permanent" | "runtime" | "offline";
+/** The stores a record can own; `offline` only removes. */
+export type FirewalldScope = Exclude<FirewalldStore, "offline">;
+/** A record without a scope (older releases) covers both stores. */
+type FirewalldRule = FirewalldTarget & { scope?: FirewalldScope };
 
 /** Saved rules have a backend-specific identity. Port zero identifies SSDP. */
 export type LinuxFirewallRule = UfwRule | FirewalldRule;
 
-export type FirewalldStore = "permanent" | "runtime" | "offline";
-export type LinuxFirewallRemoval = UfwRule | (FirewalldRule & { readonly store: FirewalldStore });
+type FirewalldRemoval = FirewalldTarget & { readonly store: FirewalldStore };
+export type LinuxFirewallRemoval = UfwRule | FirewalldRemoval;
 
 export function firewalldCommand(store: FirewalldStore): string[] {
   switch (store) {
@@ -40,7 +46,12 @@ export function firewalldCommand(store: FirewalldStore): string[] {
 }
 
 /** A planned add has a backend and port. The CLI resolves the firewalld zone before execution. */
-type LinuxFirewallTarget = { backend: LinuxFirewallRule["backend"]; port: number };
+type LinuxFirewallTarget =
+  | { backend: "ufw"; port: number }
+  | { backend: "firewalld"; port: number; scope: FirewalldScope };
+
+/** firewalld is changed one store at a time: saved configuration first, then the running one. */
+const FIREWALLD_ADD_STORES: readonly FirewalldScope[] = ["permanent", "runtime"];
 
 export const FIREWALL_RULES_DIR = "firewall-rules";
 export const LEGACY_FIREWALL_NOTE = "No recorded rules. To review matching older rules separately, run `castable firewall -D --legacy`.";
@@ -49,18 +60,21 @@ export const TRACKED_FIREWALL_NOTE = "Cleanup covers recorded rules. To review m
 export const validFirewallZone = (zone: string) => /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(zone);
 
 export function ruleKey(rule: LinuxFirewallRule): string {
-  const key = `${rule.backend}-${rule.port}`;
-  return rule.backend === "firewalld" ? `${key}-${rule.zone}` : key;
+  return rule.backend === "firewalld"
+    ? `firewalld-${rule.scope ? `${rule.scope}-` : ""}${rule.port}-${rule.zone}`
+    : `ufw-${rule.port}`;
 }
 
 export function parseRuleKey(key: string): LinuxFirewallRule | null {
-  const match = /^(ufw|firewalld)-(0|[1-9][0-9]{0,4})(?:-(.+))?$/.exec(key);
+  const match = /^(ufw|firewalld)-(?:(permanent|runtime)-)?(0|[1-9][0-9]{0,4})(?:-(.+))?$/.exec(key);
   if (!match) return null;
-  const [, backend, value, zone] = match;
+  const [, backend, scope, value, zone] = match;
   const port = Number(value);
   if (port > 65535) return null;
-  if (backend === "ufw" && zone === undefined) return { backend, port };
-  if (backend === "firewalld" && zone && validFirewallZone(zone)) return { backend, port, zone };
+  if (backend === "ufw" && zone === undefined && scope === undefined) return { backend, port };
+  if (backend === "firewalld" && zone && validFirewallZone(zone)) {
+    return { backend, port, zone, ...(scope ? { scope: scope as FirewalldScope } : {}) };
+  }
   return null;
 }
 
@@ -87,8 +101,11 @@ export interface Plan {
   notes: string[];
 }
 
+/** PowerShell reads all of these as single quotes; doubling one inside '...' keeps it literal. */
+const PS_SINGLE_QUOTES = /['\u2018\u2019\u201A\u201B]/g;
+
 /** A PowerShell string literal. */
-const psQuote = (s: string) => `'${s.replaceAll("'", "''")}'`;
+const psQuote = (s: string) => `'${s.replace(PS_SINGLE_QUOTES, "$&$&")}'`;
 
 /** What `-EncodedCommand` takes: the script in UTF-16LE, base64. */
 export const encodePs = (script: string) => Buffer.from(script, "utf16le").toString("base64");
@@ -104,18 +121,15 @@ export const WIN_DECLINED = 2;
 export const WIN_RULES = "Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule";
 type WindowsRules = { readonly path: string; readonly ssdp: string; readonly http: string };
 
+/** Rule IDs are per executable path, so two copies of Castable keep independent rules. */
 function windowsRules(receiver: string): WindowsRules {
   const path = win32.resolve(receiver);
   const suffix = createHash("sha256").update(path.toLowerCase()).digest("hex").slice(0, 24);
-  return {
-    path,
-    ssdp: `'Castable.DLNA.SSDP.${suffix}'`,
-    http: `'Castable.DLNA.HTTP.${suffix}'`,
-  };
+  return { path, ssdp: `Castable.DLNA.SSDP.${suffix}`, http: `Castable.DLNA.HTTP.${suffix}` };
 }
 
 function removeWindowsRules({ ssdp, http }: WindowsRules): string {
-  return `Get-NetFirewallRule -PolicyStore PersistentStore -Name ${ssdp},${http} -ErrorAction SilentlyContinue | Remove-NetFirewallRule`;
+  return `Get-NetFirewallRule -PolicyStore PersistentStore -Name ${psQuote(ssdp)},${psQuote(http)} -ErrorAction SilentlyContinue | Remove-NetFirewallRule`;
 }
 
 /** Runs `body` as administrator (one UAC prompt); exit 0 done, 1 failed, WIN_DECLINED when the prompt is declined. */
@@ -136,9 +150,9 @@ export function windowsAdminLines(receiver: string, port: number | undefined): s
   const scope = `-Direction Inbound -Action Allow -Profile Private -RemoteAddress LocalSubnet -Program ${psQuote(rules.path)}`;
   return [
     removeWindowsRules(rules),
-    `New-NetFirewallRule -Name ${rules.ssdp} -DisplayName 'Castable DLNA discovery' -Protocol UDP -LocalPort 1900 ${scope} | Out-Null`,
+    `New-NetFirewallRule -Name ${psQuote(rules.ssdp)} -DisplayName 'Castable DLNA discovery' -Protocol UDP -LocalPort 1900 ${scope} | Out-Null`,
     ...(port === 0 ? [] : [
-      `New-NetFirewallRule -Name ${rules.http} -DisplayName 'Castable DLNA control' -Protocol TCP -LocalPort ${port ?? 49494} ${scope} | Out-Null`,
+      `New-NetFirewallRule -Name ${psQuote(rules.http)} -DisplayName 'Castable DLNA control' -Protocol TCP -LocalPort ${port ?? 49494} ${scope} | Out-Null`,
     ]),
   ];
 }
@@ -190,8 +204,6 @@ function linuxPorts(port: number | undefined): number[] {
   return port === 0 ? [0] : [0, port ?? 49494];
 }
 
-const reloadFirewalld = (): Step => ({ say: "Reloading firewalld", program: "sudo", args: ["firewall-cmd", "--reload"] });
-
 function linux(f: FirewallFacts): Plan {
   const { which, installed, off, unknown } = linuxFirewall(f);
   if (!which) {
@@ -213,13 +225,22 @@ function linux(f: FirewallFacts): Plan {
     notes.push(`Couldn't verify that ${which} is running. If discovery is still blocked, check its status.`);
   }
 
-  const steps = linuxPorts(f.port).map((port): Step => ({
-    say: `Allowing ${port ? `TCP ${port}` : "UDP 1900"} in ${which}`,
-    program: "sudo",
-    args: which === "ufw" ? ["ufw", "allow", ufwPort(port)] : ["firewall-cmd", "--permanent", firewalldRuleArg("add", port)],
-    linux: { kind: "add", target: { backend: which, port } },
-  }));
-  if (which === "firewalld") steps.push(reloadFirewalld());
+  const what = (port: number) => port ? `TCP ${port}` : "UDP 1900";
+  // firewalld: each store is changed directly. `--reload` would replace the running
+  // configuration, dropping rules that exist only there (an administrator's or another app's).
+  const steps = linuxPorts(f.port).flatMap((port): Step[] => which === "ufw"
+    ? [{
+        say: `Allowing ${what(port)} in ufw`,
+        program: "sudo",
+        args: ["ufw", "allow", ufwPort(port)],
+        linux: { kind: "add", target: { backend: "ufw", port } },
+      }]
+    : FIREWALLD_ADD_STORES.map((scope): Step => ({
+        say: `Allowing ${what(port)} in firewalld (${scope === "permanent" ? "saved configuration" : "running configuration"})`,
+        program: "sudo",
+        args: [...firewalldCommand(scope), firewalldRuleArg("add", port)],
+        linux: { kind: "add", target: { backend: "firewalld", port, scope } },
+      })));
   return { steps, notes };
 }
 
@@ -247,7 +268,7 @@ function windowsLegacyRules(receiver: string): string {
   const { path, ssdp, http } = windowsRules(receiver);
   return "Get-NetFirewallApplicationFilter -PolicyStore PersistentStore | " +
     `Where-Object { [Environment]::ExpandEnvironmentVariables($_.Program) -eq ${psQuote(path)} } | ` +
-    `Get-NetFirewallRule | Where-Object { $_.Name -notin ${ssdp},${http} }`;
+    `Get-NetFirewallRule | Where-Object { $_.Name -notin ${psQuote(ssdp)},${psQuote(http)} }`;
 }
 
 export function windowsLegacyQuery(receiver: string): string {
@@ -260,6 +281,31 @@ export function legacyWindowsFirewallPlan(receiver: string, names: readonly stri
   return windowsElevated("Removing the selected older firewall rules for this executable", [line]);
 }
 
+/** Read-only: every local rule this command could have named, with the program it points at. */
+export const WINDOWS_OWNED_QUERY =
+  "ConvertTo-Json -InputObject @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore | " +
+  "ForEach-Object { $program = $_.Program; $_ | Get-NetFirewallRule | Where-Object { $_.Name -like 'Castable.DLNA.*' } | " +
+  "ForEach-Object { [pscustomobject]@{ Name = $_.Name; DisplayName = $_.DisplayName; Program = [Environment]::ExpandEnvironmentVariables($program) } } }) -Compress";
+
+export interface WindowsOwnedRule { readonly Name: string; readonly DisplayName: string; readonly Program: string }
+
+/**
+ * Rules this command made for a copy of Castable whose executable is gone (moved or deleted).
+ * The ID must be the hash of the rule's own program path, so a lookalike name is never picked.
+ * A live copy, which keeps its own pair, is never listed.
+ */
+export function staleWindowsRules(rules: readonly WindowsOwnedRule[], exists: (path: string) => boolean): WindowsOwnedRule[] {
+  return rules.filter((rule) => {
+    const { ssdp, http } = windowsRules(rule.Program);
+    return (rule.Name === ssdp || rule.Name === http) && !exists(rule.Program);
+  });
+}
+
+export function staleWindowsFirewallPlan(names: readonly string[]): Step {
+  const line = `Get-NetFirewallRule -PolicyStore PersistentStore -Name ${names.map(psQuote).join(",")} -ErrorAction SilentlyContinue | Remove-NetFirewallRule`;
+  return windowsElevated("Removing Castable's firewall rules for copies that no longer exist (Windows asks for permission)", [line]);
+}
+
 /** Candidate port rules have no ownership marker. The caller must show and confirm actual matches. */
 export function legacyLinuxFirewallRules(port: number | undefined, hasUfw: boolean, zone: string | undefined): LinuxFirewallRule[] {
   const ports = linuxPorts(port);
@@ -269,11 +315,28 @@ export function legacyLinuxFirewallRules(port: number | undefined, hasUfw: boole
   ];
 }
 
+/**
+ * What to remove for a record. A firewalld record from an older release has no scope and
+ * covers both stores; a scoped one covers only the store it added to, so a rule an
+ * administrator already had in the other store stays.
+ */
 export function linuxRemovalTargets(rules: readonly LinuxFirewallRule[], offline: boolean): LinuxFirewallRemoval[] {
-  const stores: readonly FirewalldStore[] = offline ? ["offline"] : ["permanent", "runtime"];
-  return rules.flatMap((rule): LinuxFirewallRemoval[] =>
-    rule.backend === "ufw" ? [rule] : stores.map((store) => ({ ...rule, store })));
+  const seen = new Set<string>();
+  return rules.flatMap((rule): LinuxFirewallRemoval[] => {
+    if (rule.backend === "ufw") return [rule];
+    const stores: readonly FirewalldStore[] = offline
+      ? rule.scope === "runtime" ? [] : ["offline"]
+      : rule.scope ? [rule.scope] : ["permanent", "runtime"];
+    return stores.map((store): FirewalldRemoval => ({ backend: "firewalld", port: rule.port, zone: rule.zone, store }));
+  }).filter((target) => {
+    const key = removalKey(target);
+    return !seen.has(key) && seen.add(key);
+  });
 }
+
+/** Identity of one removal: records and candidates that cover it agree on this. */
+export const removalKey = (target: LinuxFirewallRemoval): string =>
+  target.backend === "ufw" ? ruleKey(target) : `${ruleKey(target)}:${target.store}`;
 
 export function linuxRemovalStep(target: LinuxFirewallRemoval): Step {
   const args = target.backend === "ufw"

@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { dirname, join, delimiter, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { FIREWALL_RULES_DIR, firewalldCommand, firewalldRuleArg, parseRuleKey, ruleKey, ufwPort, validFirewallZone, WIN_RULES, windowsLegacyQuery, type FirewalldStore, type LinuxFirewallRule } from "./firewall.ts";
+import { FIREWALL_RULES_DIR, firewalldCommand, firewalldRuleArg, parseRuleKey, ruleKey, staleWindowsRules, ufwPort, validFirewallZone, WIN_RULES, WINDOWS_OWNED_QUERY, windowsLegacyQuery, type FirewalldStore, type LinuxFirewallRemoval, type LinuxFirewallRule, type WindowsOwnedRule } from "./firewall.ts";
 import type { Paths } from "./cleanup.ts";
 import { LEDGER_FILE, parseLedger, withInstalled, without, type Installed } from "./players.ts";
 import { patchToml, RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
@@ -192,7 +192,7 @@ export function firewalldZone(offline = false): string {
   return result.output;
 }
 
-export function firewallRuleExists(rule: LinuxFirewallRule, store: FirewalldStore = "permanent"): boolean {
+export function firewallRuleExists(rule: LinuxFirewallRule | LinuxFirewallRemoval, store: FirewalldStore = "permanent"): boolean {
   if (rule.backend === "ufw") {
     const result = queryFirewall(["ufw", "show", "added"]);
     if (result.status !== 0) throw new Error("Could not inspect existing UFW rules.");
@@ -436,18 +436,26 @@ export function windowsNetworkLines(): string[] {
   }
 }
 
-export function windowsLegacyFirewallRules(receiver: string): { Name: string; DisplayName: string }[] {
-  const script = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
-    windowsLegacyQuery(receiver);
+/** Run a read-only PowerShell query that prints JSON rows with these string fields. */
+function windowsRows<K extends string>(query: string, keys: readonly K[]): Record<K, string>[] {
+  const script = `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${query}`;
   const text = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
     encoding: "utf8", timeout: 20_000, windowsHide: true,
   });
-  const rules: unknown = JSON.parse(text);
-  if (!Array.isArray(rules) || !rules.every((rule): rule is { Name: string; DisplayName: string } =>
-    typeof rule?.Name === "string" && typeof rule?.DisplayName === "string")) {
+  const rows: unknown = JSON.parse(text);
+  if (!Array.isArray(rows) || !rows.every((row): row is Record<K, string> => keys.every((key) => typeof row?.[key] === "string"))) {
     throw new Error("Could not read the matching Windows firewall rules.");
   }
-  return rules;
+  return rows;
+}
+
+export function windowsLegacyFirewallRules(receiver: string): { Name: string; DisplayName: string }[] {
+  return windowsRows(windowsLegacyQuery(receiver), ["Name", "DisplayName"]);
+}
+
+/** Local rules this command named, for copies of Castable whose executable no longer exists. */
+export function windowsStaleFirewallRules(): WindowsOwnedRule[] {
+  return staleWindowsRules(windowsRows(WINDOWS_OWNED_QUERY, ["Name", "DisplayName", "Program"]), existsSync);
 }
 
 /** The saved port, if the receiver can say where settings are. */
@@ -608,6 +616,41 @@ export function forgetFirewallRules(bin: string, rules: readonly LinuxFirewallRu
     return error ? [`Could not clear firewall record (${error}).`] : [];
   });
   return problems;
+}
+
+const PENDING_RULE = /^\.(.+)\.[0-9a-f-]{36}\.pending$/;
+
+/**
+ * Adds that started but never confirmed: the process ended between the firewall command and
+ * the record, so the rule may or may not exist. Never owned until the person says so.
+ */
+export function readPendingFirewallRules(bin: string): LinuxFirewallRule[] {
+  try {
+    const seen = new Map<string, LinuxFirewallRule>();
+    for (const name of readdirSync(firewallRulesDir(bin))) {
+      const rule = parseRuleKey(PENDING_RULE.exec(name)?.[1] ?? "");
+      if (rule) seen.set(ruleKey(rule), rule);
+    }
+    return [...seen.values()];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/** Drop every pending add once the person has decided what to do about it. */
+export function forgetPendingFirewallRules(bin: string): string[] {
+  const dir = firewallRulesDir(bin);
+  try {
+    return readdirSync(dir).flatMap((name) => {
+      if (!PENDING_RULE.test(name)) return [];
+      const error = removeFile(join(dir, name));
+      return error ? [`Could not clear a pending firewall record (${error}).`] : [];
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
 }
 
 const ledgerPath = (bin: string) => join(castableDir(bin), LEDGER_FILE);

@@ -9,7 +9,7 @@ import { resetPlan, uninstallPlan, type ResetFacts, type ResetPlan } from "../cl
 import { removalLine, removalsOf } from "../players.ts";
 import { thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
-import { firewalldOffline, removeFirewallRules, showFirewallCommands } from "./firewall.ts";
+import { firewalldOffline, removeFirewallRules, reviewLeftovers, showFirewallCommands } from "./firewall.ts";
 import { confirm, receiver, report, type Run } from "./io.ts";
 import { parseFlags } from "./meta.ts";
 import { removeInstalled } from "./players.ts";
@@ -109,6 +109,8 @@ export const uninstall: Run = async (args) => {
     return 0;
   }
   const problems = removeFirewallRules(bin, plan.firewall, recorded ?? [], "castable uninstall");
+  // Before the records go: a pending Linux add or a stale Windows copy is offered once, apart from the owned rules.
+  if (!problems.length) problems.push(...await reviewLeftovers(bin, recorded ?? [], "castable uninstall"));
   if (problems.length) return report(problems, "");
   problems.push(...await runReset(bin, plan.reset, false));
   for (const path of plan.extras) {

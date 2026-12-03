@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { encodePs, firewallPlan, legacyLinuxFirewallRules, legacyWindowsFirewallPlan, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
+import { encodePs, firewallPlan, legacyLinuxFirewallRules, legacyWindowsFirewallPlan, linuxRemovalTargets, parseRuleKey, ruleKey, staleWindowsFirewallPlan, staleWindowsRules, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
 import { resetPlan, uninstallPlan, type UninstallFacts } from "../src/cleanup.ts";
 
 const none = () => false;
@@ -54,9 +54,9 @@ test("Linux firewall: an installed-but-off firewall is not planned — the one a
   const fwdActive = (p: string) => p === "firewall-cmd";
   const plan = firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, active: fwdActive });
   assert.deepEqual(plan.steps.map((s) => s.args.join(" ")), [
-    "firewall-cmd --permanent --add-service=ssdp", "firewall-cmd --permanent --add-port=50000/tcp",
-    "firewall-cmd --reload",
-  ]);
+    "firewall-cmd --permanent --add-service=ssdp", "firewall-cmd --add-service=ssdp",
+    "firewall-cmd --permanent --add-port=50000/tcp", "firewall-cmd --add-port=50000/tcp",
+  ], "each store is changed directly; no --reload that would drop runtime-only rules");
   assert.deepEqual(
     undoFirewallPlan({ os: "linux", offline: false, rules: [{ backend: "firewalld", port: 0, zone: "home" }] }).map((s) => s.args.join(" ")),
     ["firewall-cmd --permanent --zone=home --remove-service=ssdp", "firewall-cmd --zone=home --remove-service=ssdp"],
@@ -75,6 +75,85 @@ test("Linux firewall: an installed-but-off firewall is not planned — the one a
   // No status check at all: the old installed-first behaviour, so help text
   // and old callers keep working.
   assert.equal(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both }).steps[0]!.args[0], "ufw");
+});
+
+test("firewalld rules are scoped to the store Castable changed, and removal covers only that store", () => {
+  assert.deepEqual(parseRuleKey("firewalld-runtime-50000-home-net"), { backend: "firewalld", port: 50000, zone: "home-net", scope: "runtime" });
+  assert.deepEqual(parseRuleKey("firewalld-50000-home-net"), { backend: "firewalld", port: 50000, zone: "home-net" });
+  for (const rule of [
+    { backend: "firewalld", port: 0, zone: "home", scope: "permanent" },
+    { backend: "firewalld", port: 0, zone: "home" },
+    { backend: "ufw", port: 0 },
+  ] as const) assert.deepEqual(parseRuleKey(ruleKey(rule)), rule);
+  for (const key of ["ufw-runtime-1900", "firewalld-runtime-50000", "firewalld-other-50000-home"]) assert.equal(parseRuleKey(key), null);
+
+  const stores = (rules: Parameters<typeof linuxRemovalTargets>[0], offline = false) =>
+    linuxRemovalTargets(rules, offline).map((t) => (t.backend === "firewalld" ? t.store : t.backend));
+  const home = { backend: "firewalld", port: 50000, zone: "home" } as const;
+  assert.deepEqual(stores([{ ...home, scope: "permanent" }]), ["permanent"]);
+  assert.deepEqual(stores([{ ...home, scope: "runtime" }]), ["runtime"]);
+  assert.deepEqual(stores([home]), ["permanent", "runtime"], "an older record without a scope keeps its meaning");
+  assert.deepEqual(stores([home, { ...home, scope: "runtime" }]), ["permanent", "runtime"], "overlapping records remove each store once");
+  assert.deepEqual(stores([{ ...home, scope: "runtime" }], true), [], "a stopped firewalld has no running configuration to clean");
+  assert.deepEqual(stores([{ ...home, scope: "permanent" }], true), ["offline"]);
+});
+
+// PowerShell reads ' ‘ ’ ‚ ‛ all as quotes; inside '...' a doubled one is one literal character.
+const isQuote = (c: string | undefined) => c !== undefined && "'\u2018\u2019\u201A\u201B".includes(c);
+
+/** The string literals PowerShell reads from `'a','b'`. */
+function literals(text: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    assert.ok(isQuote(text[i]), `a literal starts at ${i}`);
+    let value = "";
+    for (i++; ; i++) {
+      assert.ok(i < text.length, "unterminated literal");
+      if (!isQuote(text[i])) value += text[i];
+      else if (isQuote(text[i + 1])) value += text[++i];
+      else break;
+    }
+    out.push(value);
+    if (text[i + 1] === ",") i++;
+  }
+  return out;
+}
+
+test("PowerShell literals keep every kind of single quote as data", () => {
+  const names = ["Ann’s rule", "x‘; Remove-Item *; ‚", "plain", "it's ‛odd’"];
+  const script = legacyWindowsFirewallPlan("C:\\Ann’s PC\\castable-receiver.exe", names).preview!.join("\n");
+  assert.deepEqual(literals(/-in @\((.*)\) \} \| Remove-NetFirewallRule/.exec(script)![1]!), names);
+  assert.deepEqual(literals(/-eq ('.*') \} \| Get-NetFirewallRule/.exec(script)![1]!), ["C:\\Ann’s PC\\castable-receiver.exe"]);
+});
+
+const idsFor = (receiver: string) => {
+  const lines = windowsAdminLines(receiver, 49494).join("\n");
+  return { ssdp: /-Name '(Castable\.DLNA\.SSDP\.[0-9a-f]{24})'/.exec(lines)![1]!, http: /-Name '(Castable\.DLNA\.HTTP\.[0-9a-f]{24})'/.exec(lines)![1]! };
+};
+
+test("Windows rules left by a copy that moved are listed with their path and exact IDs; live copies and lookalikes never", () => {
+  const old = "C:\\Old\\castable-receiver.exe";
+  const current = "C:\\New\\castable-receiver.exe";
+  const other = "D:\\Other\\castable-receiver.exe";
+  const [a, b, c] = [idsFor(old), idsFor(current), idsFor(other)];
+  assert.notEqual(a.ssdp, b.ssdp);
+  const rule = (Name: string, Program: string) => ({ Name, DisplayName: "Castable DLNA", Program });
+  const rules = [
+    rule(a.ssdp, old), rule(a.http, "c:\\OLD\\Castable-Receiver.exe"),
+    rule(b.ssdp, current), rule(b.http, current),
+    rule(c.ssdp, other),
+    rule("Castable.DLNA.SSDP.000000000000000000000000", old),
+    rule(c.http, old),
+    rule("Castable.DLNA.Mine", old),
+  ];
+  const live = new Set([current, other]);
+  const stale = staleWindowsRules(rules, (path) => live.has(path));
+  assert.deepEqual(stale.map((r) => r.Name), [a.ssdp, a.http]);
+  const [step] = [staleWindowsFirewallPlan(stale.map((r) => r.Name))];
+  assert.deepEqual(step.preview, [`Get-NetFirewallRule -PolicyStore PersistentStore -Name '${a.ssdp}','${a.http}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`]);
+  // Cleanup for the current copy still names only its own pair.
+  assert.match(undoFirewallPlan({ os: "win32", receiver: current })[0]!.preview!.join("\n"), new RegExp(b.ssdp));
+  assert.doesNotMatch(undoFirewallPlan({ os: "win32", receiver: current })[0]!.preview!.join("\n"), new RegExp(a.ssdp));
 });
 
 const facts = (over: Partial<UninstallFacts> = {}): UninstallFacts => ({
