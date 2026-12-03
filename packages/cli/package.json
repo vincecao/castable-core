@@ -1,6 +1,6 @@
 {
   "name": "@castable/cli",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "castable: a keyboard-driven setup wizard and live status for the Castable receiver.",
   "license": "MIT",
   "type": "module",
