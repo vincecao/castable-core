@@ -4,11 +4,12 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { windowsAdminLines } from "../src/firewall.ts";
 
 const cli = fileURLToPath(new URL("../src/cli.tsx", import.meta.url));
 const preload = fileURLToPath(new URL("./fixtures/as-linux.mjs", import.meta.url));
@@ -169,5 +170,88 @@ test("an add interrupted before its record was kept is offered for removal, neve
     assert.deepEqual(gone.records(), [], "a receipt with no matching rule is dropped quietly");
   } finally {
     gone.cleanup();
+  }
+});
+
+// Windows: the same CLI, with a fake powershell.exe that logs what it is asked to run.
+function windowsFixture(query: "fails" | { Name: string; DisplayName: string; Program: string }[]) {
+  const dir = mkdtempSync(join(tmpdir(), "castable-windows-flow-"));
+  const log = join(dir, "powershell.log");
+  writeFileSync(log, "");
+  writeFileSync(join(dir, "castable-receiver"), "#!/bin/sh\n", { mode: 0o700 });
+  const rows = query === "fails" ? "" : JSON.stringify(query).replaceAll("'", "'\\''");
+  writeFileSync(join(dir, "powershell.exe"), `#!/bin/sh
+echo "$*" >> "${log}"
+case "$*" in
+  *-EncodedCommand*) exit 0 ;;
+  *Castable.DLNA.\\**) ${query === "fails" ? 'echo "query broke" >&2; exit 1' : `printf '%s' '${rows}'`} ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  return {
+    /** Answers each "[y/N]" prompt in turn, once it is on screen. */
+    run(answers: string[]) {
+      return new Promise<{ status: number | null; output: string }>((resolve) => {
+        const child = spawn(process.execPath, ["--import", "tsx", "--import", fileURLToPath(new URL("./fixtures/as-windows.mjs", import.meta.url)), cli, "firewall", "-D"], {
+          cwd, env: { ...process.env, PATH: `${dir}:/usr/bin:/bin`, CASTABLE_RECEIVER: join(dir, "castable-receiver") },
+        });
+        let output = "";
+        let asked = 0;
+        const read = (chunk: Buffer) => {
+          output += chunk;
+          const prompts = output.match(/\[y\/N\] /g)?.length ?? 0;
+          for (; asked < prompts; asked++) child.stdin.write(`${answers[asked] ?? "n"}\n`);
+        };
+        child.stdout.on("data", read);
+        child.stderr.on("data", read);
+        child.on("close", (status) => resolve({ status, output }));
+      });
+    },
+    /** The administrator script of each elevated step (the logged script wraps it, encoded again). */
+    elevated: () => readFileSync(log, "utf8").split("\n").filter((line) => line.includes("-EncodedCommand"))
+      .map((line) => Buffer.from(line.split("-EncodedCommand ")[1]!.trim(), "base64").toString("utf16le"))
+      .map((outer) => Buffer.from(/'-EncodedCommand','([A-Za-z0-9+/=]+)'/.exec(outer)![1]!, "base64").toString("utf16le")),
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+test("Windows: a failed look for leftover rules is said, and cleanup still finishes", SKIP, async () => {
+  const fw = windowsFixture("fails");
+  try {
+    const result = await fw.run(["y"]);
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /Couldn't check for rules left by moved copies/);
+    assert.match(result.output, /Castable's firewall rules are removed\./);
+  } finally {
+    fw.cleanup();
+  }
+});
+
+test("Windows: rules left by a moved copy are shown with their path and IDs, and removed only on a Yes", SKIP, async () => {
+  const old = "C:\\Old\\castable-receiver.exe";
+  const lines = windowsAdminLines(old, 49494).join("\n");
+  const [ssdp, http] = [/-Name '(Castable\.DLNA\.SSDP\.[0-9a-f]+)'/, /-Name '(Castable\.DLNA\.HTTP\.[0-9a-f]+)'/].map((re) => re.exec(lines)![1]!);
+  const rows = [{ Name: ssdp!, DisplayName: "Castable DLNA discovery", Program: old }, { Name: http!, DisplayName: "Castable DLNA control", Program: old }];
+
+  const declined = windowsFixture(rows);
+  try {
+    const result = await declined.run(["y", "n"]);
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, new RegExp(`"Castable DLNA control" \\("${http}"\\) for C:\\\\Old`));
+    assert.match(result.output, /Left unchanged/);
+    assert.equal(declined.elevated().length, 1, "only the current copy's own pair was removed");
+    assert.ok(!declined.elevated().some((script) => script.includes(ssdp!)));
+  } finally {
+    declined.cleanup();
+  }
+
+  const confirmed = windowsFixture(rows);
+  try {
+    const result = await confirmed.run(["y", "y"]);
+    assert.equal(result.status, 0, result.output);
+    const [, leftover] = confirmed.elevated();
+    assert.ok(leftover?.includes(`-Name '${ssdp}','${http}'`), "exact IDs, no wildcard");
+  } finally {
+    confirmed.cleanup();
   }
 });

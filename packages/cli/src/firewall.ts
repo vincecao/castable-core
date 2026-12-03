@@ -281,11 +281,14 @@ export function legacyWindowsFirewallPlan(receiver: string, names: readonly stri
   return windowsElevated("Removing the selected older firewall rules for this executable", [line]);
 }
 
-/** Read-only: every local rule this command could have named, with the program it points at. */
+/**
+ * Read-only: the local rules this command could have named, with the program each points at.
+ * Narrowed by name first, so only a handful of rules are looked up, not every application filter.
+ */
 export const WINDOWS_OWNED_QUERY =
-  "ConvertTo-Json -InputObject @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore | " +
-  "ForEach-Object { $program = $_.Program; $_ | Get-NetFirewallRule | Where-Object { $_.Name -like 'Castable.DLNA.*' } | " +
-  "ForEach-Object { [pscustomobject]@{ Name = $_.Name; DisplayName = $_.DisplayName; Program = [Environment]::ExpandEnvironmentVariables($program) } } }) -Compress";
+  "ConvertTo-Json -InputObject @(Get-NetFirewallRule -PolicyStore PersistentStore -Name 'Castable.DLNA.*' -ErrorAction SilentlyContinue | " +
+  "ForEach-Object { $rule = $_; $filter = $rule | Get-NetFirewallApplicationFilter; " +
+  "[pscustomobject]@{ Name = $rule.Name; DisplayName = $rule.DisplayName; Program = [Environment]::ExpandEnvironmentVariables($filter.Program) } }) -Compress";
 
 export interface WindowsOwnedRule { readonly Name: string; readonly DisplayName: string; readonly Program: string }
 

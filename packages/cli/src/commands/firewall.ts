@@ -84,7 +84,14 @@ export async function reviewLeftovers(bin: string, recorded: readonly LinuxFirew
       if (!steps.length) return settle();
       explain = "An earlier `castable firewall` was interrupted before it kept a record. Castable cannot tell whether it or an administrator added these, so it removes them only if you confirm.";
     } else if (os === "win32") {
-      const rules = sys.windowsStaleFirewallRules();
+      let rules: ReturnType<typeof sys.windowsStaleFirewallRules>;
+      try {
+        rules = sys.windowsStaleFirewallRules();
+      } catch (error) {
+        // Nothing here is owned or recorded, so a failed look must not strand cleanup or uninstall.
+        console.warn(`Couldn't check for rules left by moved copies (${error}). Run \`castable firewall -D\` again to review them.`);
+        return [];
+      }
       if (!rules.length) return [];
       for (const rule of rules) console.log(`  ${JSON.stringify(rule.DisplayName)} (${JSON.stringify(rule.Name)}) for ${rule.Program}`);
       steps = [staleWindowsFirewallPlan(rules.map((rule) => rule.Name))];
