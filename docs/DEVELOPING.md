@@ -5,30 +5,36 @@ For people working on Castable itself. Using it is in the [README](../README.md)
 
 ## Set up
 
-From a clone, the setup script installs what's missing (Rust, Node 22, pnpm; a player if you want
-one), builds the receiver, and opens the setup wizard:
+From the repository root, use [mise](https://mise.jdx.dev) and a native build toolchain
+(on macOS, `xcode-select --install`):
 
 ```sh
-./scripts/setup.sh                                                  # macOS or Linux
-powershell -ExecutionPolicy Bypass -File scripts\setup.ps1          # Windows
+mise trust && mise install
+mise exec -- pnpm install --frozen-lockfile
+mise exec -- cargo build --locked --release -p castable-players --bin castable-receiver
 ```
 
-With [mise](https://mise.jdx.dev), run `mise trust && mise install` first: it installs the
-versions pinned in `.mise.toml` (mise won't read a cloned repo's config until you trust it).
+`mise exec --` selects the repo's tools without changing your shell startup files. If you manage
+tools yourself, use Node 22, pnpm 10.28.0 and stable Rust (see [`.mise.toml`](../.mise.toml)).
+Java 21 is for the TLA+ model checks; Bun is needed only for the release build below.
 
-Without the script, run once `pnpm install` (the CLI's dependencies) and
-`cargo build --release -p castable-players --bin castable-receiver` (or let `pnpm castable setup`
-build it). Then `pnpm castable …` runs the CLI straight from the TypeScript source, with the
-receiver from `target/`.
+Run the contributor checks:
 
 ```sh
-mise trust && mise install                      # optional: node, pnpm, rust, java from .mise.toml
-cargo test                                      # Rust: unit, model, end-to-end, fixtures
-pnpm install && pnpm typecheck && pnpm test     # TypeScript: wire types, CLI reducers
-UPDATE_FIXTURES=1 cargo test --test fixtures    # after changing a shared type
-cargo fmt && cargo clippy --all-targets -- -D warnings
-pnpm build:release                              # dist/: the downloadable castable + castable-receiver (needs bun)
+mise exec -- cargo fmt --all --check
+mise exec -- cargo clippy --locked --all-targets -- -D warnings
+mise exec -- cargo test --locked
+mise exec -- pnpm typecheck
+mise exec -- pnpm test
 ```
+
+To try the receiver, run `mise exec -- pnpm castable setup`. The wizard saves local settings;
+you only need a media player to try playback. The interactive helper `./scripts/setup.sh`
+(Windows: `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1`) also builds the receiver
+and opens the wizard. It is not needed for the contributor checks.
+
+After changing a shared type, regenerate the committed fixtures with
+`UPDATE_FIXTURES=1 mise exec -- cargo test --test fixtures`.
 
 ## Releasing
 
