@@ -209,7 +209,10 @@ impl Renderer {
                 let Some(url) = web_url(&uri) else {
                     return Err(UpnpError::InvalidArgs);
                 };
-                let media = descriptor_from(url, Some(&metadata));
+                let mut media = descriptor_from(url, Some(&metadata));
+                if media.artwork_url.as_deref().is_some_and(|art| web_url(art).is_none()) {
+                    media.artwork_url = None;
+                }
                 let reply = sender(self, SenderCommand::SetUri(media))?;
                 self.metadata = Some((url.to_owned(), metadata));
                 reply

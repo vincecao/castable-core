@@ -8,12 +8,20 @@ use crate::xml::parse;
 /// Builds the descriptor for a cast from its URI and optional DIDL-Lite.
 pub fn descriptor_from(uri: &str, metadata: Option<&str>) -> MediaDescriptor {
     let mut media = MediaDescriptor::from_url_and_mime(uri, None);
-    let Some(item) =
-        metadata.filter(|m| !m.trim().is_empty()).and_then(parse).and_then(|root| root.find("item").cloned())
-    else {
+    let root = metadata.filter(|m| !m.trim().is_empty()).and_then(parse);
+    let Some(item) = root.as_ref().and_then(|root| root.find("item")) else {
         return guess_from_url(media);
     };
-    media.title = item.child_text("title").map(str::to_string).filter(|t| !t.is_empty());
+    let text = |name| item.child_text(name).map(str::trim).filter(|text| !text.is_empty());
+    let title = text("title");
+    let program_title = text("programTitle");
+    // Some senders put the series name in dc:title and the episode in upnp:programTitle.
+    let title = if title == text("seriesTitle") { program_title.or(title) } else { title.or(program_title) };
+    media.title = title.map(str::to_owned);
+    media.artwork_url = text("albumArtURI")
+        .and_then(|art| url::Url::options().base_url(url::Url::parse(uri).ok().as_ref()).parse(art).ok())
+        .filter(|art| art.username().is_empty() && art.password().is_none())
+        .map(Into::into);
     // protocolInfo is "http-get:*:<mime>:<dlna flags>"
     let res = item
         .children
@@ -88,6 +96,22 @@ mod tests {
         assert_eq!(m.title.as_deref(), Some("Episode 1"));
         assert_eq!(m.mime.as_deref(), Some("video/mp4"));
         assert_eq!(m.kind, MediaKind::Video);
+    }
+
+    #[test]
+    fn keeps_the_item_title_unless_it_only_names_the_series() {
+        let cases = [
+            ("<dc:title>Special Cut</dc:title>", "Special Cut"),
+            ("<dc:title>Example Series</dc:title>", "Episode 2"),
+            ("<dc:title> </dc:title>", "Episode 2"),
+        ];
+        for (title, expected) in cases {
+            let didl = format!(
+                "<item>{title}<upnp:seriesTitle>Example Series</upnp:seriesTitle><upnp:programTitle>Episode 2</upnp:programTitle></item>"
+            );
+            let media = descriptor_from("https://media.example.com/e2.mp4", Some(&didl));
+            assert_eq!(media.display_title(), expected);
+        }
     }
 
     #[test]
