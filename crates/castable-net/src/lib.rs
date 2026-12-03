@@ -17,6 +17,7 @@
 mod actor;
 mod gena;
 mod http;
+mod network;
 pub mod player;
 pub mod profile;
 mod ssdp;
@@ -35,14 +36,11 @@ pub fn local_ip() -> Option<std::net::IpAddr> {
     ssdp::local_ip_for(ssdp::MULTICAST.into())
 }
 
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// The HTTP port a receiver asks for first, so its address stays the same
 /// between runs (people type it into senders that can add a receiver by hand).
@@ -80,6 +78,7 @@ pub enum DiscoveryStatus {
     Disabled,
     NoNetwork,
     BindFailed,
+    HttpUnavailable,
     MulticastUnavailable,
     Listening,
 }
@@ -87,17 +86,19 @@ pub enum DiscoveryStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discovery {
     pub status: DiscoveryStatus,
+    /// Actual TCP port, absent while rebinding or unable to listen.
+    pub http_port: Option<u16>,
     /// Current IPv4 addresses for manual connection, not verified from another device.
     pub addresses: Vec<Ipv4Addr>,
 }
 
 impl Discovery {
-    fn update(out: &watch::Sender<Self>, status: DiscoveryStatus, addresses: Vec<Ipv4Addr>) {
+    fn update(out: &watch::Sender<Self>, status: DiscoveryStatus, http_port: Option<u16>, addresses: Vec<Ipv4Addr>) {
         out.send_if_modified(|current| {
-            if current.status == status && current.addresses == addresses {
+            if current.status == status && current.http_port == http_port && current.addresses == addresses {
                 return false;
             }
-            *current = Self { status, addresses };
+            *current = Self { status, http_port, addresses };
             true
         });
     }
@@ -113,6 +114,7 @@ pub struct Receiver {
     /// Local SSDP health and current LAN addresses, separate from playback.
     pub discovery: watch::Receiver<Discovery>,
     pub handle: Handle,
+    /// Initial listener address. Hosts that restart should read `discovery` for the current port.
     pub http_addr: SocketAddr,
     pub device: DeviceInfo,
 }
@@ -124,6 +126,7 @@ pub struct Handle {
     shutdown: Arc<watch::Sender<bool>>,
     device: Arc<watch::Sender<DeviceInfo>>,
     refresh: Arc<watch::Sender<()>>,
+    restart: mpsc::Sender<network::Restart>,
 }
 
 impl Handle {
@@ -168,10 +171,21 @@ impl Handle {
         self.refresh.send_replace(());
     }
 
-    /// Stops the servers and sends SSDP byebye. Waits briefly for the byebye.
+    /// Restart HTTP and SSDP without replacing the playback session or device ID.
+    /// `None` tries the current HTTP port and may fall back to an available port.
+    /// An explicit different port must be available before the old listeners are stopped.
+    /// Returns the new HTTP address; use `Receiver::discovery` for SSDP readiness.
+    pub async fn restart_network(&self, port: Option<NonZeroU16>) -> io::Result<SocketAddr> {
+        let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "receiver network is stopped");
+        let (reply, result) = oneshot::channel();
+        self.restart.send(network::Restart { port, reply }).await.map_err(|_| stopped())?;
+        result.await.map_err(|_| stopped())?
+    }
+
+    /// Stops the servers and waits for the SSDP byebye attempt to finish.
     pub async fn shutdown(&self) {
-        let _ = self.shutdown.send(true);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.shutdown.send_replace(true);
+        self.shutdown.closed().await;
     }
 }
 
@@ -186,20 +200,22 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let actor = actor::Actor::spawn(cmd_tx, views_tx);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let listener = match TcpListener::bind(config.http).await {
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && config.http.port() != 0 => {
-            tracing::warn!(port = config.http.port(), "HTTP port taken; using a free one");
-            TcpListener::bind(SocketAddr::new(config.http.ip(), 0)).await?
-        }
-        bound => bound?,
-    };
-    let http_addr = listener.local_addr()?;
-    let ctx = Arc::new(http::Ctx { device: device_rx.clone(), actor: actor.clone() });
-    tokio::spawn(serve(listener, ctx, shutdown_rx.clone()));
+    let (listener, http_addr) = network::bind_http(config.http, true).await?;
+    let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });
     let status = if config.ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };
-    let (discovery_tx, discovery) = watch::channel(Discovery { status, addresses: Vec::new() });
+    let (discovery_tx, discovery) =
+        watch::channel(Discovery { status, http_port: Some(http_addr.port()), addresses: Vec::new() });
     let (refresh, refresh_rx) = watch::channel(());
-    tokio::spawn(ssdp::run(device_rx, http_addr, config.ssdp_port, shutdown_rx, refresh_rx, discovery_tx));
+    let (restart, requests) = mpsc::channel(1);
+    let network = network::Network {
+        ctx,
+        ssdp_port: config.ssdp_port,
+        discovery: discovery_tx,
+        refresh: refresh_rx,
+        shutdown: shutdown_rx,
+        restart: requests,
+    };
+    tokio::spawn(network.run(listener, http_addr));
     tracing::info!(name = %device.friendly_name, udn = %device.udn, %http_addr, "receiver started");
     Ok(Receiver {
         commands,
@@ -210,26 +226,9 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
             shutdown: Arc::new(shutdown_tx),
             device: Arc::new(device_tx),
             refresh: Arc::new(refresh),
+            restart,
         },
         http_addr,
         device,
     })
-}
-
-async fn serve(listener: TcpListener, ctx: Arc<http::Ctx>, mut shutdown: watch::Receiver<bool>) {
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else { continue };
-                let ctx = ctx.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req| http::handle(req, ctx.clone(), peer));
-                    if let Err(e) = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await {
-                        tracing::debug!(error = %e, "connection ended");
-                    }
-                });
-            }
-            _ = shutdown.changed() => return,
-        }
-    }
 }

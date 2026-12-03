@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 pub const PORT: u16 = 1900;
@@ -181,7 +182,7 @@ pub async fn run(
         } else {
             DiscoveryStatus::Disabled
         };
-        Discovery::update(&discovery, status, addresses(&lan_networks(http)));
+        Discovery::update(&discovery, status, Some(http.port()), addresses(&lan_networks(http)));
     };
 
     let http_port = http.port();
@@ -190,6 +191,7 @@ pub async fn run(
     // First tick announces immediately after the socket is bound.
     let mut ticker = tokio::time::interval(ANNOUNCE_EVERY);
     let mut buf = [0; 2048];
+    let mut pending_replies = JoinSet::new();
     loop {
         let (announce_now, rejoin) = tokio::select! {
             r = socket.recv_from(&mut buf) => {
@@ -202,7 +204,7 @@ pub async fn run(
                 tracing::debug!(peer = %peer.ip(), st = %search.st, replies = replies.len(), "ssdp search");
                 let socket = socket.clone();
                 let delay = jitter(Duration::from_secs(u64::from(search.mx)).min(Duration::from_millis(500)));
-                tokio::spawn(async move {
+                pending_replies.spawn(async move {
                     tokio::time::sleep(delay).await;
                     for reply in replies {
                         let _ = socket.send_to(reply.as_bytes(), peer).await;
@@ -210,6 +212,7 @@ pub async fn run(
                 });
                 continue;
             }
+            _ = pending_replies.join_next(), if !pending_replies.is_empty() => continue,
             _ = ticker.tick() => (true, false),
             _ = rescan.tick() => (false, false),
             Ok(()) = refresh.changed() => (true, true),
@@ -221,6 +224,7 @@ pub async fn run(
                 (true, false)
             }
             _ = shutdown.changed() => {
+                pending_replies.shutdown().await;
                 announce(&socket, &joined, &device, Announce::ByeBye, http_port, port).await;
                 tracing::info!("ssdp down");
                 return;
@@ -240,7 +244,7 @@ pub async fn run(
         } else {
             previous
         };
-        Discovery::update(&discovery, status, addresses(&networks));
+        Discovery::update(&discovery, status, Some(http_port), addresses(&networks));
     }
 }
 

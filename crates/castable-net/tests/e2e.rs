@@ -1,8 +1,9 @@
 //! End-to-end over loopback: a sender's full conversation with the receiver,
 //! speaking raw HTTP and UDP like a phone app would.
 
-use castable_net::{Config, Gen, PlayerCommand, PlayerEvent};
+use castable_net::{Config, DiscoveryStatus, Gen, PlayerCommand, PlayerEvent};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -189,8 +190,6 @@ async fn bad_subscriptions_are_refused() {
 #[cfg(unix)] // On Windows a reusable UDP socket can also bind non-exclusive ports.
 #[tokio::test]
 async fn discovery_recovers_when_the_port_becomes_available() {
-    use castable_net::DiscoveryStatus;
-
     // This socket is exclusive; the receiver cannot bind until it goes away.
     let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = occupied.local_addr().unwrap().port();
@@ -241,6 +240,61 @@ async fn answers_m_search() {
     rx.handle.shutdown().await;
 }
 
+#[tokio::test]
+async fn restart_rebinds_http_and_ssdp_without_replacing_the_receiver() {
+    let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let ssdp = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut rx = castable_net::start(Config { ssdp_port: Some(ssdp), ..local_config() }).await.unwrap();
+    let id = rx.handle.device().udn;
+    let mut existing = TcpStream::connect(rx.http_addr).await.unwrap();
+    existing.write_all(b"GET /desc.xml HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+    let mut block = [0; 2048];
+    tokio::time::timeout(Duration::from_secs(2), existing.read_exact(&mut block[..15])).await.unwrap().unwrap();
+    assert_eq!(&block[..15], b"HTTP/1.1 200 OK");
+
+    let bound = rx.handle.restart_network(None).await.unwrap();
+    let mut remaining = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), existing.read_to_end(&mut remaining)).await.unwrap().unwrap();
+    let description = http(bound, "GET", "/desc.xml", &[], "").await;
+    assert!(description.body.contains(&id));
+    let ready =
+        tokio::time::timeout(Duration::from_secs(2), rx.discovery.wait_for(|d| d.status == DiscoveryStatus::NoNetwork))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(ready.http_port, Some(bound.port()));
+    drop(ready);
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let search = "M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: upnp:rootdevice\r\n\r\n";
+    client.send_to(search.as_bytes(), ("127.0.0.1", ssdp)).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut block)).await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&block[..n]).contains(&format!("LOCATION: http://{bound}/desc.xml")));
+    rx.handle.shutdown().await;
+    assert!(TcpStream::connect(bound).await.is_err());
+    assert_eq!(rx.handle.restart_network(None).await.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn an_explicit_port_change_preserves_the_listener_on_conflict() {
+    let rx = castable_net::start(local_config()).await.unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let requested = taken.local_addr().unwrap();
+    let port = NonZeroU16::new(requested.port());
+    assert_eq!(rx.handle.restart_network(port).await.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+    assert_eq!(http(rx.http_addr, "GET", "/desc.xml", &[], "").await.status, 200);
+    assert_eq!(rx.discovery.borrow().http_port, Some(rx.http_addr.port()));
+
+    drop(taken);
+    assert_eq!(rx.handle.restart_network(port).await.unwrap(), requested);
+    assert_eq!(rx.discovery.borrow().http_port, Some(requested.port()));
+    assert!(TcpStream::connect(rx.http_addr).await.is_err(), "the old listening port must close");
+    let rebound = rx.handle.restart_network(None).await.unwrap();
+    assert_eq!(rx.discovery.borrow().http_port, Some(rebound.port()));
+    assert_eq!(http(rebound, "GET", "/desc.xml", &[], "").await.status, 200);
+    rx.handle.shutdown().await;
+}
+
 /// An app draws its screen from `views`; presses on that screen come back
 /// through `Handle::screen_command`.
 #[tokio::test]
@@ -263,6 +317,11 @@ async fn the_view_follows_the_cast_and_screen_presses_work() {
         (Some("loading"), Some("sample"), Some(1))
     );
     let _load = next_command(&mut rx.commands).await;
+    let addr = rx.handle.restart_network(None).await.unwrap();
+    let transport = avt(addr, "GetTransportInfo", "").await;
+    assert_eq!(transport.status, 200);
+    assert!(transport.body.contains("<CurrentTransportState>TRANSITIONING</CurrentTransportState>"));
+    assert_eq!(view(&rx)["gen"].as_u64(), Some(1));
 
     rx.handle.player_event(PlayerEvent::Loaded { gen: Gen(1), duration: Some(Duration::from_secs(60)) });
     // A press on the screen, made on cast 1: plays it.

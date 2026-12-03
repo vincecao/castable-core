@@ -219,6 +219,10 @@ listener serves that address. What senders need open: UDP 1900 and the receiver'
 bind and multicast failures. `Handle::refresh_discovery` rejoins and announces after resume or a
 permission change without restarting HTTP or playback. Listening means the OS accepted an
 announcement on a joined interface; it does not prove another device received it or reached HTTP.
+`Handle::restart_network(None)` closes and rebinds HTTP and SSDP, keeping the device and playback
+session. It tries the current TCP port first and publishes the actual port through the same watch.
+An explicit different TCP port is bound before either live listener is stopped, so a conflict
+leaves the existing receiver running. The SSDP port is independent of the advertised HTTP port.
 
 **The actor** (`actor.rs`) is the only owner of the `Session`. HTTP handlers and the player send it
 messages over channels; it applies them in order, so there are no locks and no races on state.
