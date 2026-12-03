@@ -1,47 +1,65 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { encodePs, firewallPlan, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
+import { encodePs, firewallPlan, legacyLinuxFirewallRules, legacyWindowsFirewallPlan, linuxRemovalTargets, parseRuleKey, ruleKey, staleWindowsFirewallPlan, staleWindowsRules, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
 import { resetPlan, uninstallPlan, type UninstallFacts } from "../src/cleanup.ts";
 
 const none = () => false;
 
-test("Windows firewall: one elevated PowerShell, old rules removed before this copy is allowed", () => {
-  const lines = windowsAdminLines("C:\\Users\\Ann's PC\\castable-receiver.exe", false);
-  assert.match(lines[0]!, /Remove-NetFirewallRule/);
-  assert.match(lines[1]!, /-Program 'C:\\Users\\Ann''s PC\\castable-receiver.exe'/);
-  assert.equal(lines.length, 2);
-  assert.match(windowsAdminLines("C:\\c.exe", true)[2]!, /Set-NetConnectionProfile -NetworkCategory Private/);
-  const [step] = firewallPlan({ os: "win32", receiver: "C:\\c.exe", port: undefined, has: none, makePrivate: false }).steps;
-  assert.equal(step!.program, "powershell.exe");
+test("Windows firewall limits Castable media ingress to Private local subnets", () => {
+  const facts = { os: "win32" as const, receiver: "C:\\Users\\Ann's PC\\castable-receiver.exe", port: 50000, has: none };
+  const [step] = firewallPlan(facts).steps;
   const outer = Buffer.from(step!.args.at(-1)!, "base64").toString("utf16le");
   assert.match(outer, /Start-Process powershell.exe -Verb RunAs/);
-  assert.ok(outer.includes(encodePs(["$ErrorActionPreference = 'Stop'", "try {", ...windowsAdminLines("C:\\c.exe", false).map((l) => `  ${l}`), "  exit 0", "} catch { exit 1 }"].join("\n"))));
+  const lines = windowsAdminLines(facts.receiver, facts.port);
+  assert.deepEqual(step!.preview, lines, "the preview must show the exact elevated changes");
+  assert.ok(outer.includes(encodePs(["$ErrorActionPreference = 'Stop'", "try {", ...lines.map((l) => `  ${l}`), "  exit 0", "} catch { exit 1 }"].join("\n"))));
+  assert.match(lines[0]!, /-Name 'Castable\.DLNA\.SSDP\.[a-f0-9]{24}','Castable\.DLNA\.HTTP\.[a-f0-9]{24}'.*Remove-NetFirewallRule/);
+  assert.match(lines[1]!, /-Protocol UDP -LocalPort 1900/);
+  assert.match(lines[2]!, /-Protocol TCP -LocalPort 50000/);
+  for (const line of lines.slice(1)) assert.match(line, /-Profile Private -RemoteAddress LocalSubnet -Program 'C:\\Users\\Ann''s PC\\castable-receiver.exe'/);
+  assert.doesNotMatch(lines.join("\n"), /Set-NetConnectionProfile|Get-NetFirewallApplicationFilter/);
+  const dynamic = windowsAdminLines(facts.receiver, 0);
+  assert.ok(dynamic.some((line) => line.includes("-Protocol UDP -LocalPort 1900")));
+  assert.ok(!dynamic.some((line) => line.includes("-Protocol TCP")));
+  const [cleanup] = undoFirewallPlan(facts);
+  assert.deepEqual(cleanup!.preview, [lines[0]], "cleanup removes both owned rules even after a port change");
+  assert.deepEqual(undoFirewallPlan({ ...facts, receiver: facts.receiver.toUpperCase() })[0]!.preview, cleanup!.preview);
+  assert.notDeepEqual(undoFirewallPlan({ ...facts, receiver: "C:\\Other\\castable-receiver.exe" })[0]!.preview, cleanup!.preview);
+});
+
+test("legacy cleanup is restricted to the selected executable or media port and zone", () => {
+  const legacy = legacyWindowsFirewallPlan("C:\\Ann's PC\\castable-receiver.exe", ["{reviewed-id}", "Ann's rule"]);
+  assert.match(legacy.preview!.join("\n"), /ExpandEnvironmentVariables\(\$_\.Program\) -eq 'C:\\Ann''s PC\\castable-receiver.exe'/);
+  assert.match(legacy.preview!.join("\n"), /\$_\.Name -in @\('\{reviewed-id\}','Ann''s rule'\)/);
+  assert.doesNotMatch(legacy.preview!.join("\n"), /-like|Set-NetConnectionProfile/);
+  assert.deepEqual(legacyLinuxFirewallRules(51000, true, "home"), [
+    { backend: "ufw", port: 0 }, { backend: "ufw", port: 51000 },
+    { backend: "firewalld", port: 0, zone: "home" }, { backend: "firewalld", port: 51000, zone: "home" },
+  ]);
+  assert.deepEqual(legacyLinuxFirewallRules(0, false, "home"), [{ backend: "firewalld", port: 0, zone: "home" }]);
 });
 
 test("macOS and Linux firewall commands, and their undo", () => {
-  const mac = firewallPlan({ os: "darwin", receiver: "/opt/castable-receiver", port: 49494, has: none, makePrivate: false });
+  const mac = firewallPlan({ os: "darwin", receiver: "/opt/castable-receiver", port: 49494, has: none });
   assert.deepEqual(mac.steps.map((s) => s.args[1]), ["--add", "--unblockapp"]);
-  assert.deepEqual(undoFirewallPlan({ os: "darwin", receiver: "/opt/castable-receiver", port: 49494, has: none })[0]!.args.slice(1), ["--remove", "/opt/castable-receiver"]);
+  assert.deepEqual(undoFirewallPlan({ os: "darwin", receiver: "/opt/castable-receiver" })[0]!.args.slice(1), ["--remove", "/opt/castable-receiver"]);
 
   const ufw = (p: string) => p === "ufw";
-  assert.deepEqual(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: ufw, makePrivate: false }).steps.map((s) => s.args.join(" ")), ["ufw allow 1900/udp", "ufw allow 50000/tcp"]);
-  assert.deepEqual(undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: ufw }).map((s) => s.args.join(" ")), ["ufw delete allow 1900/udp", "ufw delete allow 50000/tcp"]);
-  const fwd = (p: string) => p === "firewall-cmd";
-  assert.match(undoFirewallPlan({ os: "linux", receiver: "r", port: 0, has: fwd })[0]!.args.join(" "), /--remove-service=ssdp$/);
-  assert.equal(firewallPlan({ os: "linux", receiver: "r", port: undefined, has: none, makePrivate: false }).steps.length, 0);
+  assert.deepEqual(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: ufw }).steps.map((s) => s.args.join(" ")), ["ufw allow 1900/udp", "ufw allow 50000/tcp"]);
+  assert.equal(firewallPlan({ os: "linux", receiver: "r", port: undefined, has: none }).steps.length, 0);
 });
 
 test("Linux firewall: an installed-but-off firewall is not planned — the one actually running is", () => {
   const both = () => true;
   const fwdActive = (p: string) => p === "firewall-cmd";
-  const plan = firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, active: fwdActive, makePrivate: false });
+  const plan = firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, active: fwdActive });
   assert.deepEqual(plan.steps.map((s) => s.args.join(" ")), [
-    "firewall-cmd --permanent --add-service=ssdp", "firewall-cmd --permanent --add-port=50000/tcp",
-    "firewall-cmd --reload",
-  ]);
+    "firewall-cmd --permanent --add-service=ssdp", "firewall-cmd --add-service=ssdp",
+    "firewall-cmd --permanent --add-port=50000/tcp", "firewall-cmd --add-port=50000/tcp",
+  ], "each store is changed directly; no --reload that would drop runtime-only rules");
   assert.deepEqual(
-    undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, active: fwdActive }).map((s) => s.args.join(" ")),
-    ["firewall-cmd --permanent --remove-service=ssdp", "firewall-cmd --permanent --remove-port=50000/tcp", "firewall-cmd --reload"],
+    undoFirewallPlan({ os: "linux", offline: false, rules: [{ backend: "firewalld", port: 0, zone: "home" }] }).map((s) => s.args.join(" ")),
+    ["firewall-cmd --permanent --zone=home --remove-service=ssdp", "firewall-cmd --zone=home --remove-service=ssdp"],
   );
   // ufw installed but off, firewalld not there: no steps, and the note says
   // so instead of claiming success.
@@ -51,21 +69,91 @@ test("Linux firewall: an installed-but-off firewall is not planned — the one a
     port: 50000,
     has: (p) => p === "ufw",
     active: () => false,
-    makePrivate: false,
   });
   assert.equal(off.steps.length, 0);
   assert.match(off.notes.join(" "), /ufw is installed but not running, so no rules were added/);
-  assert.deepEqual(
-    undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: (p) => p === "ufw", active: () => false }).map((s) => s.args.join(" ")),
-    ["ufw delete allow 1900/udp", "ufw delete allow 50000/tcp"],
-  );
-  assert.deepEqual(
-    undoFirewallPlan({ os: "linux", receiver: "r", port: 50000, has: (p) => p === "firewall-cmd", active: () => false }).map((s) => s.args.join(" ")),
-    ["firewall-offline-cmd --remove-service=ssdp", "firewall-offline-cmd --remove-port=50000/tcp"],
-  );
   // No status check at all: the old installed-first behaviour, so help text
   // and old callers keep working.
-  assert.equal(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, makePrivate: false }).steps[0]!.args[0], "ufw");
+  assert.equal(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both }).steps[0]!.args[0], "ufw");
+});
+
+test("firewalld rules are scoped to the store Castable changed, and removal covers only that store", () => {
+  assert.deepEqual(parseRuleKey("firewalld-runtime-50000-home-net"), { backend: "firewalld", port: 50000, zone: "home-net", scope: "runtime" });
+  assert.deepEqual(parseRuleKey("firewalld-50000-home-net"), { backend: "firewalld", port: 50000, zone: "home-net" });
+  for (const rule of [
+    { backend: "firewalld", port: 0, zone: "home", scope: "permanent" },
+    { backend: "firewalld", port: 0, zone: "home" },
+    { backend: "ufw", port: 0 },
+  ] as const) assert.deepEqual(parseRuleKey(ruleKey(rule)), rule);
+  for (const key of ["ufw-runtime-1900", "firewalld-runtime-50000", "firewalld-other-50000-home"]) assert.equal(parseRuleKey(key), null);
+
+  const stores = (rules: Parameters<typeof linuxRemovalTargets>[0], offline = false) =>
+    linuxRemovalTargets(rules, offline).map((t) => (t.backend === "firewalld" ? t.store : t.backend));
+  const home = { backend: "firewalld", port: 50000, zone: "home" } as const;
+  assert.deepEqual(stores([{ ...home, scope: "permanent" }]), ["permanent"]);
+  assert.deepEqual(stores([{ ...home, scope: "runtime" }]), ["runtime"]);
+  assert.deepEqual(stores([home]), ["permanent", "runtime"], "an older record without a scope keeps its meaning");
+  assert.deepEqual(stores([home, { ...home, scope: "runtime" }]), ["permanent", "runtime"], "overlapping records remove each store once");
+  assert.deepEqual(stores([{ ...home, scope: "runtime" }], true), [], "a stopped firewalld has no running configuration to clean");
+  assert.deepEqual(stores([{ ...home, scope: "permanent" }], true), ["offline"]);
+});
+
+// PowerShell reads ' ‘ ’ ‚ ‛ all as quotes; inside '...' a doubled one is one literal character.
+const isQuote = (c: string | undefined) => c !== undefined && "'\u2018\u2019\u201A\u201B".includes(c);
+
+/** The string literals PowerShell reads from `'a','b'`. */
+function literals(text: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    assert.ok(isQuote(text[i]), `a literal starts at ${i}`);
+    let value = "";
+    for (i++; ; i++) {
+      assert.ok(i < text.length, "unterminated literal");
+      if (!isQuote(text[i])) value += text[i];
+      else if (isQuote(text[i + 1])) value += text[++i];
+      else break;
+    }
+    out.push(value);
+    if (text[i + 1] === ",") i++;
+  }
+  return out;
+}
+
+test("PowerShell literals keep every kind of single quote as data", () => {
+  const names = ["Ann’s rule", "x‘; Remove-Item *; ‚", "plain", "it's ‛odd’"];
+  const script = legacyWindowsFirewallPlan("C:\\Ann’s PC\\castable-receiver.exe", names).preview!.join("\n");
+  assert.deepEqual(literals(/-in @\((.*)\) \} \| Remove-NetFirewallRule/.exec(script)![1]!), names);
+  assert.deepEqual(literals(/-eq ('.*') \} \| Get-NetFirewallRule/.exec(script)![1]!), ["C:\\Ann’s PC\\castable-receiver.exe"]);
+});
+
+const idsFor = (receiver: string) => {
+  const lines = windowsAdminLines(receiver, 49494).join("\n");
+  return { ssdp: /-Name '(Castable\.DLNA\.SSDP\.[0-9a-f]{24})'/.exec(lines)![1]!, http: /-Name '(Castable\.DLNA\.HTTP\.[0-9a-f]{24})'/.exec(lines)![1]! };
+};
+
+test("Windows rules left by a copy that moved are listed with their path and exact IDs; live copies and lookalikes never", () => {
+  const old = "C:\\Old\\castable-receiver.exe";
+  const current = "C:\\New\\castable-receiver.exe";
+  const other = "D:\\Other\\castable-receiver.exe";
+  const [a, b, c] = [idsFor(old), idsFor(current), idsFor(other)];
+  assert.notEqual(a.ssdp, b.ssdp);
+  const rule = (Name: string, Program: string) => ({ Name, DisplayName: "Castable DLNA", Program });
+  const rules = [
+    rule(a.ssdp, old), rule(a.http, "c:\\OLD\\Castable-Receiver.exe"),
+    rule(b.ssdp, current), rule(b.http, current),
+    rule(c.ssdp, other),
+    rule("Castable.DLNA.SSDP.000000000000000000000000", old),
+    rule(c.http, old),
+    rule("Castable.DLNA.Mine", old),
+  ];
+  const live = new Set([current, other]);
+  const stale = staleWindowsRules(rules, (path) => live.has(path));
+  assert.deepEqual(stale.map((r) => r.Name), [a.ssdp, a.http]);
+  const [step] = [staleWindowsFirewallPlan(stale.map((r) => r.Name))];
+  assert.deepEqual(step.preview, [`Get-NetFirewallRule -PolicyStore PersistentStore -Name '${a.ssdp}','${a.http}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule`]);
+  // Cleanup for the current copy still names only its own pair.
+  assert.match(undoFirewallPlan({ os: "win32", receiver: current })[0]!.preview!.join("\n"), new RegExp(b.ssdp));
+  assert.doesNotMatch(undoFirewallPlan({ os: "win32", receiver: current })[0]!.preview!.join("\n"), new RegExp(a.ssdp));
 });
 
 const facts = (over: Partial<UninstallFacts> = {}): UninstallFacts => ({
@@ -79,8 +167,6 @@ const facts = (over: Partial<UninstallFacts> = {}): UninstallFacts => ({
     logDir: "/home/ann/.config/castable/logs",
     runtimeBases: ["/tmp"],
   },
-  port: undefined,
-  has: none,
   installed: [
     { name: "iina", install: "brew install --cask iina", at: "2026-11-29T00:00:00Z" },
     { name: "mystery", install: "sudo apt install mystery", at: "2026-11-29T00:00:00Z" },
@@ -104,7 +190,7 @@ test("reset removes the players Castable installed, its folder and its own temp 
 });
 
 test("uninstall is firewall -D + reset + the programs and the release folder", () => {
-  const plan = uninstallPlan(facts({ has: (p) => p === "ufw" }));
+  const plan = uninstallPlan(facts({ recorded: [{ backend: "ufw", port: 0 }, { backend: "ufw", port: 49494 }] }));
   assert.deepEqual(plan.reset, resetPlan(facts()));
   assert.deepEqual(plan.firewall.map((s) => s.args.join(" ")), ["ufw delete allow 1900/udp", "ufw delete allow 49494/tcp"]);
   assert.deepEqual(plan.extras, [
@@ -168,9 +254,7 @@ test("uninstall keeps directories named like release files", () => {
 
 test("recorded Linux firewall rules survive backend and port changes", () => {
   const plan = uninstallPlan(facts({
-    has: () => true,
-    active: (program) => program === "ufw",
-    port: 51000,
+    firewalldOffline: true,
     recorded: [
       { backend: "ufw", port: 49000 },
       { backend: "firewalld", port: 0, zone: "home" },
@@ -195,9 +279,9 @@ test("reset keeps firewall records for a later uninstall", () => {
 
 
 test("a known empty record never falls back to deleting unowned rules", () => {
-  const plan = uninstallPlan(facts({ has: () => true, recorded: [] }));
+  const plan = uninstallPlan(facts({ recorded: [] }));
   assert.deepEqual(plan.firewall, []);
-  assert.match(plan.notes.join(" "), /Rules from older Castable releases may still need manual removal/);
+  assert.match(plan.notes.join(" "), /castable firewall -D --legacy/);
 });
 
 

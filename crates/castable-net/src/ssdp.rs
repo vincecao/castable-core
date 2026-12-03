@@ -1,13 +1,8 @@
-//! SSDP: answers M-SEARCH on 239.255.255.250:1900 and announces the device
-//! (alive on start and every 15 minutes, byebye on shutdown, and byebye then
-//! alive on a rename, so senders drop the old name). The messages
-//! themselves come from `castable_core::device`.
-//!
-//! It listens and announces on every IPv4 network of this computer, not only
-//! the OS's default one: on a computer with a VPN or virtual adapters
-//! (Hyper-V, WSL, Docker, VirtualBox) the default can be one no phone is on,
-//! and Windows joins the multicast group only there when asked for "any".
+//! IPv4 SSDP: answers M-SEARCH and announces the device on each LAN interface.
+//! A VPN or virtual adapter may be the default route, so one default multicast
+//! membership is not enough. The messages come from `castable_core::device`.
 
+use crate::{Discovery, DiscoveryStatus};
 use castable_core::device::{announcements, parse_search, search_responses, Announce, DESCRIPTION_PATH};
 use castable_core::DeviceInfo;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -17,40 +12,59 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 pub const PORT: u16 = 1900;
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(15 * 60);
-/// How often to look for networks that came or went (Wi-Fi reconnects, a VPN).
 const RESCAN_EVERY: Duration = Duration::from_secs(30);
 
-/// The local address the OS would use to reach `peer`. Picks the right
-/// interface on machines with several networks. No packet is sent.
+type Networks = BTreeMap<String, Ipv4Addr>;
+
+/// The local address the OS would use to reach `peer`. No packet is sent.
 pub fn local_ip_for(peer: IpAddr) -> Option<IpAddr> {
     let s = StdUdp::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     s.connect((peer, PORT)).ok()?;
     Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
 }
 
-pub fn location(ip: IpAddr, http_port: u16) -> String {
+fn location(ip: IpAddr, http_port: u16) -> String {
     format!("http://{ip}:{http_port}{DESCRIPTION_PATH}")
 }
 
-/// This computer's networks a phone could be on: each interface's first
-/// IPv4 address that isn't loopback or link-local (169.254.x.x, a network
-/// without DHCP), keyed by interface name. One per interface, because the OS
-/// keeps group memberships per interface.
-pub fn lan_networks() -> BTreeMap<String, Ipv4Addr> {
-    let Ok(ifs) = if_addrs::get_if_addrs() else { return BTreeMap::new() };
-    let mut out = BTreeMap::new();
-    for i in ifs {
+#[derive(Clone, Copy)]
+pub(crate) struct HttpEndpoint {
+    pub port: u16,
+    pub ipv4: Option<Ipv4Addr>,
+}
+
+fn serves(bound: Option<Ipv4Addr>, ip: Ipv4Addr) -> bool {
+    bound.is_some_and(|b| b.is_unspecified() || b == ip)
+}
+
+/// A running interface's first IPv4 address the HTTP listener serves. Exclude
+/// loopback, link-local, and point-to-point interfaces (e.g. cellular or VPN).
+fn lan_networks(bound: Option<Ipv4Addr>) -> Networks {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else { return Networks::new() };
+    let mut networks = Networks::new();
+    for i in interfaces {
+        if !i.is_oper_up() || i.is_p2p() {
+            continue;
+        }
         if let IpAddr::V4(ip) = i.ip() {
-            if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                out.entry(i.name).or_insert(ip);
+            if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && serves(bound, ip) {
+                networks.entry(i.name).or_insert(ip);
             }
         }
     }
-    out
+    networks
+}
+
+fn addresses(networks: &Networks) -> Vec<Ipv4Addr> {
+    let mut addresses: Vec<_> = networks.values().copied().collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
 }
 
 fn bind(port: u16) -> std::io::Result<UdpSocket> {
@@ -64,89 +78,41 @@ fn bind(port: u16) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(s.into())
 }
 
-/// The networks the socket listens on, kept in step with the computer's:
-/// interface name → the address it is joined (and announced) on.
-struct Groups {
-    joined: BTreeMap<String, Ipv4Addr>,
-    /// Joined on the OS's default interface only: no network could be listed.
-    fallback: bool,
-}
-
-impl Groups {
-    fn new() -> Self {
-        Self { joined: BTreeMap::new(), fallback: false }
-    }
-
-    /// Joins the group on networks that appeared and leaves ones that went.
-    /// True when something changed.
-    fn sync(&mut self, socket: &UdpSocket) -> bool {
-        self.sync_to(socket, lan_networks())
-    }
-
-    /// [`Groups::sync`] against a given network list.
-    ///
-    /// Tracked per interface, as the OS keeps memberships:
-    /// - a new interface is joined; if that fails it is tried again next scan;
-    /// - an interface whose address changed leaves by the old address and
-    ///   joins by the new one. If a membership survives, leaving by the
-    ///   new address lets the join succeed without interpreting OS errors;
-    ///   otherwise a failed rejoin is retried on the next scan.
-    /// - the startup "any" join is left before joining real interfaces, so it
-    ///   never makes the default interface's join a duplicate.
-    fn sync_to(&mut self, socket: &UdpSocket, now: BTreeMap<String, Ipv4Addr>) -> bool {
-        let sock = SockRef::from(socket);
-        let mut changed = false;
-        if self.fallback && !now.is_empty() {
-            let _ = sock.leave_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
-            self.fallback = false;
+/// Track memberships per interface, as the OS does. Retry failed joins on the
+/// next scan. On explicit refresh also rejoin unchanged interfaces: a Wi-Fi
+/// reconnect can drop the kernel membership without changing the address.
+fn sync_groups(socket: &UdpSocket, joined: &mut Networks, now: &Networks, refresh: bool) -> bool {
+    let sock = SockRef::from(socket);
+    let mut changed = false;
+    joined.retain(|name, ip| {
+        if !refresh && now.get(name) == Some(ip) {
+            return true;
         }
-        let gone: Vec<String> = self.joined.keys().filter(|name| !now.contains_key(*name)).cloned().collect();
-        for name in gone {
-            if let Some(ip) = self.joined.remove(&name) {
-                let _ = sock.leave_multicast_v4(&MULTICAST, &ip);
-                tracing::info!(%name, %ip, "ssdp: network gone");
+        let _ = sock.leave_multicast_v4(&MULTICAST, ip);
+        tracing::debug!(%name, %ip, "ssdp: leaving membership");
+        changed = true;
+        false
+    });
+    for (name, &ip) in now {
+        if joined.contains_key(name) {
+            continue;
+        }
+        let join = || sock.join_multicast_v4(&MULTICAST, &ip);
+        let result = join().or_else(|error| {
+            // A membership on the old IP can survive an address change.
+            sock.leave_multicast_v4(&MULTICAST, &ip).map_err(|_| error)?;
+            join()
+        });
+        match result {
+            Ok(()) => {
+                tracing::info!(%name, %ip, "ssdp: listening on network");
+                joined.insert(name.clone(), ip);
                 changed = true;
             }
+            Err(error) => tracing::debug!(%name, %ip, %error, "ssdp: can't join on network"),
         }
-        for (name, ip) in now {
-            match self.joined.get(&name).copied() {
-                Some(old) if old == ip => {}
-                Some(old) => {
-                    let _ = sock.leave_multicast_v4(&MULTICAST, &old);
-                    let rejoin = sock.join_multicast_v4(&MULTICAST, &ip).or_else(|error| {
-                        // Windows and Unix report duplicate joins differently.
-                        // A surviving membership can be left by the new address.
-                        sock.leave_multicast_v4(&MULTICAST, &ip).map_err(|_| error)?;
-                        sock.join_multicast_v4(&MULTICAST, &ip)
-                    });
-                    match rejoin {
-                        Ok(()) => {
-                            tracing::info!(%name, from = %old, to = %ip, "ssdp: network address changed");
-                            self.joined.insert(name, ip);
-                        }
-                        Err(e) => {
-                            tracing::debug!(%name, %ip, error = %e, "ssdp: can't rejoin after an address change; will retry");
-                            self.joined.remove(&name);
-                        }
-                    }
-                    changed = true;
-                }
-                None => match sock.join_multicast_v4(&MULTICAST, &ip) {
-                    Ok(()) => {
-                        tracing::info!(%name, %ip, "ssdp: listening on network");
-                        self.joined.insert(name, ip);
-                        changed = true;
-                    }
-                    Err(e) => tracing::debug!(%name, %ip, error = %e, "ssdp: can't join on network"),
-                },
-            }
-        }
-        if self.joined.is_empty() && !self.fallback {
-            self.fallback = sock.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED).is_ok();
-            changed |= self.fallback;
-        }
-        changed
     }
+    changed
 }
 
 /// A random-ish delay in `[0, max)`, so many devices don't answer at once.
@@ -155,93 +121,136 @@ fn jitter(max: Duration) -> Duration {
     Duration::from_millis(r % max.as_millis().max(1) as u64)
 }
 
-/// Sends one kind of announcement for `device` on each network, with that
-/// network's address in LOCATION, twice: UDP is lossy.
-async fn announce(socket: &UdpSocket, groups: &Groups, device: &DeviceInfo, kind: Announce, http_port: u16, port: u16) {
-    let targets: Vec<(Option<Ipv4Addr>, String)> = if groups.joined.is_empty() {
-        vec![(None, default_location(http_port))]
-    } else {
-        groups.joined.values().map(|ip| (Some(*ip), location((*ip).into(), http_port))).collect()
-    };
-    for _ in 0..2 {
-        for (ip, location) in &targets {
-            if let Some(ip) = ip {
-                if SockRef::from(socket).set_multicast_if_v4(ip).is_err() {
-                    continue;
+/// True when the OS accepted a complete set of announcements on a joined
+/// interface. UDP acceptance does not prove delivery to anyone else.
+async fn announce(
+    socket: &UdpSocket,
+    joined: &Networks,
+    device: &DeviceInfo,
+    kind: Announce,
+    http_port: u16,
+    port: u16,
+) -> bool {
+    if joined.is_empty() {
+        return false;
+    }
+    let packets: Vec<_> =
+        joined.values().map(|ip| (ip, announcements(device, kind, &location((*ip).into(), http_port)))).collect();
+    let mut sent = false;
+    for attempt in 0..2 {
+        if attempt != 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for (ip, messages) in &packets {
+            if let Err(error) = SockRef::from(socket).set_multicast_if_v4(ip) {
+                tracing::debug!(%ip, %error, "ssdp: can't select multicast interface");
+                continue;
+            }
+            let mut complete = true;
+            for msg in messages {
+                if let Err(error) = socket.send_to(msg.as_bytes(), (MULTICAST, port)).await {
+                    tracing::debug!(%ip, %error, "ssdp: can't send announcement");
+                    complete = false;
+                    break;
                 }
             }
-            for msg in announcements(device, kind, location) {
-                let _ = socket.send_to(msg.as_bytes(), (MULTICAST, port)).await;
-            }
+            sent |= complete;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-fn default_location(http_port: u16) -> String {
-    location(local_ip_for(MULTICAST.into()).unwrap_or(Ipv4Addr::LOCALHOST.into()), http_port)
+    sent
 }
 
 pub async fn run(
     mut devices: watch::Receiver<DeviceInfo>,
-    http_port: u16,
-    port: u16,
+    http: HttpEndpoint,
+    port: Option<u16>,
     mut shutdown: watch::Receiver<bool>,
+    mut refresh: watch::Receiver<()>,
+    discovery: watch::Sender<Discovery>,
 ) {
-    let socket = match bind(port) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            tracing::warn!(error = %e, "SSDP disabled: can't bind UDP {port}; senders must use the IP directly");
-            return;
-        }
-    };
-    let mut groups = Groups::new();
-    groups.sync(&socket);
-    let mut device = devices.borrow_and_update().clone();
-    tracing::info!(location = %default_location(http_port), port, networks = groups.joined.len(), "ssdp up");
-    announce(&socket, &groups, &device, Announce::Alive, http_port, port).await;
-    let mut ticker = tokio::time::interval(ANNOUNCE_EVERY);
-    ticker.tick().await;
     let mut rescan = tokio::time::interval(RESCAN_EVERY);
-    rescan.tick().await;
-    let mut buf = vec![0u8; 2048];
-    loop {
+    let (socket, port) = loop {
         tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = rescan.tick() => {},
+            Ok(()) = refresh.changed() => {},
+        }
+        let status = if let Some(port) = port {
+            match bind(port) {
+                Ok(socket) => break (Arc::new(socket), port),
+                Err(error) => {
+                    if discovery.borrow().status != DiscoveryStatus::BindFailed {
+                        tracing::warn!(%error, "ssdp: can't bind UDP {port}; will retry");
+                    }
+                    DiscoveryStatus::BindFailed
+                }
+            }
+        } else {
+            DiscoveryStatus::Disabled
+        };
+        Discovery::update(&discovery, status, Some(http.port), addresses(&lan_networks(http.ipv4)));
+    };
+
+    let http_port = http.port;
+    let mut joined = Networks::new();
+    let mut device = devices.borrow_and_update().clone();
+    // First tick announces immediately after the socket is bound.
+    let mut ticker = tokio::time::interval(ANNOUNCE_EVERY);
+    let mut buf = [0; 2048];
+    let mut pending_replies = JoinSet::new();
+    loop {
+        let (announce_now, rejoin) = tokio::select! {
             r = socket.recv_from(&mut buf) => {
                 let Ok((n, peer)) = r else { continue };
                 let Some(search) = parse_search(&String::from_utf8_lossy(&buf[..n])) else { continue };
-                let ip = local_ip_for(peer.ip()).unwrap_or(Ipv4Addr::LOCALHOST.into());
+                let Some(ip) = local_ip_for(peer.ip()) else { continue };
+                if !matches!(ip, IpAddr::V4(ip) if serves(http.ipv4, ip)) { continue }
                 let replies = search_responses(&device, &search, &location(ip, http_port));
                 if replies.is_empty() { continue }
                 tracing::debug!(peer = %peer.ip(), st = %search.st, replies = replies.len(), "ssdp search");
                 let socket = socket.clone();
                 let delay = jitter(Duration::from_secs(u64::from(search.mx)).min(Duration::from_millis(500)));
-                tokio::spawn(async move {
+                pending_replies.spawn(async move {
                     tokio::time::sleep(delay).await;
-                    for r in replies {
-                        let _ = socket.send_to(r.as_bytes(), peer).await;
+                    for reply in replies {
+                        let _ = socket.send_to(reply.as_bytes(), peer).await;
                     }
                 });
+                continue;
             }
-            _ = ticker.tick() => announce(&socket, &groups, &device, Announce::Alive, http_port, port).await,
-            _ = rescan.tick() => {
-                if groups.sync(&socket) {
-                    announce(&socket, &groups, &device, Announce::Alive, http_port, port).await;
-                }
-            }
+            _ = pending_replies.join_next(), if !pending_replies.is_empty() => continue,
+            _ = ticker.tick() => (true, false),
+            _ = rescan.tick() => (false, false),
+            Ok(()) = refresh.changed() => (true, true),
             Ok(()) = devices.changed() => {
                 let renamed = devices.borrow_and_update().clone();
                 tracing::info!(name = %renamed.friendly_name, config_id = renamed.config_id, "renamed; announcing again");
-                announce(&socket, &groups, &device, Announce::ByeBye, http_port, port).await;
+                announce(&socket, &joined, &device, Announce::ByeBye, http_port, port).await;
                 device = renamed;
-                announce(&socket, &groups, &device, Announce::Alive, http_port, port).await;
+                (true, false)
             }
             _ = shutdown.changed() => {
-                announce(&socket, &groups, &device, Announce::ByeBye, http_port, port).await;
+                pending_replies.shutdown().await;
+                announce(&socket, &joined, &device, Announce::ByeBye, http_port, port).await;
                 tracing::info!("ssdp down");
                 return;
             }
-        }
+        };
+        let networks = lan_networks(http.ipv4);
+        let changed = sync_groups(&socket, &mut joined, &networks, rejoin);
+        let previous = discovery.borrow().status;
+        let status = if networks.is_empty() {
+            DiscoveryStatus::NoNetwork
+        } else if announce_now || changed || previous != DiscoveryStatus::Listening {
+            if announce(&socket, &joined, &device, Announce::Alive, http_port, port).await {
+                DiscoveryStatus::Listening
+            } else {
+                DiscoveryStatus::MulticastUnavailable
+            }
+        } else {
+            previous
+        };
+        Discovery::update(&discovery, status, Some(http_port), addresses(&networks));
     }
 }
 
@@ -250,58 +259,35 @@ mod tests {
     use super::*;
 
     fn first_network() -> Option<(String, Ipv4Addr)> {
-        lan_networks().into_iter().next()
+        lan_networks(Some(Ipv4Addr::UNSPECIFIED)).into_iter().next()
     }
 
-    /// A network whose address changed keeps announcing with the new one when
-    /// the rejoin succeeds or the membership is already there (a duplicate
-    /// join); a real rejoin failure drops it instead (see the test below).
     #[tokio::test]
-    async fn an_address_change_keeps_the_network() {
-        let Some((name, ip)) = first_network() else { return }; // no network here
-        let socket = bind(0).unwrap();
-        let mut groups = Groups::new();
-        assert!(groups.sync_to(&socket, [(name.clone(), ip)].into()));
-        // As if the interface had another address before (its lease changed to `ip`).
-        groups.joined.insert(name.clone(), Ipv4Addr::new(192, 0, 2, 99));
-        assert!(groups.sync_to(&socket, [(name.clone(), ip)].into()));
-        assert_eq!(groups.joined.get(&name), Some(&ip));
-        assert!(!groups.sync_to(&socket, [(name.clone(), ip)].into()), "nothing changed the second time");
-        assert!(groups.sync_to(&socket, BTreeMap::new()), "the network went");
-        assert!(groups.joined.is_empty());
-    }
-
-    /// A rejoin that really fails drops the network, so the next rescan
-    /// retries the join instead of assuming it is still joined. Needs no
-    /// real network: 192.0.2.0/24 is TEST-NET-1, never assigned to an
-    /// interface, so the join fails with a real error, not a duplicate.
-    #[tokio::test]
-    async fn a_failed_rejoin_is_retried_on_the_next_scan() {
-        let socket = bind(0).unwrap();
-        let mut groups = Groups::new();
-        let name = "test0".to_string();
-        // As if the interface was joined on an old address (its lease changed).
-        groups.joined.insert(name.clone(), Ipv4Addr::new(192, 0, 2, 99));
-        let now: BTreeMap<String, Ipv4Addr> = [(name.clone(), Ipv4Addr::new(192, 0, 2, 1))].into();
-        groups.sync_to(&socket, now.clone());
-        assert!(
-            !groups.joined.contains_key(&name),
-            "a failed rejoin must leave the network unjoined, so the next scan retries"
-        );
-        groups.sync_to(&socket, now);
-        assert!(!groups.joined.contains_key(&name), "the retry must not record the network as joined either");
-    }
-
-    /// The startup "any" join is left first, so the real interface's join isn't a duplicate.
-    #[tokio::test]
-    async fn the_fallback_gives_way_to_real_networks() {
+    async fn a_changed_or_reconnected_network_has_a_membership() {
         let Some((name, ip)) = first_network() else { return };
         let socket = bind(0).unwrap();
-        let mut groups = Groups::new();
-        assert!(groups.sync_to(&socket, BTreeMap::new()));
-        assert!(groups.fallback);
-        assert!(groups.sync_to(&socket, [(name.clone(), ip)].into()));
-        assert!(!groups.fallback);
-        assert_eq!(groups.joined.get(&name), Some(&ip));
+        let mut joined = Networks::new();
+        let now = [(name.clone(), ip)].into();
+        assert!(sync_groups(&socket, &mut joined, &now, false));
+        joined.insert(name.clone(), Ipv4Addr::new(192, 0, 2, 99));
+        assert!(sync_groups(&socket, &mut joined, &now, false));
+        assert_eq!(joined, now);
+        assert!(!sync_groups(&socket, &mut joined, &now, false));
+        assert!(sync_groups(&socket, &mut joined, &now, true));
+        assert_eq!(joined, now);
+        assert!(sync_groups(&socket, &mut joined, &Networks::new(), false));
+        assert!(joined.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_rejoin_does_not_keep_a_stale_membership() {
+        let socket = bind(0).unwrap();
+        let name = "test0".to_string();
+        let mut joined = [(name.clone(), Ipv4Addr::new(192, 0, 2, 1))].into();
+        let now = [(name, Ipv4Addr::new(192, 0, 2, 2))].into();
+        sync_groups(&socket, &mut joined, &now, false);
+        assert!(joined.is_empty());
+        sync_groups(&socket, &mut joined, &now, false);
+        assert!(joined.is_empty());
     }
 }

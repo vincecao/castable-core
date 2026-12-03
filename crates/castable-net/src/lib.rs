@@ -5,6 +5,16 @@
 //! receives [`Command`]s from [`Receiver::commands`] and reports back through
 //! [`Handle::player_event`].
 //!
+//! # Network trust
+//!
+//! DLNA HTTP control is unauthenticated. Run it only on a trusted network;
+//! never forward its ports to the internet. The default HTTP bind accepts
+//! connections on all IPv4 interfaces; disabling SSDP does not restrict HTTP.
+//! For local-only embedding, bind `Config::http` to loopback and set
+//! `Config::ssdp_port` to `None`. Start, refresh and restart do not change the
+//! firewall, network profile or router. Only give the player media sources
+//! from senders you trust: URL admission is not an outbound network sandbox.
+//!
 //! ```no_run
 //! # async fn demo() -> std::io::Result<()> {
 //! let mut rx = castable_net::start(castable_net::Config::named("Living room")).await?;
@@ -17,6 +27,7 @@
 mod actor;
 mod gena;
 mod http;
+mod network;
 pub mod player;
 pub mod profile;
 mod ssdp;
@@ -35,14 +46,11 @@ pub fn local_ip() -> Option<std::net::IpAddr> {
     ssdp::local_ip_for(ssdp::MULTICAST.into())
 }
 
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// The HTTP port a receiver asks for first, so its address stays the same
 /// between runs (people type it into senders that can add a receiver by hand).
@@ -73,6 +81,41 @@ impl Config {
     }
 }
 
+/// Local SSDP health. `Listening` does not imply another device can reach us.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryStatus {
+    Checking,
+    Disabled,
+    NoNetwork,
+    BindFailed,
+    HttpUnavailable,
+    MulticastUnavailable,
+    Listening,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discovery {
+    pub status: DiscoveryStatus,
+    /// Increases with each change so asynchronously delivered snapshots can be ordered.
+    pub revision: u64,
+    /// Actual TCP port, absent while rebinding or unable to listen.
+    pub http_port: Option<u16>,
+    /// Current IPv4 addresses for manual connection, not verified from another device.
+    pub addresses: Vec<Ipv4Addr>,
+}
+
+impl Discovery {
+    fn update(out: &watch::Sender<Self>, status: DiscoveryStatus, http_port: Option<u16>, addresses: Vec<Ipv4Addr>) {
+        out.send_if_modified(|current| {
+            if current.status == status && current.http_port == http_port && current.addresses == addresses {
+                return false;
+            }
+            *current = Self { status, revision: current.revision + 1, http_port, addresses };
+            true
+        });
+    }
+}
+
 /// A running receiver.
 pub struct Receiver {
     /// What the player must do, in order.
@@ -80,7 +123,10 @@ pub struct Receiver {
     /// The receiver's view (`castable_core::View` as JSON: what to show), updated on every change.
     /// An app draws its screen from this; `@castable/ui` renders it as is.
     pub views: watch::Receiver<Arc<str>>,
+    /// Local SSDP health and current LAN addresses, separate from playback.
+    pub discovery: watch::Receiver<Discovery>,
     pub handle: Handle,
+    /// Initial listener address. Hosts that restart should read `discovery` for the current port.
     pub http_addr: SocketAddr,
     pub device: DeviceInfo,
 }
@@ -91,6 +137,8 @@ pub struct Handle {
     actor: mpsc::UnboundedSender<actor::Msg>,
     shutdown: Arc<watch::Sender<bool>>,
     device: Arc<watch::Sender<DeviceInfo>>,
+    refresh: Arc<watch::Sender<()>>,
+    restart: mpsc::Sender<network::Restart>,
 }
 
 impl Handle {
@@ -130,10 +178,27 @@ impl Handle {
         self.device.borrow().clone()
     }
 
-    /// Stops the servers and sends SSDP byebye. Waits briefly for the byebye.
+    /// Rejoin and announce after a permission or foreground change, without restarting playback.
+    pub fn refresh_discovery(&self) {
+        self.refresh.send_replace(());
+    }
+
+    /// Restart the HTTP serving task and SSDP without replacing the playback session or device ID.
+    /// `None` retains the HTTP port while the socket is healthy. If the socket was lost,
+    /// it tries the previous port first, then a free one if that port is occupied.
+    /// A different explicit port is bound before either service is stopped.
+    /// Returns the HTTP address; use `Receiver::discovery` for SSDP readiness.
+    pub async fn restart_network(&self, port: Option<NonZeroU16>) -> io::Result<SocketAddr> {
+        let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "receiver network is stopped");
+        let (reply, result) = oneshot::channel();
+        self.restart.send(network::Restart { port, reply }).await.map_err(|_| stopped())?;
+        result.await.map_err(|_| stopped())?
+    }
+
+    /// Stops the servers and waits for the SSDP byebye attempt to finish.
     pub async fn shutdown(&self) {
-        let _ = self.shutdown.send(true);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.shutdown.send_replace(true);
+        self.shutdown.closed().await;
     }
 }
 
@@ -148,43 +213,36 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let actor = actor::Actor::spawn(cmd_tx, views_tx);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let listener = match TcpListener::bind(config.http).await {
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && config.http.port() != 0 => {
-            tracing::warn!(port = config.http.port(), "HTTP port taken; using a free one");
-            TcpListener::bind(SocketAddr::new(config.http.ip(), 0)).await?
-        }
-        bound => bound?,
+    let bound = network::bind_http(config.http, true)?;
+    let http_addr = bound.addr;
+    let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });
+    let status = if config.ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };
+    let (discovery_tx, discovery) =
+        watch::channel(Discovery { status, revision: 0, http_port: Some(http_addr.port()), addresses: Vec::new() });
+    let (refresh, refresh_rx) = watch::channel(());
+    let (restart, requests) = mpsc::channel(1);
+    let network = network::Network {
+        ctx,
+        ssdp_port: config.ssdp_port,
+        discovery: discovery_tx,
+        refresh: refresh_rx,
+        shutdown: shutdown_rx,
+        restart: requests,
     };
-    let http_addr = listener.local_addr()?;
-    let ctx = Arc::new(http::Ctx { device: device_rx.clone(), actor: actor.clone() });
-    tokio::spawn(serve(listener, ctx, shutdown_rx.clone()));
-    if let Some(port) = config.ssdp_port {
-        tokio::spawn(ssdp::run(device_rx, http_addr.port(), port, shutdown_rx));
-    }
+    tokio::spawn(network.run(bound));
     tracing::info!(name = %device.friendly_name, udn = %device.udn, %http_addr, "receiver started");
     Ok(Receiver {
         commands,
         views,
-        handle: Handle { actor, shutdown: Arc::new(shutdown_tx), device: Arc::new(device_tx) },
+        discovery,
+        handle: Handle {
+            actor,
+            shutdown: Arc::new(shutdown_tx),
+            device: Arc::new(device_tx),
+            refresh: Arc::new(refresh),
+            restart,
+        },
         http_addr,
         device,
     })
-}
-
-async fn serve(listener: TcpListener, ctx: Arc<http::Ctx>, mut shutdown: watch::Receiver<bool>) {
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else { continue };
-                let ctx = ctx.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req| http::handle(req, ctx.clone(), peer));
-                    if let Err(e) = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await {
-                        tracing::debug!(error = %e, "connection ended");
-                    }
-                });
-            }
-            _ = shutdown.changed() => return,
-        }
-    }
 }

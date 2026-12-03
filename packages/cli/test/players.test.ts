@@ -74,7 +74,7 @@ test("settings change only the keys given: comments, font and tables stay", () =
 });
 
 test("one command table drives the flags, usage, help and status keys", () => {
-  assert.deepEqual(parseFlags(["-D", "mpv", "--yes"]), { undo: true, yes: true, private: false, rest: ["mpv"] });
+  assert.deepEqual(parseFlags(["-D", "mpv", "--yes"]), { undo: true, yes: true, rest: ["mpv"] });
   assert.deepEqual(parseFlags(["--delete"]).undo, true);
   for (const c of COMMANDS) {
     assert.ok(USAGE.includes(c.name), c.name);

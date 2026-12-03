@@ -23,7 +23,7 @@ export async function screens(mode: Mode, run: (after: After) => Promise<number>
     next = null;
     if (saved) {
       console.log(" Saved. Run `castable start` when you want phones to find this computer.");
-      console.log(" If phones can't find it, run `castable firewall`.");
+      console.log(" If phones can't find it, check `castable help` before changing network settings.");
     }
     if (!after) break;
     console.log(""); // the last frame stays on screen: start below it

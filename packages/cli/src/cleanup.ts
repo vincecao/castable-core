@@ -94,11 +94,8 @@ export interface UninstallFacts extends ResetFacts {
   receiver: string;
   /** The released `castable` executable; null when run from a clone. */
   cli: string | null;
-  port: number | undefined;
-  has: (program: string) => boolean;
-  /** Whether a firewall is actually enabled; see FirewallFacts in firewall.ts. */
-  active?: (program: string) => boolean | undefined;
-  recorded?: LinuxFirewallRule[];
+  readonly firewalldOffline?: boolean;
+  readonly recorded?: readonly LinuxFirewallRule[];
 }
 
 export interface UninstallPlan {
@@ -129,19 +126,14 @@ export function uninstallPlan(f: UninstallFacts): UninstallPlan {
   } else {
     notes.push("Run from a clone: the programs stay. Delete the clone yourself when you're done with it.");
   }
-  const firewall = undoFirewallPlan({
-    os: f.os,
-    receiver: f.receiver,
-    port: f.port,
-    has: f.has,
-    ...(f.active ? { active: f.active } : {}),
-    ...(f.recorded ? { recorded: f.recorded } : {}),
-  });
+  const firewall = undoFirewallPlan(f.os === "linux"
+    ? { os: f.os, rules: f.recorded ?? [], offline: f.firewalldOffline === true }
+    : { os: f.os, receiver: f.receiver });
   if (f.os === "linux" && firewall.length) {
     notes.push("The firewall rules are by port: if another app needs UDP 1900 (another DLNA or UPnP app), allow it again.");
   }
   if (f.os === "linux") notes.push(f.recorded ? TRACKED_FIREWALL_NOTE : LEGACY_FIREWALL_NOTE);
-  if (f.os === "win32") notes.push("Networks you set to Private stay Private (Settings › Network & internet).");
+  if (f.os === "win32") notes.push("Network profiles stay unchanged. To review rules from older Windows installs, run `castable firewall -D --legacy` before uninstalling.");
   if (f.os === "darwin") notes.push("Your terminal keeps its Local Network permission (System Settings › Privacy & Security › Local Network).");
   notes.push("The downloaded archive stays: delete it as you would any download.");
   return { firewall, reset: resetPlan(f, false), programs, extras, folder, notes };

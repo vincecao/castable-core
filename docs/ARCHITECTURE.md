@@ -206,17 +206,29 @@ sequenceDiagram
   Actor-->>Phone: NOTIFY LastChange (TransportState=PLAYING)
 ```
 
-**Discovery on every network** (`ssdp.rs`): the SSDP socket joins 239.255.255.250 on each of the
-computer's networks (`lan_networks`: per interface, its first IPv4 that is not loopback or link-local), not only the OS's default
+**Discovery on every LAN** (`ssdp.rs`): the SSDP socket joins 239.255.255.250 on each running,
+non-point-to-point interface with a usable IPv4 address (`lan_networks`), not only the OS's default
 one, and sends each alive/byebye out of each network with that network's address in `LOCATION`. A
-VPN or a virtual adapter (Hyper-V, WSL, Docker, VirtualBox) is often the default, and Windows joins
-"any" only there, so phones on the Wi-Fi never heard the receiver. It rescans every 30 s and
-announces again when a network comes or goes. Memberships are tracked per interface, as the OS
-keeps them, so nothing depends on an error code (Windows and Linux report a repeated join
-differently): an address change leaves and rejoins and keeps the network whatever either says, and
-the startup "any" join is left before real interfaces are joined. A search is answered with the address the OS would
-use to reach that phone (`local_ip_for`). What phones need open: UDP 1900 in, and the HTTP port in;
+VPN or a virtual adapter can be the default route, which is not necessarily the LAN. The receiver
+rescans every 30 s and announces again when a network comes or goes. Memberships are tracked per
+interface; an address change leaves and rejoins, and failed joins are retried on later scans.
+A search is answered with the address the OS would use to reach that sender, provided the HTTP
+listener serves that address. What senders need open: UDP 1900 and the receiver's HTTP port;
 `castable help` lists the firewall and network steps for each OS (`packages/cli/src/help.ts`).
+`Receiver::discovery` separately watches the current LAN addresses and local SSDP health, including
+bind and multicast failures. `Handle::refresh_discovery` rejoins and announces after resume or a
+permission change without restarting HTTP or playback. Listening means the OS accepted an
+announcement on a joined interface; it does not prove another device received it or reached HTTP.
+`Handle::restart_network(None)` closes HTTP connections and rebinds SSDP, keeping the device and
+playback session. It restarts HTTP serving on the existing socket so platform TCP cleanup cannot
+change the port or invalidate an existing firewall rule. If the socket was lost, it tries the
+previous port and publishes the actual replacement port through the watch. An explicit different
+TCP port is bound before either service is stopped, so a conflict leaves the receiver running.
+The SSDP port is independent of the advertised HTTP port.
+The bind keeps the original address and IPv6 scope; SSDP only advertises address families the
+socket actually serves. HTTP port ownership is exclusive, unlike SSDP's shared UDP port.
+Start, refresh, restart and shutdown do not run the CLI firewall planner or perform NAT mapping.
+DLNA HTTP is unauthenticated; embed on a trusted LAN or use loopback with SSDP disabled.
 
 **The actor** (`actor.rs`) is the only owner of the `Session`. HTTP handlers and the player send it
 messages over channels; it applies them in order, so there are no locks and no races on state.
@@ -371,29 +383,39 @@ an enabled Block rule. The README's "Phones can't find it" says the same for eve
 `screen`, `panel` or `terminal`). The usage line, `castable help`, the dispatcher and the status
 keys are all derived from it, so they can't disagree. `index.ts` maps each name to its runner, one
 module each, and every runner returns an exit code instead of exiting, so the status can run one
-and come back. Flags are parsed once (`parseFlags`: `-D`/`--delete`, `--yes`, `--private`). The
+and come back. Flags are parsed once (`parseFlags`: `-D`/`--delete`, `--yes`). The
 runners are thin: they gather facts, call a pure planner, show the plan, ask, and run it.
 
 | Command | Primitive (pure) | Reverse | Built from |
 | --- | --- | --- | --- |
-| `firewall [--private]` | `firewallPlan` (`firewall.ts`) | `-D`: `undoFirewallPlan` | |
+| `firewall` | `firewallPlan` (`firewall.ts`) | `-D`: `undoFirewallPlan` | |
 | `players [install NAME \| use NAME]` | `installPlan`, `playersText` (`players.ts`), `patchToml` | `-D [NAME]`: `removeCommand` over the ledger | |
 | `reset` | `resetPlan` (`cleanup.ts`) | | `players -D` (`removeInstalled`) + deletes |
 | `uninstall` | `uninstallPlan` (`cleanup.ts`) | | `firewall -D` + `reset` + the programs |
 | `setup` | the wizard (`wizard.ts`) | | `sys.installPlayer` + `recordInstalled` + `updateSettings`, as `players install`/`use` |
 
 - **firewall**: on Windows one elevated PowerShell (a UAC prompt via `Start-Process -Verb RunAs`,
-  the script passed as `-EncodedCommand`) removes every rule for `castable-receiver.exe` and allows
-  this copy on private networks, and, when asked (a prompt, or `--private`), sets Public networks to
-  Private; on macOS `sudo socketfilterfw --add/--unblockapp`; on Linux `sudo ufw allow` or
-  `firewall-cmd --add-service=ssdp --add-port`. `-D` takes them out (`--remove`, `ufw delete`,
-  `--remove-service`). Exit 2 from the Windows step means the prompt was declined. `castable help`
-  prints these same steps (`shellLine`), never a copy. On Linux, the CLI checks for a matching existing rule before
-  adding and recording a new rule. Cleanup uses the recorded backend, zone,
-  and ports, keeps the record after a failure, and
-  falls back to the current firewall for older installations with a note about manual cleanup.
-  Reset preserves the record and leaves a linked config folder intact when it holds those records.
-  Uninstall stops before deleting files when recorded firewall cleanup fails.
+  the script passed as `-EncodedCommand`) replaces only Castable's named rules for this
+  executable's SSDP and configured TCP port, limited to `LocalSubnet` on Private networks. It
+  does not change profiles or override existing policy. Its rule IDs are per executable path, so
+  two copies keep independent rules. macOS uses `sudo socketfilterfw --add/--unblockapp`; Linux
+  uses `sudo ufw allow` or `firewall-cmd --add-service=ssdp --add-port`.
+  All changes and removals are previewed before a separate confirmation. firewalld is changed one
+  store at a time (saved, then running) and never reloaded: `--reload` would replace the running
+  configuration and drop rules that exist only there. A Linux rule is recorded as owned only
+  after a successful add, and per store (`firewalld-<store>-<port>-<zone>`), so an entry an
+  administrator already had in one store is never removed with the other. A record without a
+  store (older releases) covers both. Cleanup uses the recorded backend, zone, ports and stores,
+  and retains the record after failure. Reset preserves the record and a linked config folder
+  that holds it. Uninstall stops before deleting files if firewall cleanup fails. Windows and
+  macOS cleanup does not alter network privacy permissions.
+  `firewall -D` and uninstall then offer, apart from the owned rules and default No, what they
+  cannot prove is still theirs: a still-matching Linux add that was interrupted before its record
+  was kept (a `.pending` receipt), or Windows rules whose ID is the hash of a program path that no
+  longer exists (a moved or deleted copy). Each is shown with its exact commands, path and IDs.
+  `firewall -D --legacy` is a separate, opt-in preview for unrecorded rules matching the exact
+  Windows executable or the current Linux ports and default zone. Uninstall never assumes
+  legacy ownership.
 - **players**: `install` runs the player's `install` from players.toml only when it is brew or
   winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the
   ledger, then switches to it; anything else is shown as what to run by hand. `use` sets `player`

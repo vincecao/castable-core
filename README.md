@@ -39,9 +39,9 @@ your PC", choose More info › Run anyway: the builds aren't signed yet.
 **The first start asks for network access. Allow it, or phones won't find the computer:** on
 Windows, tick "Private networks" and choose Allow (and make sure your Wi-Fi is set to Private); on
 macOS, choose Allow for incoming connections and, if asked, let your terminal app find devices on
-the local network. Linux asks nothing, but a firewall (ufw, firewalld) blocks phones until you
-allow them. Missed it? Run `castable firewall`. Details are in
-[Phones can't find it](#phones-cant-find-it).
+the local network. Linux asks nothing. **Only run `castable firewall` if the receiver’s firewall
+is blocking DLNA on a trusted LAN.** Skip it if casting already works. See
+[Phones can't find it](#phones-cant-find-it) to narrow down the cause first.
 
 If it doesn't start:
 
@@ -92,7 +92,7 @@ castable setup                 # the quick wizard: name, player (install and swi
 castable players               # the players here, the one in use, the ones Castable installed
 castable players install mpv   # install a player (brew or winget) and switch to it
 castable players use vlc       # switch to an installed player
-castable firewall              # let phones through this computer's firewall (asks for permission)
+castable firewall              # optional: preview firewall changes if DLNA is blocked
 castable reset                 # start over: settings, logs, temp files, players Castable installed
 castable uninstall             # everything, including the firewall rules and the programs
 castable report                # write a report to attach to an issue
@@ -121,76 +121,77 @@ and Korean; set `font = "Songti SC"` there to pick another, or `font = ""` for t
 
 ## Phones can't find it
 
+Use Castable only on a **trusted LAN**. DLNA control has no sign-in or pairing: devices that
+can reach the receiver's HTTP port can control playback and choose what the player fetches.
+Do not forward either port, use a public network, or disable your firewall to make it work.
+For Rust embedding, `castable_net::start` and its restart API do not modify firewall rules,
+network profiles, or routers. `Config::named` accepts HTTP on all IPv4 interfaces; for local-only
+embedding, bind `Config::http` to `127.0.0.1` and set `Config::ssdp_port` to `None`.
+Disabling discovery alone does not restrict HTTP. Media URL checks are not a fetch sandbox.
+
 A phone finds the receiver by asking the network "who's there?" (SSDP, UDP port 1900), then plays
 through the receiver's TCP port (49494 unless you chose another). Both must reach the computer.
-**The quick fix is `castable firewall`:** it allows Castable through this computer's firewall,
-with the real path and port filled in. Windows asks once for permission (a UAC prompt), macOS and
-Linux for your password. On Windows it also removes old Block rules and, if your network is Public,
-offers to set it to Private (`castable firewall --private` does that without asking).
-`castable help` prints the steps below for your OS; on Windows it also warns when the network is
-Public or a firewall rule blocks Castable.
+`castable firewall` is a separate, privileged command, not a setup step. Use it only if the
+receiver's firewall is blocking DLNA on a trusted LAN. On Windows it adds only Castable's DLNA
+port rules for the local subnet on Private networks. It does not change network profiles or
+remove rules made by an administrator or an older release. On managed networks, ask the
+administrator before changing a firewall rule. `castable help` shows the steps for your OS.
+Review the exact commands printed by `castable firewall` before answering **Yes**. Declining
+leaves settings unchanged. `castable firewall -D` and uninstall likewise preview removals and
+ask before changing the firewall. If cleanup fails, retry before deleting Castable.
+To review rules left by older Windows or Linux releases, run `castable firewall -D --legacy`
+before uninstalling. It asks separately before removing rules for the exact Windows executable
+or matching Linux ports in UFW and firewalld's current default zone. Review other old Linux ports
+and zones manually: there is no way to tell which app created those legacy rules.
 
 **First, on every computer:**
 
 - Phone and computer on the same network: not a guest network, and the phone's VPN off. Their
   addresses usually share the first three numbers (192.168.1.20 and 192.168.1.35).
 - iPhone: the cast app needs Local Network access (Settings › Privacy & Security › Local Network).
-- Some routers keep devices apart ("AP isolation", "client isolation"): turn it off in the
-  router's settings, or try another network. A VPN on the computer can get in the way too.
+- Guest networks can intentionally keep devices apart (AP or client isolation). Switch both
+  devices to a trusted network instead of weakening guest isolation.
 - To tell which part is blocked, open the address `castable start` shows (`http://…/desc.xml`) in
-  the phone's browser. If it loads, the phone reaches the computer and only discovery (UDP 1900) is
-  blocked. If it doesn't, a firewall or the network is in the way.
+  the phone's browser. If it loads, HTTP is reachable; check that the sender supports DLNA,
+  has local network permission, and can reach SSDP (UDP 1900).
 
-**Windows.** Two settings block phones most often:
-
-1. The network is Public, and Windows hides the computer on public networks. Settings › Network &
-   internet › Wi-Fi (or Ethernet) › your network › Network profile type: **Private**.
-2. Windows Defender Firewall blocks `castable-receiver.exe`. Windows asks the first time it
-   starts: tick Private networks, Allow. If you chose Cancel, missed the prompt, or moved or updated
-   Castable, run `castable firewall` and choose Yes. By hand, the same in PowerShell **as
-   administrator** (use your folder in the second line):
-
-   ```powershell
-   Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule | Remove-NetFirewallRule
-   New-NetFirewallRule -DisplayName "Castable receiver" -Direction Inbound -Action Allow -Profile Private -Program "C:\path\to\castable-receiver.exe"
-   ```
-
-   The first line removes old rules for Castable (a Block rule wins over an Allow rule); the second
-   allows this copy. Another firewall or antivirus (Norton, McAfee, Kaspersky, ESET…) needs
-   Castable allowed in its own settings too.
+**Windows.** On a trusted LAN, check that the active Wi-Fi or Ethernet connection is set to
+**Private** under Settings › Network & internet. Do not change public or guest connections.
+If Windows Defender Firewall is blocking the receiver, `castable firewall` can allow UDP 1900
+and the configured TCP port for this executable from the directly connected subnet. If a
+separate firewall or existing Block rule still denies traffic, ask its administrator to review it.
+Test using a DLNA sender afterward.
 
 **macOS.**
 
 1. Firewall (System Settings › Network › Firewall): when asked whether `castable-receiver` may
-   accept incoming connections, choose Allow, or run `castable firewall`. By hand:
+   accept incoming connections, choose Allow. Use `castable firewall` only if the firewall still
+   blocks the receiver. By hand:
    `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "$(which castable-receiver)"`, then
    the same with `--unblockapp` (outside your `PATH`, give the file's full path instead). "Block all incoming connections" (Firewall › Options) must be off.
 2. Local Network (macOS 15 and later): when asked whether your terminal app (Terminal, iTerm,
    VS Code…) may find devices on your local network, choose Allow. To change it later: System
    Settings › Privacy & Security › Local Network, then quit and reopen the terminal app.
 
-**Linux.** Allow UDP 1900 and the receiver's port if a firewall is on. `castable firewall` does it
-for ufw and firewalld; by hand:
-
-```sh
-sudo ufw allow 1900/udp && sudo ufw allow 49494/tcp                                   # ufw (Ubuntu, Mint, Debian)
-sudo firewall-cmd --permanent --add-service=ssdp --add-port=49494/tcp && sudo firewall-cmd --reload   # firewalld (Fedora, RHEL)
-```
+**Linux.** If the firewall is blocking discovery or playback, allow only UDP 1900 and the actual
+TCP port from the trusted LAN's interface or subnet. Configure this explicitly if the machine
+uses a public or mixed network. `castable firewall` creates port rules; UFW's default scope is
+all interfaces and firewalld uses the selected zone. Review those scopes before confirming.
 
 Port rules need a fixed port: keep 49494 (or your own) in `castable setup`, not "a free one each
 time". Inside WSL 2 on Windows, phones can't reach Linux: run the Windows build instead.
 
-Castable listens on every network the computer has (Wi-Fi, Ethernet, VPN and virtual adapters such
-as Hyper-V, WSL or Docker), so a virtual adapter doesn't hide it from the Wi-Fi.
+HTTP listens on all IPv4 interfaces by default. SSDP advertises on usable IPv4 interfaces,
+which may include virtual adapters. Limit access with the bind address and firewall.
 
 ## Undo, reset, uninstall
 
 Each command that changes your computer has a reverse, `-D`, and the bigger clean-ups are made of
-them. Each one lists what it will do and asks first (`--yes` skips the question):
+them. Each one lists what it will do and asks first (`--yes` does not skip firewall confirmation):
 
 | Command | Does | Reverse |
 | --- | --- | --- |
-| `castable firewall` | allows Castable through the firewall | `castable firewall -D` removes those rules (Windows: every rule for `castable-receiver.exe`, one permission prompt; macOS: the firewall entry; Linux: the ufw / firewalld rules for UDP 1900 and the port, so another app that needs UDP 1900 has to allow it again) |
+| `castable firewall` | previews rules and asks before allowing Castable through the firewall | `castable firewall -D` previews and removes Castable's named Windows rules, the macOS application entry, or the recorded Linux rules. `-D --legacy` separately previews older rule cleanup. |
 | `castable players install NAME` | installs a player with brew or winget and switches to it; setup's `i` does the same | `castable players -D [NAME]` uninstalls players Castable installed (all, or NAME), and switches away from one in use |
 | `castable reset` | `players -D`, then deletes Castable's folder (`~/.config/castable`, or `%APPDATA%\castable`: settings, your `players.toml`, logs, reports) and leftover player sockets in the temp folder | run `castable` to set up again |
 | `castable uninstall` | `firewall -D`, `reset`, then `castable` and `castable-receiver` and the unpacked release folder (on Windows a moment after the command ends; in `/usr/local/bin` it asks for your password) | download it again |
