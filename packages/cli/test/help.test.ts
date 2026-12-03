@@ -40,7 +40,11 @@ test("a port that changes every run is called out", () => {
 test("help lists every command, and every OS has a status-screen hint", () => {
   const text = helpText({ os: "linux", receiver: null, port: undefined });
   for (const c of ["setup", "start", "players", "firewall", "reset", "uninstall", "report", "help", "version"]) assert.ok(text.includes(`castable ${c}`), c);
-  for (const os of ["win32", "darwin", "linux"] as Os[]) assert.match(notFoundHint(os), /castable help/);
+  for (const os of ["win32", "darwin", "linux"] as Os[]) {
+    assert.match(networkHelp({ os, receiver: null, port: undefined }), /Only run `castable firewall` if the receiver's firewall is blocking DLNA/);
+    assert.match(notFoundHint(os), /castable help/);
+    assert.doesNotMatch(notFoundHint(os), /castable firewall/);
+  }
 });
 
 test("Windows: a Public network and an enabled Block rule become warnings", () => {

@@ -39,9 +39,9 @@ your PC", choose More info › Run anyway: the builds aren't signed yet.
 **The first start asks for network access. Allow it, or phones won't find the computer:** on
 Windows, tick "Private networks" and choose Allow (and make sure your Wi-Fi is set to Private); on
 macOS, choose Allow for incoming connections and, if asked, let your terminal app find devices on
-the local network. Linux asks nothing, but a firewall (ufw, firewalld) blocks phones until you
-allow them. Missed it? Run `castable firewall`. Details are in
-[Phones can't find it](#phones-cant-find-it).
+the local network. Linux asks nothing. **Only run `castable firewall` if the receiver’s firewall
+is blocking DLNA on a trusted LAN.** Skip it if casting already works. See
+[Phones can't find it](#phones-cant-find-it) to narrow down the cause first.
 
 If it doesn't start:
 
@@ -92,7 +92,7 @@ castable setup                 # the quick wizard: name, player (install and swi
 castable players               # the players here, the one in use, the ones Castable installed
 castable players install mpv   # install a player (brew or winget) and switch to it
 castable players use vlc       # switch to an installed player
-castable firewall              # let phones through this computer's firewall (asks for permission)
+castable firewall              # optional: preview firewall changes if DLNA is blocked
 castable reset                 # start over: settings, logs, temp files, players Castable installed
 castable uninstall             # everything, including the firewall rules and the programs
 castable report                # write a report to attach to an issue
@@ -131,7 +131,8 @@ Disabling discovery alone does not restrict HTTP. Media URL checks are not a fet
 
 A phone finds the receiver by asking the network "who's there?" (SSDP, UDP port 1900), then plays
 through the receiver's TCP port (49494 unless you chose another). Both must reach the computer.
-`castable firewall` is a separate, privileged command. On Windows it adds only Castable's DLNA
+`castable firewall` is a separate, privileged command, not a setup step. Use it only if the
+receiver's firewall is blocking DLNA on a trusted LAN. On Windows it adds only Castable's DLNA
 port rules for the local subnet on Private networks. It does not change network profiles or
 remove rules made by an administrator or an older release. On managed networks, ask the
 administrator before changing a firewall rule. `castable help` shows the steps for your OS.
@@ -156,24 +157,26 @@ and zones manually: there is no way to tell which app created those legacy rules
 
 **Windows.** On a trusted LAN, check that the active Wi-Fi or Ethernet connection is set to
 **Private** under Settings › Network & internet. Do not change public or guest connections.
-Run `castable firewall` to allow UDP 1900 and the configured TCP port for this executable from
-the directly connected subnet. If a separate firewall or existing Block rule still denies the
-traffic, have its administrator review the rule. Test using a DLNA sender afterward.
+If Windows Defender Firewall is blocking the receiver, `castable firewall` can allow UDP 1900
+and the configured TCP port for this executable from the directly connected subnet. If a
+separate firewall or existing Block rule still denies traffic, ask its administrator to review it.
+Test using a DLNA sender afterward.
 
 **macOS.**
 
 1. Firewall (System Settings › Network › Firewall): when asked whether `castable-receiver` may
-   accept incoming connections, choose Allow, or run `castable firewall`. By hand:
+   accept incoming connections, choose Allow. Use `castable firewall` only if the firewall still
+   blocks the receiver. By hand:
    `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "$(which castable-receiver)"`, then
    the same with `--unblockapp` (outside your `PATH`, give the file's full path instead). "Block all incoming connections" (Firewall › Options) must be off.
 2. Local Network (macOS 15 and later): when asked whether your terminal app (Terminal, iTerm,
    VS Code…) may find devices on your local network, choose Allow. To change it later: System
    Settings › Privacy & Security › Local Network, then quit and reopen the terminal app.
 
-**Linux.** If the firewall is enabled, allow only UDP 1900 and the actual TCP port from the trusted
-LAN's interface or subnet. Configure this explicitly if the machine uses a public or mixed network.
-`castable firewall` is a separate, privileged command that creates port rules; UFW's default scope
-is all interfaces and firewalld uses the selected zone. Review those scopes before running it.
+**Linux.** If the firewall is blocking discovery or playback, allow only UDP 1900 and the actual
+TCP port from the trusted LAN's interface or subnet. Configure this explicitly if the machine
+uses a public or mixed network. `castable firewall` creates port rules; UFW's default scope is
+all interfaces and firewalld uses the selected zone. Review those scopes before confirming.
 
 Port rules need a fixed port: keep 49494 (or your own) in `castable setup`, not "a free one each
 time". Inside WSL 2 on Windows, phones can't reach Linux: run the Windows build instead.

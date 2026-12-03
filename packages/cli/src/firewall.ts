@@ -200,7 +200,7 @@ function linux(f: FirewallFacts): Plan {
     return {
       steps: [],
       notes: installed.length
-        ? [`${offText}, so no rules were added. Turn on the firewall you use, then run \`castable firewall\` again.`]
+        ? [`${offText}, so no rules were added. If a different firewall is blocking Castable, check its settings.`]
         : [`No ufw or firewalld here. If another firewall is on, allow UDP 1900 and TCP ${port} in it; with none, there's nothing to allow.`],
     };
   }

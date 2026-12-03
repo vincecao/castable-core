@@ -40,7 +40,7 @@ export const COMMANDS = [
   {
     name: "firewall",
     args: "",
-    summary: "let phones through this computer's firewall (asks for permission)",
+    summary: "preview firewall changes only if the firewall is blocking Castable",
     undo: "remove those firewall rules again; add --legacy to inspect rules from older installs",
     key: "f",
     from: "terminal",

@@ -54,9 +54,9 @@ function windows(f: HelpFacts): string {
   1. The network is "Public". Only on a network you trust, change that specific Wi-Fi or Ethernet
      connection in Settings › Network & internet › your network › Network profile type: Private.
 
-  2. Windows Defender Firewall blocks castable-receiver. The first time it starts, Windows asks:
-     tick "Private networks" and choose Allow. If you chose Cancel, the prompt didn't show, or you
-     moved or updated Castable (a new folder is a new program to Windows), run
+  2. If Windows Defender Firewall is blocking castable-receiver, check its app permissions.
+     At the first-run prompt, tick "Private networks" and choose Allow. If it's still blocked
+     (for example, after moving the executable to a new folder), you can run:
 
        castable firewall
 
@@ -75,8 +75,8 @@ function macos(f: HelpFacts): string {
   return `On macOS:
 
   1. Firewall (System Settings › Network › Firewall). If it's on and macOS asks whether
-     castable-receiver may accept incoming connections, choose Allow. Or run \`castable firewall\`
-     (it asks for your password), which runs:
+     castable-receiver may accept incoming connections, choose Allow. If the firewall is still
+     blocking it, \`castable firewall\` asks for your password and runs:
 
 ${commands({ os: "darwin", receiver: program, port: f.port }, () => false, "       ")}
 
@@ -89,9 +89,10 @@ ${commands({ os: "darwin", receiver: program, port: f.port }, () => false, "    
 
 function linux(f: HelpFacts): string {
   const port = f.port === 0 ? 49494 : (f.port ?? 49494);
-  return `On Linux, allow UDP 1900 and TCP ${port} only from the trusted LAN interface or subnet.
-\`castable firewall\` can add port rules for ufw (all interfaces) or firewalld (the selected zone).
-On a machine attached to an untrusted network, scope the rules manually instead. Default commands:
+  return `On Linux, if the firewall is blocking Castable, allow UDP 1900 and TCP ${port}
+only from the trusted LAN interface or subnet. \`castable firewall\` can add port rules for ufw
+(all interfaces) or firewalld (the selected zone). On a machine attached to an untrusted network,
+scope the rules manually instead. Default commands:
 
   ufw (Ubuntu, Mint, Debian):
 ${commands({ os: "linux", receiver: "", port: f.port }, (p) => p === "ufw", "    ")}
@@ -109,6 +110,9 @@ export function networkHelp(f: HelpFacts): string {
 
 Phones need to reach it on UDP 1900 (finding it) and ${portText(f.port)} (playing).
 
+Only run \`castable firewall\` if the receiver's firewall is blocking DLNA on a trusted LAN.
+Skip it if casting already works. Review the printed commands and scope before confirming.
+
 ${os}
 
 On every computer:
@@ -120,10 +124,10 @@ On every computer:
     turn it off in the router's settings, or try another network.
   - A VPN on the computer can route discovery away from the Wi-Fi: turn it off and try again.
 
-To tell which part is blocked, open the address \`castable start\` shows (http://…/desc.xml) in the
-phone's browser. If it loads, the phone reaches this computer and only finding it (UDP 1900) is
-blocked: add the receiver by its address in the cast app if it has that option. If it doesn't load,
-a firewall or the network is in the way.
+From the phone's browser, open the address \`castable start\` shows (http://…/desc.xml).
+If it loads, HTTP is reachable. Check the sender's DLNA support, its local-network permission,
+and SSDP multicast; try manual entry if the sender supports it. If it doesn't load, check the
+address, network isolation, and the receiver's local-network permission and firewall.
 
 Still stuck? \`castable report\` writes a report to attach to an issue:
 https://github.com/vincecao/castable-core/issues/new`;
@@ -136,11 +140,11 @@ export function helpText(f: HelpFacts): string {
 /** One line for the live status screen, pointing at the full help. */
 export function notFoundHint(os: Os): string {
   const first = {
-    win32: "set this Wi-Fi to Private",
-    darwin: "your terminal allowed under Local Network",
-    linux: "UDP 1900 and the port above open",
+    win32: "check that this trusted network is Private",
+    darwin: "check your terminal's Local Network permission",
+    linux: "check multicast and the port above",
   }[os];
-  return `Not on your phone? Same Wi-Fi, ${first}, then \`castable firewall\`. More: \`castable help\``;
+  return `Not on your phone? Check the same trusted LAN, then ${first}. More: \`castable help\``;
 }
 
 /** The Public networks among those lines (`profile <alias>=Public`). */
