@@ -43,7 +43,14 @@ fn local(name: &[u8]) -> String {
     }
 }
 
-/// Parses a document and returns its root element.
+/// The deepest nesting a document may have. SOAP and DIDL-Lite need under 10
+/// levels; the tree is walked and dropped recursively, so an unbounded depth
+/// (a request of nothing but `<a><a><a>…`) would overflow the stack and abort
+/// the whole receiver.
+pub const MAX_DEPTH: usize = 64;
+
+/// Parses a document and returns its root element. `None` when it isn't
+/// well formed or nests deeper than [`MAX_DEPTH`].
 pub fn parse(xml: &str) -> Option<Element> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -62,7 +69,12 @@ pub fn parse(xml: &str) -> Option<Element> {
     };
     loop {
         match reader.read_event().ok()? {
-            Event::Start(e) => stack.push(open(&e)),
+            Event::Start(e) => {
+                if stack.len() >= MAX_DEPTH {
+                    return None;
+                }
+                stack.push(open(&e));
+            }
             Event::Empty(e) => {
                 let el = open(&e);
                 match stack.last_mut() {
@@ -121,5 +133,21 @@ mod tests {
         assert_eq!(play.name, "Play");
         assert_eq!(play.child_text("Speed"), Some("1"));
         assert_eq!(play.child_text("A"), Some("a & b"));
+    }
+
+    #[test]
+    fn refuses_deep_nesting_without_overflowing() {
+        let deep = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert!(parse(&deep(MAX_DEPTH)).is_some());
+        assert_eq!(parse(&deep(MAX_DEPTH + 1)), None);
+        // Far past the cap, on a small stack: refused, not a crash.
+        let body = deep(100_000);
+        let refused = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || parse(&body).is_none())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(refused);
     }
 }

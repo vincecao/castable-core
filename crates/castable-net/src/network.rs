@@ -1,7 +1,7 @@
 use crate::{http, ssdp, Discovery, DiscoveryStatus};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -187,6 +187,14 @@ impl Network {
     }
 }
 
+/// Open connections served at once. A phone keeps one or two; past this a new
+/// one is closed straight away, so a host that opens connections and never
+/// finishes them can't use up the process's file descriptors.
+const MAX_CONNECTIONS: usize = 64;
+/// How long a client may take to send a request's headers, so an idle or
+/// trickling connection (slowloris) gives its slot back.
+const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn serve(bound: BoundHttp, ctx: Arc<http::Ctx>, mut stop: watch::Receiver<bool>) -> BoundHttp {
     let mut connections = JoinSet::new();
     loop {
@@ -196,10 +204,19 @@ async fn serve(bound: BoundHttp, ctx: Arc<http::Ctx>, mut stop: watch::Receiver<
             _ = connections.join_next(), if !connections.is_empty() => {},
             accepted = bound.listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
+                if connections.len() >= MAX_CONNECTIONS {
+                    tracing::debug!(peer = %peer.ip(), "http: too many open connections; closing a new one");
+                    drop(stream);
+                    continue;
+                }
                 let ctx = ctx.clone();
                 connections.spawn(async move {
                     let svc = service_fn(move |req| http::handle(req, ctx.clone(), peer));
-                    if let Err(e) = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await {
+                    let conn = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_TIMEOUT)
+                        .serve_connection(TokioIo::new(stream), svc);
+                    if let Err(e) = conn.await {
                         tracing::debug!(error = %e, "connection ended");
                     }
                 });

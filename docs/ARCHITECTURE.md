@@ -253,6 +253,18 @@ messages over channels; it applies them in order, so there are no locks and no r
   phone doesn't delay the others, and three failures in a row (or a full queue) drop it. The
   initial event waits 200 ms, so it arrives after the SUBSCRIBE reply that carries its SID. A
   queue's worker lives as long as its subscription: unsubscribing, dropping or expiry ends it.
+- Control, SUBSCRIBE and UNSUBSCRIBE from a web page are refused (403): a request carrying an
+  `Origin` header other than a browser extension's (`chrome-extension://`, `moz-extension://`,
+  `safari-web-extension://`). Cast apps send none; browsers add one to every POST, cross-site or
+  after DNS rebinding, so without this any page a person on the LAN opens could drive the receiver.
+- SOAP and DIDL-Lite nest at most 64 levels (`xml::MAX_DEPTH`); deeper is refused like any
+  malformed request, since the tree is walked and dropped recursively.
+- `web_url` checks the host as a browser reads it (WHATWG, via the `url` crate: `\` as `/`,
+  `%XX` and full-width characters decoded) and as FFmpeg splits it (last `@` before the first
+  `/`), and refuses whitespace, control characters and `\` anywhere in the URL.
+- HTTP serves at most 64 connections at once, and a client has 10 s to send a request's headers.
+  SSDP answers M-SEARCH only from private, shared (100.64/10), link-local or loopback addresses,
+  at most 32 at a time, so it can't be used as a reflector or flooded into queueing tasks.
 
 **The `Player` seam** (`player.rs`) is how anything plays video:
 
