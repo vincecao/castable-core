@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { firewallActive, firewallRuleExists, firewalldZone, forgetFirewallRules, readFirewallRules, recordFirewallRules } from "../src/system.ts";
+import { firewallActive, firewallRuleExists, firewalldZone, forgetFirewallRules, prepareFirewallRule, readFirewallRules } from "../src/system.ts";
 import { parseRuleKey } from "../src/firewall.ts";
 import { publicLeftMessage } from "../src/commands/firewall.ts";
 
@@ -32,10 +32,12 @@ test("firewall records accumulate per rule across runs and clear on successful c
     const old = { backend: "firewalld", port: 50000, zone: "home-net" } as const;
     const current = { backend: "ufw", port: 51000 } as const;
     assert.equal(readFirewallRules(receiver), undefined);
-    recordFirewallRules(receiver, []);
-    assert.deepEqual(readFirewallRules(receiver), []);
-    recordFirewallRules(receiver, [old]);
-    recordFirewallRules(receiver, [old, current]);
+    const interrupted = prepareFirewallRule(receiver, old);
+    assert.deepEqual(readFirewallRules(receiver), [], "pending attempts are never owned");
+    interrupted(false);
+    assert.deepEqual(readFirewallRules(receiver), [], "failed attempts cannot claim future matching rules");
+    prepareFirewallRule(receiver, old)(true);
+    prepareFirewallRule(receiver, current)(true);
     assert.deepEqual(readFirewallRules(receiver), [old, current]);
     assert.deepEqual(forgetFirewallRules(receiver, [old]), []);
     assert.deepEqual(readFirewallRules(receiver), [current]);
@@ -73,6 +75,7 @@ case "$*" in
   "env LC_ALL=C firewall-cmd --get-default-zone") printf "home-net\\n" ;;
   "env LC_ALL=C firewall-cmd --permanent --zone=home-net --query-service=ssdp") printf "yes\\n" ;;
   "env LC_ALL=C firewall-cmd --permanent --zone=home-net --query-port=50000/tcp") printf "no\\n"; exit 1 ;;
+  "env LC_ALL=C firewall-cmd --zone=home-net --query-port=50000/tcp") printf "yes\\n" ;;
   "env LC_ALL=C firewall-offline-cmd --zone=home-net --query-service=ssdp") printf "yes\\n" ;;
   "env LC_ALL=C firewall-offline-cmd --zone=home-net --query-port=50000/tcp") printf "no\\n"; exit 1 ;;
   *) exit 2 ;;
@@ -85,8 +88,9 @@ esac
     assert.equal(zone, "home-net");
     assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 0 }), true);
     assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 50000 }), false);
-    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 0 }, true), true);
-    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 50000 }, true), false);
+    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 50000 }, "runtime"), true);
+    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 0 }, "offline"), true);
+    assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 50000 }, "offline"), false);
     assert.throws(() => firewallRuleExists({ backend: "firewalld", zone: "other", port: 0 }), /Could not inspect/);
   } finally {
     if (original === undefined) delete process.env.PATH;

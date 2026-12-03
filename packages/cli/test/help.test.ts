@@ -11,7 +11,7 @@ test("each OS gets its own firewall steps, with the receiver's real path", () =>
   assert.match(win, /TCP 49494/);
 
   const mac = networkHelp({ os: "darwin", receiver: "/Users/ann/My Apps/castable-receiver", port: 49494 });
-  assert.match(mac, /sudo \/usr\/libexec\/ApplicationFirewall\/socketfilterfw --add "\/Users\/ann\/My Apps\/castable-receiver"/);
+  assert.match(mac, /sudo \/usr\/libexec\/ApplicationFirewall\/socketfilterfw --add '\/Users\/ann\/My Apps\/castable-receiver'/);
   assert.match(mac, /--unblockapp/);
   assert.match(mac, /Local Network/);
 
@@ -25,6 +25,12 @@ test("help shows exactly what `castable firewall` runs, so the two can't drift",
   for (const line of windowsAdminLines("C:\\$Apps\\castable-receiver.exe", undefined)) assert.ok(win.includes(line), line);
   assert.ok(!win.includes('"C:\\$Apps'), "a $ in the path is never inside PowerShell double quotes");
   assert.equal(shellLine({ say: "", program: "sudo", args: ["ufw", "allow", "1900/udp"] }), "sudo ufw allow 1900/udp");
+});
+
+test("preview preserves a path with spaces, quotes, or punctuation as one shell argument", () => {
+  const path = "/opt/Ann's Apps/TV (Castable); release";
+  assert.equal(shellLine({ say: "", program: "sudo", args: ["tool", path] }),
+    "sudo tool '/opt/Ann'\\''s Apps/TV (Castable); release'");
 });
 
 test("a port that changes every run is called out", () => {

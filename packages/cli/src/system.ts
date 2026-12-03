@@ -3,11 +3,12 @@
 // The receiver is the source of truth for anything OS-specific.
 
 import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, delimiter, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { FIREWALL_RULES_DIR, firewalldRuleArg, parseRuleKey, ruleKey, ufwPort, validFirewallZone, WIN_RULES, type LinuxFirewallRule } from "./firewall.ts";
+import { FIREWALL_RULES_DIR, firewalldCommand, firewalldRuleArg, parseRuleKey, ruleKey, ufwPort, validFirewallZone, WIN_RULES, windowsLegacyQuery, type FirewalldStore, type LinuxFirewallRule } from "./firewall.ts";
 import type { Paths } from "./cleanup.ts";
 import { LEDGER_FILE, parseLedger, withInstalled, without, type Installed } from "./players.ts";
 import { patchToml, RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
@@ -191,7 +192,7 @@ export function firewalldZone(offline = false): string {
   return result.output;
 }
 
-export function firewallRuleExists(rule: LinuxFirewallRule, offline = false): boolean {
+export function firewallRuleExists(rule: LinuxFirewallRule, store: FirewalldStore = "permanent"): boolean {
   if (rule.backend === "ufw") {
     const result = queryFirewall(["ufw", "show", "added"]);
     if (result.status !== 0) throw new Error("Could not inspect existing UFW rules.");
@@ -204,8 +205,7 @@ export function firewallRuleExists(rule: LinuxFirewallRule, offline = false): bo
     });
   }
   const query = firewalldRuleArg("query", rule.port);
-  const command = offline ? ["firewall-offline-cmd"] : ["firewall-cmd", "--permanent"];
-  const result = queryFirewall([...command, `--zone=${rule.zone}`, query]);
+  const result = queryFirewall([...firewalldCommand(store), `--zone=${rule.zone}`, query]);
   if (result.status === 0 && result.output === "yes") return true;
   if (result.status === 1 && result.output === "no") return false;
   throw new Error("Could not inspect the existing firewalld rule.");
@@ -436,6 +436,20 @@ export function windowsNetworkLines(): string[] {
   }
 }
 
+export function windowsLegacyFirewallRules(receiver: string): { Name: string; DisplayName: string }[] {
+  const script = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
+    windowsLegacyQuery(receiver);
+  const text = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8", timeout: 20_000, windowsHide: true,
+  });
+  const rules: unknown = JSON.parse(text);
+  if (!Array.isArray(rules) || !rules.every((rule): rule is { Name: string; DisplayName: string } =>
+    typeof rule?.Name === "string" && typeof rule?.DisplayName === "string")) {
+    throw new Error("Could not read the matching Windows firewall rules.");
+  }
+  return rules;
+}
+
 /** The saved port, if the receiver can say where settings are. */
 export function savedPort(bin: string | null): number | undefined {
   try {
@@ -573,16 +587,17 @@ export function readFirewallRules(bin: string): LinuxFirewallRule[] | undefined 
   }
 }
 
-export function recordFirewallRules(bin: string, rules: readonly LinuxFirewallRule[]): void {
+/** Prepare the ledger write before changing the firewall, but claim only confirmed additions. */
+export function prepareFirewallRule(bin: string, rule: LinuxFirewallRule): (applied: boolean) => void {
   const dir = firewallRulesDir(bin);
   mkdirSync(dir, { recursive: true });
-  for (const rule of rules) {
-    try {
-      writeFileSync(join(dir, ruleKey(rule)), "", { flag: "wx" });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-  }
+  const key = ruleKey(rule);
+  const pending = join(dir, `.${key}.${randomUUID()}.pending`);
+  writeFileSync(pending, "", { flag: "wx" });
+  return (applied) => {
+    if (applied) renameSync(pending, join(dir, key));
+    else unlinkSync(pending);
+  };
 }
 
 export function forgetFirewallRules(bin: string, rules: readonly LinuxFirewallRule[]): string[] {

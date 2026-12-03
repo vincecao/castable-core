@@ -276,12 +276,13 @@ async fn answers_m_search() {
 }
 
 #[tokio::test]
-async fn restart_rebinds_http_and_ssdp_without_replacing_the_receiver() {
+async fn restart_keeps_the_http_port_and_rebinds_ssdp_without_replacing_the_receiver() {
     let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let ssdp = probe.local_addr().unwrap().port();
     drop(probe);
     let mut rx = castable_net::start(Config { ssdp_port: Some(ssdp), ..local_config() }).await.unwrap();
     let id = rx.handle.device().udn;
+    assert_eq!(http(rx.http_addr, "GET", "/desc.xml", &[], "").await.status, 200);
     let mut existing = TcpStream::connect(rx.http_addr).await.unwrap();
     existing.write_all(b"GET /desc.xml HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
     let mut block = [0; 2048];
@@ -289,6 +290,7 @@ async fn restart_rebinds_http_and_ssdp_without_replacing_the_receiver() {
     assert_eq!(&block[..15], b"HTTP/1.1 200 OK");
 
     let bound = rx.handle.restart_network(None).await.unwrap();
+    assert_eq!(bound, rx.http_addr, "restarting service must not invalidate a firewall exception");
     let mut remaining = Vec::new();
     tokio::time::timeout(Duration::from_secs(2), existing.read_to_end(&mut remaining)).await.unwrap().unwrap();
     let description = http(bound, "GET", "/desc.xml", &[], "").await;
@@ -328,8 +330,10 @@ async fn an_explicit_port_change_preserves_the_listener_on_conflict() {
     assert_eq!(rx.discovery.borrow().http_port, Some(requested.port()));
     assert!(TcpStream::connect(rx.http_addr).await.is_err(), "the old listening port must close");
     let rebound = rx.handle.restart_network(None).await.unwrap();
+    assert_eq!(rebound, requested, "the selected port survives a receiver restart");
     assert_eq!(rx.discovery.borrow().http_port, Some(rebound.port()));
     assert_eq!(http(rebound, "GET", "/desc.xml", &[], "").await.status, 200);
+    assert_eq!(rx.handle.restart_network(port).await.unwrap(), requested);
     rx.handle.shutdown().await;
 }
 

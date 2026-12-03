@@ -219,10 +219,12 @@ listener serves that address. What senders need open: UDP 1900 and the receiver'
 bind and multicast failures. `Handle::refresh_discovery` rejoins and announces after resume or a
 permission change without restarting HTTP or playback. Listening means the OS accepted an
 announcement on a joined interface; it does not prove another device received it or reached HTTP.
-`Handle::restart_network(None)` closes and rebinds HTTP and SSDP, keeping the device and playback
-session. It tries the current TCP port first and publishes the actual port through the same watch.
-An explicit different TCP port is bound before either live listener is stopped, so a conflict
-leaves the existing receiver running. The SSDP port is independent of the advertised HTTP port.
+`Handle::restart_network(None)` closes HTTP connections and rebinds SSDP, keeping the device and
+playback session. It restarts HTTP serving on the existing socket so platform TCP cleanup cannot
+change the port or invalidate an existing firewall rule. If the socket was lost, it tries the
+previous port and publishes the actual replacement port through the watch. An explicit different
+TCP port is bound before either service is stopped, so a conflict leaves the receiver running.
+The SSDP port is independent of the advertised HTTP port.
 The bind keeps the original address and IPv6 scope; SSDP only advertises address families the
 socket actually serves. HTTP port ownership is exclusive, unlike SSDP's shared UDP port.
 Start, refresh, restart and shutdown do not run the CLI firewall planner or perform NAT mapping.
@@ -397,12 +399,12 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
   executable's SSDP and configured TCP port, limited to `LocalSubnet` on Private networks. It
   does not change profiles or override existing policy. macOS uses `sudo socketfilterfw
   --add/--unblockapp`; Linux uses `sudo ufw allow` or `firewall-cmd --add-service=ssdp --add-port`.
-  All changes and removals are previewed before a separate confirmation. On Linux, the CLI
-  records absent rules before applying them and does not claim existing rules. Cleanup uses
-  the recorded backend, zone and ports, treats already absent rules as cleaned and retains
-  the record after failure. It does not guess at legacy ownership. Reset preserves the record
-  and a linked config folder that holds it. Uninstall stops before deleting files if firewall
-  cleanup fails. Windows and macOS cleanup does not alter network privacy permissions.
+  All changes and removals are previewed before a separate confirmation. On Linux, a rule
+  is recorded as owned only after a successful add. Cleanup uses the recorded backend, zone
+  and ports, checks runtime and permanent firewalld rules independently, and retains the
+  record after failure. Reset preserves the record and a linked config folder that holds it.
+  Uninstall stops before deleting files if firewall cleanup fails. Windows and macOS
+  cleanup does not alter network privacy permissions.
   `firewall -D --legacy` is a separate, opt-in preview for unrecorded rules matching the exact
   Windows executable or the current Linux ports and default zone. Uninstall never assumes
   legacy ownership.

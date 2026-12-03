@@ -183,10 +183,11 @@ impl Handle {
         self.refresh.send_replace(());
     }
 
-    /// Restart HTTP and SSDP without replacing the playback session or device ID.
-    /// `None` tries the current HTTP port and may fall back to an available port.
-    /// An explicit different port must be available before the old listeners are stopped.
-    /// Returns the new HTTP address; use `Receiver::discovery` for SSDP readiness.
+    /// Restart the HTTP serving task and SSDP without replacing the playback session or device ID.
+    /// `None` retains the HTTP port while the socket is healthy. If the socket was lost,
+    /// it tries the previous port first, then a free one if that port is occupied.
+    /// A different explicit port is bound before either service is stopped.
+    /// Returns the HTTP address; use `Receiver::discovery` for SSDP readiness.
     pub async fn restart_network(&self, port: Option<NonZeroU16>) -> io::Result<SocketAddr> {
         let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "receiver network is stopped");
         let (reply, result) = oneshot::channel();

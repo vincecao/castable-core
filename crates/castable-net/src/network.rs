@@ -95,26 +95,28 @@ fn exclusive_address(socket: &Socket) -> io::Result<()> {
 
 struct Listeners {
     stop: watch::Sender<bool>,
-    http: JoinHandle<()>,
+    http: JoinHandle<BoundHttp>,
     ssdp: JoinHandle<()>,
 }
 
 impl Listeners {
-    async fn stop(self) {
+    async fn stop(self) -> Option<BoundHttp> {
         self.stop.send_replace(true);
-        let _ = tokio::join!(self.http, self.ssdp);
+        let (http, _) = tokio::join!(self.http, self.ssdp);
+        http.ok()
     }
 }
 
 impl Network {
     fn listen(&mut self, bound: BoundHttp) -> Listeners {
         let (stop, stopped) = watch::channel(false);
-        let http = tokio::spawn(serve(bound.listener, self.ctx.clone(), stopped.clone()));
+        let endpoint = ssdp::HttpEndpoint { port: bound.addr.port(), ipv4: bound.ipv4 };
+        let http = tokio::spawn(serve(bound, self.ctx.clone(), stopped.clone()));
         // Events before the new socket exists are covered by its initial announcement.
         self.refresh.borrow_and_update();
         let ssdp = tokio::spawn(ssdp::run(
             self.ctx.device.clone(),
-            ssdp::HttpEndpoint { port: bound.addr.port(), ipv4: bound.ipv4 },
+            endpoint,
             self.ssdp_port,
             stopped,
             self.refresh.clone(),
@@ -149,15 +151,19 @@ impl Network {
             } else {
                 None
             };
-            if let Some(listeners) = running.take() {
-                listeners.stop().await;
-            }
+            let previous = match running.take() {
+                Some(listeners) => listeners.stop().await,
+                None => None,
+            };
             // The old SSDP task has ended, so it cannot overwrite this snapshot.
             Discovery::update(&self.discovery, DiscoveryStatus::Checking, None, Vec::new());
             if *self.shutdown.borrow() {
                 break;
             }
-            let result = match prebound {
+            // Keep ownership of a healthy TCP socket when restarting on the same
+            // port. On BSD and Windows, recently closed connections can prevent
+            // an exclusive listener from immediately rebinding that address.
+            let result = match prebound.or(previous) {
                 Some(bound) => Ok(bound),
                 None => bind_http(requested, port.is_none()),
             };
@@ -175,20 +181,20 @@ impl Network {
             }
         }
         if let Some(listeners) = running {
-            listeners.stop().await;
+            drop(listeners.stop().await);
         }
         Discovery::update(&self.discovery, DiscoveryStatus::Disabled, None, Vec::new());
     }
 }
 
-async fn serve(listener: TcpListener, ctx: Arc<http::Ctx>, mut stop: watch::Receiver<bool>) {
+async fn serve(bound: BoundHttp, ctx: Arc<http::Ctx>, mut stop: watch::Receiver<bool>) -> BoundHttp {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             _ = stop.changed() => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
-            accepted = listener.accept() => {
+            accepted = bound.listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
                 let ctx = ctx.clone();
                 connections.spawn(async move {
@@ -200,6 +206,6 @@ async fn serve(listener: TcpListener, ctx: Arc<http::Ctx>, mut stop: watch::Rece
             }
         }
     }
-    drop(listener);
     connections.shutdown().await;
+    bound
 }

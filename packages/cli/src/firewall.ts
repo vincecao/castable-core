@@ -3,6 +3,8 @@
 // out for `castable uninstall`. Pure: it plans the commands; the CLI
 // (cli.tsx) runs them. The commands are the ones `castable help` shows.
 
+import { createHash } from "node:crypto";
+import { win32 } from "node:path";
 import type { Os } from "./help.ts";
 
 export interface FirewallFacts {
@@ -25,6 +27,17 @@ type FirewalldRule = { backend: "firewalld"; port: number; zone: string };
 
 /** Saved rules have a backend-specific identity. Port zero identifies SSDP. */
 export type LinuxFirewallRule = UfwRule | FirewalldRule;
+
+export type FirewalldStore = "permanent" | "runtime" | "offline";
+export type LinuxFirewallRemoval = UfwRule | (FirewalldRule & { readonly store: FirewalldStore });
+
+export function firewalldCommand(store: FirewalldStore): string[] {
+  switch (store) {
+    case "permanent": return ["firewall-cmd", "--permanent"];
+    case "runtime": return ["firewall-cmd"];
+    case "offline": return ["firewall-offline-cmd"];
+  }
+}
 
 /** A planned add has a backend and port. The CLI resolves the firewalld zone before execution. */
 type LinuxFirewallTarget = { backend: LinuxFirewallRule["backend"]; port: number };
@@ -64,9 +77,8 @@ export interface Step {
   args: string[];
   /** Unencoded elevated commands shown before consent. */
   preview?: readonly string[];
-  removes?: LinuxFirewallRule;
-  /** Persistent Linux rule this step adds. */
-  rule?: LinuxFirewallTarget;
+  linux?: { readonly kind: "add"; readonly target: LinuxFirewallTarget }
+    | { readonly kind: "remove"; readonly target: LinuxFirewallRemoval };
 }
 
 export interface Plan {
@@ -81,16 +93,30 @@ const psQuote = (s: string) => `'${s.replaceAll("'", "''")}'`;
 /** What `-EncodedCommand` takes: the script in UTF-16LE, base64. */
 export const encodePs = (script: string) => Buffer.from(script, "utf16le").toString("base64");
 
-/** A step as someone would type it in a shell (for `castable help`). */
+/** Quote each argument for POSIX shells. Windows previews show PowerShell directly. */
 export const shellLine = (step: Step): string =>
-  [step.program, ...step.args].map((a) => (/[\s'"$`\\]/.test(a) ? `"${a.replace(/(["$`\\])/g, "\\$1")}"` : a)).join(" ");
+  [step.program, ...step.args].map((arg) => /^[\w%+,./:@=-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
 
 /** Exit codes of the Windows step. */
 export const WIN_DECLINED = 2;
 
 /** Every Windows Firewall rule for castable-receiver.exe, any copy (help.ts / system.ts read them too). */
 export const WIN_RULES = "Get-NetFirewallApplicationFilter | Where-Object Program -like '*castable-receiver.exe' | Get-NetFirewallRule";
-const REMOVE_WIN_RULES = "Get-NetFirewallRule -PolicyStore PersistentStore -Name 'Castable.DLNA.SSDP','Castable.DLNA.HTTP' -ErrorAction SilentlyContinue | Remove-NetFirewallRule";
+type WindowsRules = { readonly path: string; readonly ssdp: string; readonly http: string };
+
+function windowsRules(receiver: string): WindowsRules {
+  const path = win32.resolve(receiver);
+  const suffix = createHash("sha256").update(path.toLowerCase()).digest("hex").slice(0, 24);
+  return {
+    path,
+    ssdp: `'Castable.DLNA.SSDP.${suffix}'`,
+    http: `'Castable.DLNA.HTTP.${suffix}'`,
+  };
+}
+
+function removeWindowsRules({ ssdp, http }: WindowsRules): string {
+  return `Get-NetFirewallRule -PolicyStore PersistentStore -Name ${ssdp},${http} -ErrorAction SilentlyContinue | Remove-NetFirewallRule`;
+}
 
 /** Runs `body` as administrator (one UAC prompt); exit 0 done, 1 failed, WIN_DECLINED when the prompt is declined. */
 function windowsElevated(say: string, body: string[]): Step {
@@ -106,12 +132,13 @@ function windowsElevated(say: string, body: string[]): Step {
 
 /** Only these media-listener rules belong to this command; leave admin policy alone. */
 export function windowsAdminLines(receiver: string, port: number | undefined): string[] {
-  const scope = `-Direction Inbound -Action Allow -Profile Private -RemoteAddress LocalSubnet -Program ${psQuote(receiver)}`;
+  const rules = windowsRules(receiver);
+  const scope = `-Direction Inbound -Action Allow -Profile Private -RemoteAddress LocalSubnet -Program ${psQuote(rules.path)}`;
   return [
-    REMOVE_WIN_RULES,
-    `New-NetFirewallRule -Name 'Castable.DLNA.SSDP' -DisplayName 'Castable DLNA discovery' -Protocol UDP -LocalPort 1900 ${scope} | Out-Null`,
+    removeWindowsRules(rules),
+    `New-NetFirewallRule -Name ${rules.ssdp} -DisplayName 'Castable DLNA discovery' -Protocol UDP -LocalPort 1900 ${scope} | Out-Null`,
     ...(port === 0 ? [] : [
-      `New-NetFirewallRule -Name 'Castable.DLNA.HTTP' -DisplayName 'Castable DLNA control' -Protocol TCP -LocalPort ${port ?? 49494} ${scope} | Out-Null`,
+      `New-NetFirewallRule -Name ${rules.http} -DisplayName 'Castable DLNA control' -Protocol TCP -LocalPort ${port ?? 49494} ${scope} | Out-Null`,
     ]),
   ];
 }
@@ -190,7 +217,7 @@ function linux(f: FirewallFacts): Plan {
     say: `Allowing ${port ? `TCP ${port}` : "UDP 1900"} in ${which}`,
     program: "sudo",
     args: which === "ufw" ? ["ufw", "allow", ufwPort(port)] : ["firewall-cmd", "--permanent", firewalldRuleArg("add", port)],
-    rule: { backend: which, port },
+    linux: { kind: "add", target: { backend: which, port } },
   }));
   if (which === "firewalld") steps.push(reloadFirewalld());
   return { steps, notes };
@@ -200,30 +227,37 @@ export function firewallPlan(f: FirewallFacts): Plan {
   return { win32: windows, darwin: macos, linux }[f.os](f);
 }
 
-/**
- * Takes out what `firewallPlan` put in. Linux rules are by port, so another
- * app that needs UDP 1900 (another DLNA app) loses it too: said in a note.
- */
-export function undoFirewallPlan(f: FirewallFacts & { recorded?: readonly LinuxFirewallRule[] }): Step[] {
+export type FirewallUndo =
+  | { readonly os: "win32" | "darwin"; readonly receiver: string }
+  | { readonly os: "linux"; readonly rules: readonly LinuxFirewallRule[]; readonly offline: boolean };
+
+export function undoFirewallPlan(f: FirewallUndo): Step[] {
   switch (f.os) {
     case "win32":
-      return [windowsElevated("Removing Castable's Windows Firewall rules (Windows asks for permission)", [REMOVE_WIN_RULES])];
+      return [windowsElevated("Removing Castable's Windows Firewall rules (Windows asks for permission)", [removeWindowsRules(windowsRules(f.receiver))])];
     case "darwin":
       return [{ say: "Removing castable-receiver from the macOS firewall", program: "sudo", args: [SOCKETFILTERFW, "--remove", f.receiver] }];
-    case "linux": {
-      const ufw = f.recorded?.filter((rule) => rule.backend === "ufw") ?? [];
-      const firewalld = f.recorded?.filter((rule) => rule.backend === "firewalld") ?? [];
-      return [...ufwRemoval(ufw), ...firewalldRemoval(firewalld, firewalld.length > 0 && f.active?.("firewall-cmd") === false)];
-    }
+    case "linux":
+      return linuxRemovalTargets(f.rules, f.offline).map(linuxRemovalStep);
   }
 }
 
-/** Explicit legacy cleanup can affect rules the user or OS created; never run it during uninstall. */
-export function legacyWindowsFirewallPlan(receiver: string): Step {
-  const line = "Get-NetFirewallApplicationFilter -PolicyStore PersistentStore | " +
-    `Where-Object { [Environment]::ExpandEnvironmentVariables($_.Program) -eq ${psQuote(receiver)} } | ` +
-    "Get-NetFirewallRule | Where-Object { $_.Name -notin 'Castable.DLNA.SSDP','Castable.DLNA.HTTP' } | Remove-NetFirewallRule";
-  return windowsElevated("Removing older firewall rules for this exact executable", [line]);
+/** Scoped to this exact executable in the local policy store. */
+function windowsLegacyRules(receiver: string): string {
+  const { path, ssdp, http } = windowsRules(receiver);
+  return "Get-NetFirewallApplicationFilter -PolicyStore PersistentStore | " +
+    `Where-Object { [Environment]::ExpandEnvironmentVariables($_.Program) -eq ${psQuote(path)} } | ` +
+    `Get-NetFirewallRule | Where-Object { $_.Name -notin ${ssdp},${http} }`;
+}
+
+export function windowsLegacyQuery(receiver: string): string {
+  return `ConvertTo-Json -InputObject @(${windowsLegacyRules(receiver)} | Select-Object Name,DisplayName) -Compress`;
+}
+
+export function legacyWindowsFirewallPlan(receiver: string, names: readonly string[]): Step {
+  const line = `${windowsLegacyRules(receiver)} | ` +
+    `Where-Object { $_.Name -in @(${names.map(psQuote).join(",")}) } | Remove-NetFirewallRule`;
+  return windowsElevated("Removing the selected older firewall rules for this executable", [line]);
 }
 
 /** Candidate port rules have no ownership marker. The caller must show and confirm actual matches. */
@@ -235,28 +269,20 @@ export function legacyLinuxFirewallRules(port: number | undefined, hasUfw: boole
   ];
 }
 
-function ufwRemoval(rules: UfwRule[]): Step[] {
-  return rules.map((rule) => ({
-    say: `Removing a saved UFW rule (${ufwPort(rule.port)})`,
-    program: "sudo",
-    args: ["ufw", "delete", "allow", ufwPort(rule.port)],
-    removes: rule,
-  }));
+export function linuxRemovalTargets(rules: readonly LinuxFirewallRule[], offline: boolean): LinuxFirewallRemoval[] {
+  const stores: readonly FirewalldStore[] = offline ? ["offline"] : ["permanent", "runtime"];
+  return rules.flatMap((rule): LinuxFirewallRemoval[] =>
+    rule.backend === "ufw" ? [rule] : stores.map((store) => ({ ...rule, store })));
 }
-function firewalldRemoval(rules: FirewalldRule[], offline: boolean): Step[] {
-  if (!rules.length) return [];
-  const command = offline ? ["firewall-offline-cmd"] : ["firewall-cmd", "--permanent"];
-  return [
-    ...rules.map((rule) => {
-      const { port, zone } = rule;
-      const arg = firewalldRuleArg("remove", port);
-      return {
-        say: `Removing a saved firewalld rule (${arg} in ${zone})`,
-        program: "sudo",
-        args: [...command, `--zone=${zone}`, arg],
-        removes: rule,
-      };
-    }),
-    ...(offline ? [] : [reloadFirewalld()]),
-  ];
+
+export function linuxRemovalStep(target: LinuxFirewallRemoval): Step {
+  const args = target.backend === "ufw"
+    ? ["ufw", "delete", "allow", ufwPort(target.port)]
+    : [...firewalldCommand(target.store), `--zone=${target.zone}`, firewalldRuleArg("remove", target.port)];
+  return {
+    say: `Removing a firewall rule (${args.join(" ")})`,
+    program: "sudo",
+    args,
+    linux: { kind: "remove", target },
+  };
 }

@@ -1,8 +1,7 @@
 // castable firewall: let phones through this computer's firewall.
 // castable firewall -D: take those rules out again (uninstall runs this too).
 
-import { resolve } from "node:path";
-import { firewallPlan, legacyLinuxFirewallRules, legacyWindowsFirewallPlan, LEGACY_FIREWALL_NOTE, ruleKey, shellLine, TRACKED_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "../firewall.ts";
+import { firewallPlan, legacyLinuxFirewallRules, legacyWindowsFirewallPlan, LEGACY_FIREWALL_NOTE, linuxRemovalStep, linuxRemovalTargets, ruleKey, shellLine, TRACKED_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRemoval, type LinuxFirewallRule, type Step } from "../firewall.ts";
 import { publicNetworks, thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
 import { confirm, receiver, report, runStep, type Run } from "./io.ts";
@@ -31,11 +30,22 @@ export function showFirewallCommands(steps: readonly Step[]) {
   }
 }
 
+function removalExists(target: LinuxFirewallRemoval): boolean {
+  return sys.firewallRuleExists(target, target.backend === "firewalld" ? target.store : undefined);
+}
+
+function alreadyAllowed(rule: LinuxFirewallRule): boolean {
+  return sys.firewallRuleExists(rule) || (rule.backend === "firewalld" && sys.firewallRuleExists(rule, "runtime"));
+}
+
+export function firewalldOffline(rules: readonly LinuxFirewallRule[]): boolean {
+  return rules.some((rule) => rule.backend === "firewalld") && sys.firewallActive("firewall-cmd") === false;
+}
+
 function runSteps(steps: Step[], again: string): string[] {
   return steps.flatMap((step) => {
     try {
-      const rule = step.removes;
-      if (rule && !sys.firewallRuleExists(rule, step.args[0] === "firewall-offline-cmd")) return [];
+      if (step.linux?.kind === "remove" && !removalExists(step.linux.target)) return [];
       const failed = runStep(step, again);
       return failed ? [`${step.say}: ${failed}`] : [];
     } catch (error) {
@@ -55,15 +65,15 @@ async function allow(bin: string): Promise<number> {
   const plan = firewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive });
   let zone: string | undefined;
   const steps: { command: Step; rule?: LinuxFirewallRule }[] = [];
-  if (plan.steps.some((step) => step.rule)) console.log("Checking current firewall settings (read-only; may ask for your password).");
+  if (plan.steps.some((step) => step.linux?.kind === "add")) console.log("Checking current firewall settings (read-only; may ask for your password).");
   for (const step of plan.steps) {
-    if (!step.rule) {
+    if (step.linux?.kind !== "add") {
       steps.push({ command: step });
       continue;
     }
-    const { backend, port } = step.rule;
+    const { backend, port } = step.linux.target;
     const rule: LinuxFirewallRule = backend === "ufw" ? { backend, port } : { backend, port, zone: zone ??= sys.firewalldZone() };
-    if (sys.firewallRuleExists(rule)) {
+    if (alreadyAllowed(rule)) {
       console.log(`Already configured: ${step.say}.`);
       continue;
     }
@@ -83,9 +93,10 @@ async function allow(bin: string): Promise<number> {
   }
   for (const { command, rule } of steps) {
     // Recheck after the confirmation prompt so we never claim a rule an admin just added.
-    if (rule && sys.firewallRuleExists(rule)) continue;
-    if (rule) sys.recordFirewallRules(bin, [rule]);
+    if (rule && alreadyAllowed(rule)) continue;
+    const finish = rule && sys.prepareFirewallRule(bin, rule);
     const failed = runStep(command, "castable firewall");
+    finish?.(!failed);
     if (failed) {
       console.error(`${failed} \`castable help\` shows the commands to run by hand.`);
       return 1;
@@ -97,7 +108,8 @@ async function allow(bin: string): Promise<number> {
 
 async function remove(bin: string): Promise<number> {
   const recorded = os === "linux" ? sys.readFirewallRules(bin) : undefined;
-  const steps = undoFirewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, ...(recorded ? { recorded } : {}) });
+  const rules = recorded ?? [];
+  const steps = undoFirewallPlan(os === "linux" ? { os, rules, offline: firewalldOffline(rules) } : { os, receiver: bin });
   if (os === "linux") console.log(`  note: ${recorded ? TRACKED_FIREWALL_NOTE : LEGACY_FIREWALL_NOTE}`);
   if (os === "win32") console.log("Older rules for this executable can be reviewed separately with `castable firewall -D --legacy`.");
   if (!steps.length) {
@@ -119,7 +131,9 @@ async function removeLegacy(bin: string): Promise<number> {
   }
   let steps: Step[];
   if (os === "win32") {
-    steps = [legacyWindowsFirewallPlan(resolve(bin))];
+    const rules = sys.windowsLegacyFirewallRules(bin);
+    for (const rule of rules) console.log(`  ${JSON.stringify(rule.DisplayName)} (${JSON.stringify(rule.Name)})`);
+    steps = rules.length ? [legacyWindowsFirewallPlan(bin, rules.map((rule) => rule.Name))] : [];
     console.log("Legacy cleanup removes local rules for this exact executable, including first-run rules. Check with your administrator before removing any policy they set.");
   } else {
     console.log("Checking for older rules at the current TCP port and UDP 1900 (read-only; may ask for your password).");
@@ -128,9 +142,8 @@ async function removeLegacy(bin: string): Promise<number> {
     const zone = firewalld ? sys.firewalldZone(offline) : undefined;
     const port = sys.savedPort(bin);
     const tracked = new Set(sys.readFirewallRules(bin)?.map(ruleKey));
-    const matches = legacyLinuxFirewallRules(port, sys.onPath("ufw"), zone)
-      .filter((rule) => !tracked.has(ruleKey(rule)) && sys.firewallRuleExists(rule, offline));
-    steps = undoFirewallPlan({ os, receiver: bin, port, has: sys.onPath, active: () => !offline, recorded: matches });
+    const candidates = legacyLinuxFirewallRules(port, sys.onPath("ufw"), zone).filter((rule) => !tracked.has(ruleKey(rule)));
+    steps = linuxRemovalTargets(candidates, offline).filter(removalExists).map(linuxRemovalStep);
     console.log("Ownership of these older rules is unknown. Remove them only if you recognize them; check old ports and zones separately.");
   }
   if (!steps.length) {

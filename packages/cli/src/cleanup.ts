@@ -94,11 +94,8 @@ export interface UninstallFacts extends ResetFacts {
   receiver: string;
   /** The released `castable` executable; null when run from a clone. */
   cli: string | null;
-  port: number | undefined;
-  has: (program: string) => boolean;
-  /** Whether a firewall is actually enabled; see FirewallFacts in firewall.ts. */
-  active?: (program: string) => boolean | undefined;
-  recorded?: LinuxFirewallRule[];
+  readonly firewalldOffline?: boolean;
+  readonly recorded?: readonly LinuxFirewallRule[];
 }
 
 export interface UninstallPlan {
@@ -129,14 +126,9 @@ export function uninstallPlan(f: UninstallFacts): UninstallPlan {
   } else {
     notes.push("Run from a clone: the programs stay. Delete the clone yourself when you're done with it.");
   }
-  const firewall = undoFirewallPlan({
-    os: f.os,
-    receiver: f.receiver,
-    port: f.port,
-    has: f.has,
-    ...(f.active ? { active: f.active } : {}),
-    ...(f.recorded ? { recorded: f.recorded } : {}),
-  });
+  const firewall = undoFirewallPlan(f.os === "linux"
+    ? { os: f.os, rules: f.recorded ?? [], offline: f.firewalldOffline === true }
+    : { os: f.os, receiver: f.receiver });
   if (f.os === "linux" && firewall.length) {
     notes.push("The firewall rules are by port: if another app needs UDP 1900 (another DLNA or UPnP app), allow it again.");
   }

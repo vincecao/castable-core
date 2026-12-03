@@ -9,7 +9,7 @@ import { resetPlan, uninstallPlan, type ResetFacts, type ResetPlan } from "../cl
 import { removalLine, removalsOf } from "../players.ts";
 import { thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
-import { removeFirewallRules, showFirewallCommands } from "./firewall.ts";
+import { firewalldOffline, removeFirewallRules, showFirewallCommands } from "./firewall.ts";
 import { confirm, receiver, report, type Run } from "./io.ts";
 import { parseFlags } from "./meta.ts";
 import { removeInstalled } from "./players.ts";
@@ -94,9 +94,7 @@ export const uninstall: Run = async (args) => {
     ...known,
     receiver: bin,
     cli: sys.standalone ? process.execPath : null,
-    port: sys.savedPort(bin),
-    has: sys.onPath,
-    active: sys.firewallActive,
+    firewalldOffline: recorded ? firewalldOffline(recorded) : false,
     ...(recorded ? { recorded } : {}),
   });
   console.log("castable uninstall will:");
