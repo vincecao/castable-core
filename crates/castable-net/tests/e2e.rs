@@ -110,6 +110,9 @@ async fn a_phone_casts_plays_and_gets_events() {
         other => panic!("expected Load, got {other:?}"),
     }
     assert!(next_event(&events).await.contains("TRANSITIONING"));
+    let view: serde_json::Value = serde_json::from_str(&rx.views.borrow()).unwrap();
+    assert_eq!(view["title"], "e1");
+    assert!(view["media"].get("artworkUrl").is_none());
 
     // Play while loading is remembered (not error 701) and starts once loaded.
     assert_eq!(avt(addr, "Play", "<Speed>1</Speed>").await.status, 200);
@@ -129,6 +132,47 @@ async fn a_phone_casts_plays_and_gets_events() {
     // Unsubscribe once; a second time is a precondition failure.
     assert_eq!(http(addr, "UNSUBSCRIBE", "/evt/avt", &[("SID", &sid)], "").await.status, 200);
     assert_eq!(http(addr, "UNSUBSCRIBE", "/evt/avt", &[("SID", &sid)], "").await.status, 412);
+    rx.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_series_cast_shows_the_episode_title_and_only_web_artwork() {
+    let mut rx = castable_net::start(local_config()).await.unwrap();
+    // The SOAP envelope escapes the DIDL, which in turn escapes the title.
+    for (artwork, expected) in [
+        ("../cover.jpg", Some("https://media.example.com/cover.jpg")),
+        ("http://192.0.2.10/cover.jpg", Some("http://192.0.2.10/cover.jpg")),
+        ("http://127.1/cover.jpg", None),
+        ("file:///cover.jpg", None),
+    ] {
+        let args = format!(
+            concat!(
+                "<CurrentURI>https://media.example.com/series/e2.mp4</CurrentURI>",
+                "<CurrentURIMetaData>&lt;DIDL-Lite xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; ",
+                "xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item&gt;",
+                "&lt;dc:title&gt;Example Series&lt;/dc:title&gt;",
+                "&lt;upnp:seriesTitle&gt;Example Series&lt;/upnp:seriesTitle&gt;",
+                "&lt;upnp:programTitle&gt;Episode 2: Salt &amp;amp; Pepper&lt;/upnp:programTitle&gt;",
+                "&lt;upnp:albumArtURI&gt;{}&lt;/upnp:albumArtURI&gt;",
+                "&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>"
+            ),
+            artwork
+        );
+        let set = avt(rx.http_addr, "SetAVTransportURI", &args).await;
+        assert_eq!(set.status, 200, "{}", set.body);
+        let PlayerCommand::Load { gen, .. } = next_command(&mut rx.commands).await else {
+            panic!("expected Load");
+        };
+        let view: serde_json::Value = serde_json::from_str(&rx.views.borrow()).unwrap();
+        assert_eq!(view["phase"], "loading");
+        assert_eq!(view["title"], "Episode 2: Salt & Pepper");
+        assert_eq!(view["media"]["artworkUrl"].as_str(), expected);
+        rx.handle.player_event(PlayerEvent::Loaded { gen, duration: None });
+        let loaded = rx.views.wait_for(|view| view.contains(r#""phase":"loaded""#));
+        let loaded = tokio::time::timeout(Duration::from_secs(3), loaded).await.expect("no loaded view").unwrap();
+        let view: serde_json::Value = serde_json::from_str(&loaded).unwrap();
+        assert_eq!(view["title"], "Episode 2: Salt & Pepper");
+    }
     rx.handle.shutdown().await;
 }
 

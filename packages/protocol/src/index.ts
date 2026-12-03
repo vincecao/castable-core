@@ -26,6 +26,8 @@ export interface MediaDescriptor {
   kind: MediaKind;
   mime?: string;
   title?: string;
+  /** Artwork supplied by the sender, if available. */
+  artworkUrl?: string;
   headers?: Record<string, string>;
   subtitles?: Subtitle[];
   delivery?: Delivery;

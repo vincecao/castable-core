@@ -10,7 +10,7 @@ architecture document; it isn't linked from here.
 ## 1. The bigger picture
 
 Castable is three products that share one data type, the **`MediaDescriptor`** (a URL plus how to
-fetch it: headers, referer, kind, title).
+fetch it: headers, referer, kind, title and optional artwork).
 
 ```mermaid
 flowchart LR
@@ -225,6 +225,8 @@ messages over channels; it applies them in order, so there are no locks and no r
   phone can't make the player fetch services that listen only locally. A public name that
   resolves to loopback isn't caught (that would need a lookup). The sender's DIDL-Lite is echoed
   while its URI is current, also when the same media is loaded again.
+  The receiver uses the item title, or the program title if the item title is absent or only
+  names the series. Sender artwork is optional; its URL follows the same web-only, non-loopback rule.
 - The screen sets only the offered speeds (`keys::SPEEDS`); the SCPD lists them as UPnP writes
   them (`1/2` ... `3`), and `CurrentSpeed` reports them that way.
 - A new GENA subscription's CALLBACK must be the subscriber's own address, or it's refused (412):

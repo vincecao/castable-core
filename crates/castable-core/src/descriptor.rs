@@ -50,6 +50,9 @@ pub struct MediaDescriptor {
     pub mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Artwork supplied by the sender, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_url: Option<String>,
     /// Extra request headers some streams need (Referer, User-Agent).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
@@ -67,6 +70,7 @@ impl MediaDescriptor {
             kind: MediaKind::Video,
             mime: None,
             title: None,
+            artwork_url: None,
             headers: BTreeMap::new(),
             subtitles: Vec::new(),
             delivery: Delivery::default(),
