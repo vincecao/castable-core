@@ -400,6 +400,23 @@ fn the_back_button_returns_to_waiting_and_stops_the_player() {
 }
 
 #[test]
+fn download_speed_follows_the_cast_and_clears_when_unavailable() {
+    let mut w = replay(vec![cast("https://media.example.com/1.mp4"), Input::Sender(SenderCommand::Play), loaded(1)]);
+    let sample = |gen, bps| Input::Player(PlayerEvent::DownloadSpeed { gen: Gen(gen), bps });
+    let speed = |s: &Session| serde_json::to_value(s.view()).unwrap().get("downloadBps").cloned();
+    w.session.handle(sample(1, Some(800_000))).unwrap();
+    assert_eq!(speed(&w.session), Some(serde_json::json!(800_000)));
+    w.session.handle(sample(1, None)).unwrap();
+    assert_eq!(speed(&w.session), None);
+    w.session.handle(sample(1, Some(800_000))).unwrap();
+    w.session.handle(cast("https://media.example.com/2.mp4")).unwrap();
+    w.session.handle(Input::Sender(SenderCommand::Play)).unwrap();
+    w.session.handle(loaded(2)).unwrap();
+    w.session.handle(sample(1, Some(800_000))).unwrap();
+    assert_eq!(speed(&w.session), None);
+}
+
+#[test]
 fn speed_and_tracks_are_set_on_loaded_media() {
     let mut w = replay(vec![cast("https://media.example.com/1.mp4"), loaded(1)]);
     let out = w.session.handle(press(1, ScreenAction::SetRate { rate: 1.5 })).unwrap();

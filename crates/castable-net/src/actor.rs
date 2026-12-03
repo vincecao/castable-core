@@ -122,6 +122,8 @@ impl Actor {
                         duration_s = duration.map(|d| d.as_secs_f64()),
                         "player event"
                     );
+                } else if let PlayerEvent::DownloadSpeed { bps, .. } = &event {
+                    tracing::trace!(event = kind, gen, download_bps = bps, "player event");
                 } else if let PlayerEvent::BufferedSeekRanges { ranges, .. } = &event {
                     tracing::trace!(event = kind, gen, count = ranges.len(), "player event");
                 } else if let PlayerEvent::Info { info, .. } = &event {

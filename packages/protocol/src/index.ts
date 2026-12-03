@@ -94,6 +94,10 @@ export type ReceiverView = {
       bufferedSeekPending?: boolean;
       /** What the player reported: resolution, codecs, bitrates. */
       info?: MediaInfo;
+      /** Container reported by the player, or inferred from the sender's media descriptor. */
+      format?: string;
+      /** Latest measured input throughput in bits per second. */
+      downloadBps?: number;
       /** A short badge from `info`: "1080p", "4K · HDR10"; a picture of no standard size shows its size, "2592×1080". */
       qualityLabel?: string;
       /** Playback speed; 1 is normal. */
@@ -128,6 +132,8 @@ export type PlayerEvent =
   | { type: "loaded"; gen: Gen; durationSecs?: number }
   | { type: "loadFailed"; gen: Gen; error: ErrorReport }
   | { type: "progress"; gen: Gen; positionSecs: number; durationSecs?: number }
+  /** Latest measured input throughput in bits per second, or unknown. */
+  | { type: "downloadSpeed"; gen: Gen; bps?: number }
   | { type: "seekability"; gen: Gen; seekable: boolean }
   | { type: "bufferedSeekRanges"; gen: Gen; ranges: BufferedRange[] }
   | { type: "bufferedSeekFinished"; gen: Gen; id: number; positionSecs?: number }

@@ -33,6 +33,7 @@ fn views() -> String {
     // What the player found out; not a view of its own (keeps the view numbers).
     s.handle(Input::Player(PlayerEvent::Info { gen: Gen(1), info: Box::new(sample_info()) })).unwrap();
     s.handle(Input::Player(PlayerEvent::Tracks { gen: Gen(1), tracks: sample_tracks() })).unwrap();
+    s.handle(Input::Player(PlayerEvent::DownloadSpeed { gen: Gen(1), bps: Some(8_500_000) })).unwrap();
     step(
         &mut s,
         &mut out,
@@ -196,6 +197,8 @@ fn protocol() -> String {
             position: Duration::from_secs(12),
             duration: Some(Duration::from_secs(90)),
         },
+        PlayerEvent::DownloadSpeed { gen: Gen(1), bps: Some(8_500_000) },
+        PlayerEvent::DownloadSpeed { gen: Gen(1), bps: None },
         PlayerEvent::Seekability { gen: Gen(1), seekable: false },
         PlayerEvent::Ended { gen: Gen(1) },
         PlayerEvent::Closed { gen: Gen(1) },
