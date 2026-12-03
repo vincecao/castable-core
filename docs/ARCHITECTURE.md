@@ -206,17 +206,19 @@ sequenceDiagram
   Actor-->>Phone: NOTIFY LastChange (TransportState=PLAYING)
 ```
 
-**Discovery on every network** (`ssdp.rs`): the SSDP socket joins 239.255.255.250 on each of the
-computer's networks (`lan_networks`: per interface, its first IPv4 that is not loopback or link-local), not only the OS's default
+**Discovery on every LAN** (`ssdp.rs`): the SSDP socket joins 239.255.255.250 on each running,
+non-point-to-point interface with a usable IPv4 address (`lan_networks`), not only the OS's default
 one, and sends each alive/byebye out of each network with that network's address in `LOCATION`. A
-VPN or a virtual adapter (Hyper-V, WSL, Docker, VirtualBox) is often the default, and Windows joins
-"any" only there, so phones on the Wi-Fi never heard the receiver. It rescans every 30 s and
-announces again when a network comes or goes. Memberships are tracked per interface, as the OS
-keeps them, so nothing depends on an error code (Windows and Linux report a repeated join
-differently): an address change leaves and rejoins and keeps the network whatever either says, and
-the startup "any" join is left before real interfaces are joined. A search is answered with the address the OS would
-use to reach that phone (`local_ip_for`). What phones need open: UDP 1900 in, and the HTTP port in;
+VPN or a virtual adapter can be the default route, which is not necessarily the LAN. The receiver
+rescans every 30 s and announces again when a network comes or goes. Memberships are tracked per
+interface; an address change leaves and rejoins, and failed joins are retried on later scans.
+A search is answered with the address the OS would use to reach that sender, provided the HTTP
+listener serves that address. What senders need open: UDP 1900 and the receiver's HTTP port;
 `castable help` lists the firewall and network steps for each OS (`packages/cli/src/help.ts`).
+`Receiver::discovery` separately watches the current LAN addresses and local SSDP health, including
+bind and multicast failures. `Handle::refresh_discovery` rejoins and announces after resume or a
+permission change without restarting HTTP or playback. Listening means the OS accepted an
+announcement on a joined interface; it does not prove another device received it or reached HTTP.
 
 **The actor** (`actor.rs`) is the only owner of the `Session`. HTTP handlers and the player send it
 messages over channels; it applies them in order, so there are no locks and no races on state.

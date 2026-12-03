@@ -186,6 +186,38 @@ async fn bad_subscriptions_are_refused() {
     assert_eq!(r.status, 412);
 }
 
+#[cfg(unix)] // On Windows a reusable UDP socket can also bind non-exclusive ports.
+#[tokio::test]
+async fn discovery_recovers_when_the_port_becomes_available() {
+    use castable_net::DiscoveryStatus;
+
+    // This socket is exclusive; the receiver cannot bind until it goes away.
+    let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let mut rx = castable_net::start(Config { ssdp_port: Some(port), ..local_config() }).await.unwrap();
+    let failed = tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.discovery.wait_for(|d| d.status == DiscoveryStatus::BindFailed),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(failed.addresses.is_empty(), "loopback listener is not a LAN address");
+    drop(failed);
+    assert_eq!(http(rx.http_addr, "GET", "/desc.xml", &[], "").await.status, 200);
+
+    drop(occupied);
+    rx.handle.refresh_discovery();
+    let recovered =
+        tokio::time::timeout(Duration::from_secs(2), rx.discovery.wait_for(|d| d.status == DiscoveryStatus::NoNetwork))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(recovered.addresses.is_empty(), "a bound port is not evidence of LAN discovery");
+    drop(recovered);
+    rx.handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn answers_m_search() {
     let port = {

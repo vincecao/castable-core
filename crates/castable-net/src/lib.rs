@@ -73,6 +73,36 @@ impl Config {
     }
 }
 
+/// Local SSDP health. `Listening` does not imply another device can reach us.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryStatus {
+    Checking,
+    Disabled,
+    NoNetwork,
+    BindFailed,
+    MulticastUnavailable,
+    Listening,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discovery {
+    pub status: DiscoveryStatus,
+    /// Current IPv4 addresses for manual connection, not verified from another device.
+    pub addresses: Vec<Ipv4Addr>,
+}
+
+impl Discovery {
+    fn update(out: &watch::Sender<Self>, status: DiscoveryStatus, addresses: Vec<Ipv4Addr>) {
+        out.send_if_modified(|current| {
+            if current.status == status && current.addresses == addresses {
+                return false;
+            }
+            *current = Self { status, addresses };
+            true
+        });
+    }
+}
+
 /// A running receiver.
 pub struct Receiver {
     /// What the player must do, in order.
@@ -80,6 +110,8 @@ pub struct Receiver {
     /// The receiver's view (`castable_core::View` as JSON: what to show), updated on every change.
     /// An app draws its screen from this; `@castable/ui` renders it as is.
     pub views: watch::Receiver<Arc<str>>,
+    /// Local SSDP health and current LAN addresses, separate from playback.
+    pub discovery: watch::Receiver<Discovery>,
     pub handle: Handle,
     pub http_addr: SocketAddr,
     pub device: DeviceInfo,
@@ -91,6 +123,7 @@ pub struct Handle {
     actor: mpsc::UnboundedSender<actor::Msg>,
     shutdown: Arc<watch::Sender<bool>>,
     device: Arc<watch::Sender<DeviceInfo>>,
+    refresh: Arc<watch::Sender<()>>,
 }
 
 impl Handle {
@@ -130,6 +163,11 @@ impl Handle {
         self.device.borrow().clone()
     }
 
+    /// Rejoin and announce after a permission or foreground change, without restarting playback.
+    pub fn refresh_discovery(&self) {
+        self.refresh.send_replace(());
+    }
+
     /// Stops the servers and sends SSDP byebye. Waits briefly for the byebye.
     pub async fn shutdown(&self) {
         let _ = self.shutdown.send(true);
@@ -158,14 +196,21 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let http_addr = listener.local_addr()?;
     let ctx = Arc::new(http::Ctx { device: device_rx.clone(), actor: actor.clone() });
     tokio::spawn(serve(listener, ctx, shutdown_rx.clone()));
-    if let Some(port) = config.ssdp_port {
-        tokio::spawn(ssdp::run(device_rx, http_addr.port(), port, shutdown_rx));
-    }
+    let status = if config.ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };
+    let (discovery_tx, discovery) = watch::channel(Discovery { status, addresses: Vec::new() });
+    let (refresh, refresh_rx) = watch::channel(());
+    tokio::spawn(ssdp::run(device_rx, http_addr, config.ssdp_port, shutdown_rx, refresh_rx, discovery_tx));
     tracing::info!(name = %device.friendly_name, udn = %device.udn, %http_addr, "receiver started");
     Ok(Receiver {
         commands,
         views,
-        handle: Handle { actor, shutdown: Arc::new(shutdown_tx), device: Arc::new(device_tx) },
+        discovery,
+        handle: Handle {
+            actor,
+            shutdown: Arc::new(shutdown_tx),
+            device: Arc::new(device_tx),
+            refresh: Arc::new(refresh),
+        },
         http_addr,
         device,
     })
