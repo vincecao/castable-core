@@ -53,7 +53,7 @@ pub const MAX_DEPTH: usize = 64;
 /// well formed or nests deeper than [`MAX_DEPTH`].
 pub fn parse(xml: &str) -> Option<Element> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // Text arrives in pieces around each `&ref;`, so it is trimmed once per element, at its end.
     let mut stack: Vec<Element> = Vec::new();
     let open = |e: &quick_xml::events::BytesStart| Element {
         name: local(e.name().as_ref()),
@@ -61,7 +61,8 @@ pub fn parse(xml: &str) -> Option<Element> {
             .attributes()
             .flatten()
             .map(|a| {
-                let v = a.unescape_value().map(|v| v.into_owned()).unwrap_or_default();
+                let v =
+                    a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.into_owned()).unwrap_or_default();
                 (local(a.key.as_ref()), v)
             })
             .collect(),
@@ -84,7 +85,14 @@ pub fn parse(xml: &str) -> Option<Element> {
             }
             Event::Text(t) => {
                 if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&t.unescape().ok()?);
+                    top.text.push_str(&t.xml10_content().ok()?);
+                }
+            }
+            // `&amp;`, `&#38;` and friends arrive on their own, between pieces of text.
+            Event::GeneralRef(r) => {
+                if let Some(top) = stack.last_mut() {
+                    let name = r.decode().ok()?;
+                    top.text.push_str(&quick_xml::escape::unescape(&format!("&{name};")).ok()?);
                 }
             }
             Event::CData(t) => {
@@ -93,7 +101,11 @@ pub fn parse(xml: &str) -> Option<Element> {
                 }
             }
             Event::End(_) => {
-                let el = stack.pop()?;
+                let mut el = stack.pop()?;
+                let trimmed = el.text.trim();
+                if trimmed.len() != el.text.len() {
+                    el.text = trimmed.to_owned();
+                }
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(el),
                     None => return Some(el),
