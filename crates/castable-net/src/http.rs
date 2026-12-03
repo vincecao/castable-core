@@ -14,6 +14,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_BODY: usize = 256 * 1024;
+/// How long a control request may take to send its body once its headers are in. hyper's header
+/// timeout ends at the headers, so without this a client that announces a body and never sends
+/// it (or a phone that drops off Wi-Fi mid-request) would hold one of the few connection slots
+/// for good.
+const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct Ctx {
     /// The device as it is now: `Handle::rename` changes it.
@@ -87,9 +92,13 @@ pub async fn handle(
 async fn control(service: Service, req: Request<Incoming>, ctx: &Ctx, peer: std::net::SocketAddr) -> Resp {
     // Which phone and app sent it: worth a line on every cast.
     let agent = header(&req, "user-agent").unwrap_or("").to_owned();
-    let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
-        Ok(b) => String::from_utf8_lossy(&b.to_bytes()).into_owned(),
-        Err(_) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
+    let body = match tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), MAX_BODY).collect()).await {
+        Ok(Ok(b)) => String::from_utf8_lossy(&b.to_bytes()).into_owned(),
+        Ok(Err(_)) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => {
+            tracing::info!(peer = %peer.ip(), service = service.id(), "control refused: the request body didn't arrive in time");
+            return empty(StatusCode::REQUEST_TIMEOUT);
+        }
     };
     let result = async {
         let call = soap::parse_request(&body).inspect_err(|e| {

@@ -261,8 +261,10 @@ messages over channels; it applies them in order, so there are no locks and no r
   malformed request, since the tree is walked and dropped recursively.
 - `web_url` checks the host as a browser reads it (WHATWG, via the `url` crate: `\` as `/`,
   `%XX` and full-width characters decoded) and as FFmpeg splits it (last `@` before the first
-  `/`), and refuses whitespace, control characters and `\` anywhere in the URL.
-- HTTP serves at most 64 connections at once, and a client has 10 s to send a request's headers.
+  `/`), and refuses control characters (tabs, newlines) and `\` anywhere in the URL. A space
+  in the path is fine (servers serve `My Video.mp4` as is); a space in the host fails the WHATWG parse.
+- HTTP serves at most 64 connections at once. A client has 10 s to send a request's headers
+  (which also closes an idle keep-alive connection) and 10 s more for a control body (else 408).
   SSDP answers M-SEARCH only from private, shared (100.64/10), link-local or loopback addresses,
   at most 32 at a time, so it can't be used as a reflector or flooded into queueing tasks.
 

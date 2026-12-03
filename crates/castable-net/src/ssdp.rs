@@ -327,7 +327,7 @@ mod tests {
         ] {
             assert!(is_local_peer(local.parse().unwrap()), "{local}");
         }
-        for public in ["192.0.2.10", "8.8.8.8", "100.128.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+        for public in ["192.0.2.10", "203.0.113.8", "100.128.0.1", "2001:db8::1", "::ffff:203.0.113.8"] {
             assert!(!is_local_peer(public.parse().unwrap()), "{public}");
         }
     }

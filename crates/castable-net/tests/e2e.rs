@@ -222,6 +222,18 @@ async fn http_only_exposes_dlna_routes_and_hands_only_web_media_to_the_player() 
     assert_eq!(media.url, uri);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_body_never_arrives_gives_its_connection_back() {
+    let rx = castable_net::start(local_config()).await.unwrap();
+    let mut stalled = TcpStream::connect(rx.http_addr).await.unwrap();
+    let head = "POST /ctl/avt HTTP/1.1\r\nHost: 192.0.2.1\r\nContent-Type: text/xml\r\nContent-Length: 1000\r\n\r\n<s:Envelope>";
+    stalled.write_all(head.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    // The clock is paused and jumps ahead while everything waits, so this takes no real time.
+    tokio::time::timeout(Duration::from_secs(60), stalled.read_to_string(&mut raw)).await.unwrap().unwrap();
+    assert!(raw.starts_with("HTTP/1.1 408"), "{raw}");
+}
+
 #[cfg(unix)] // On Windows a reusable UDP socket can also bind non-exclusive ports.
 #[tokio::test]
 async fn discovery_recovers_when_the_port_becomes_available() {

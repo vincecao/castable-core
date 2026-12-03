@@ -414,11 +414,11 @@ pub fn upnp_speed(rate: f64) -> String {
 /// standard (which drops tabs and newlines, reads `\` as `/`, decodes `%XX`
 /// and maps full-width characters in the host), FFmpeg-based players by
 /// splitting at the last `@` before the first `/`. The host is checked both
-/// ways, and whitespace, control characters and `\` are refused outright, so
+/// ways, and control characters (tabs and newlines among them) and `\` are refused outright, so
 /// no spelling is loopback to one player and remote to this check.
 pub fn web_url(uri: &str) -> Option<&str> {
     let url = uri.trim();
-    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+    if url.chars().any(|c| c.is_control() || c == '\\') {
         return None;
     }
     let parsed = url::Url::parse(url).ok()?;
@@ -530,6 +530,7 @@ mod tests {
             "http://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/x",
             "http://127.0.0.1\u{3002}/x",
             "http://127.0.0.1%2e/x",
+            "http://loc alhost/x",
             "http://[0:0:0:0:0:0:0:1]/x",
             "http://[::ffff:7f00:1]/x",
             // Remote to a browser, loopback to FFmpeg's split at the last `@`.
@@ -544,6 +545,9 @@ mod tests {
             "http://[2001:db8::1]/a.mp4",
             "http://例.example/a.mp4",
             "http://cafe.example/a.mp4",
+            // Spaces in a path or query are common in file names, CJK ones included.
+            "http://cdn.example.com/My Video.mp4",
+            "http://cdn.example.com/\u{7b2c}\u{3000}1\u{96c6}.mp4?title=Episode 1",
         ] {
             assert!(r.act(Action::SetUri { uri: good.into(), metadata: String::new() }).is_ok(), "{good} was refused");
         }
