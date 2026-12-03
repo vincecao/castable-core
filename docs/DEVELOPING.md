@@ -5,36 +5,38 @@ For people working on Castable itself. Using it is in the [README](../README.md)
 
 ## Set up
 
-From the repository root, use [mise](https://mise.jdx.dev) and a native build toolchain
-(on macOS, `xcode-select --install`):
+From the repository root, install [mise](https://mise.jdx.dev), [activate it in your
+shell](https://mise.jdx.dev/getting-started.html) (for zsh, `eval "$(mise activate zsh)"`), and
+have a native build toolchain (on macOS, `xcode-select --install`):
 
 ```sh
 mise trust && mise install
-mise exec -- pnpm install --frozen-lockfile
-mise exec -- cargo build --locked --release -p castable-players --bin castable-receiver
+pnpm install --frozen-lockfile
+cargo build --locked --release -p castable-players --bin castable-receiver
 ```
 
-`mise exec --` selects the repo's tools without changing your shell startup files. If you manage
-tools yourself, use Node 22, pnpm 10.28.0 and stable Rust (see [`.mise.toml`](../.mise.toml)).
+Inside the repo, `node`, `pnpm` and `cargo` now resolve to the versions in
+[`.mise.toml`](../.mise.toml): Node 22, pnpm 10.28.0 and stable Rust. Without mise, install those
+yourself. In scripts and CI, where activation does not run, prefix commands with `mise exec --`.
 Java 21 is for the TLA+ model checks; Bun is needed only for the release build below.
 
 Run the contributor checks:
 
 ```sh
-mise exec -- cargo fmt --all --check
-mise exec -- cargo clippy --locked --all-targets -- -D warnings
-mise exec -- cargo test --locked
-mise exec -- pnpm typecheck
-mise exec -- pnpm test
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+pnpm typecheck
+pnpm test
 ```
 
-To try the receiver, run `mise exec -- pnpm castable setup`. The wizard saves local settings;
+To try the receiver, run `pnpm castable setup`. The wizard saves local settings;
 you only need a media player to try playback. The interactive helper `./scripts/setup.sh`
 (Windows: `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1`) also builds the receiver
 and opens the wizard. It is not needed for the contributor checks.
 
 After changing a shared type, regenerate the committed fixtures with
-`UPDATE_FIXTURES=1 mise exec -- cargo test --test fixtures`.
+`UPDATE_FIXTURES=1 cargo test --test fixtures`.
 
 ## Releasing
 
