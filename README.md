@@ -138,6 +138,10 @@ administrator before changing a firewall rule. `castable help` shows the steps f
 Review the exact commands printed by `castable firewall` before answering **Yes**. Declining
 leaves settings unchanged. `castable firewall -D` and uninstall likewise preview removals and
 ask before changing the firewall. If cleanup fails, retry before deleting Castable.
+To review rules left by older Windows or Linux releases, run `castable firewall -D --legacy`
+before uninstalling. It asks separately before removing rules for the exact Windows executable
+or matching Linux ports in UFW and firewalld's current default zone. Review other old Linux ports
+and zones manually: there is no way to tell which app created those legacy rules.
 
 **First, on every computer:**
 
@@ -180,11 +184,11 @@ which may include virtual adapters. Limit access with the bind address and firew
 ## Undo, reset, uninstall
 
 Each command that changes your computer has a reverse, `-D`, and the bigger clean-ups are made of
-them. Each one lists what it will do and asks first (`--yes` skips the question):
+them. Each one lists what it will do and asks first (`--yes` does not skip firewall confirmation):
 
 | Command | Does | Reverse |
 | --- | --- | --- |
-| `castable firewall` | previews rules and asks before allowing Castable through the firewall | `castable firewall -D` previews and removes Castable's named Windows rules, the macOS application entry, or the recorded Linux rules. It leaves untracked legacy rules for manual review. |
+| `castable firewall` | previews rules and asks before allowing Castable through the firewall | `castable firewall -D` previews and removes Castable's named Windows rules, the macOS application entry, or the recorded Linux rules. `-D --legacy` separately previews older rule cleanup. |
 | `castable players install NAME` | installs a player with brew or winget and switches to it; setup's `i` does the same | `castable players -D [NAME]` uninstalls players Castable installed (all, or NAME), and switches away from one in use |
 | `castable reset` | `players -D`, then deletes Castable's folder (`~/.config/castable`, or `%APPDATA%\castable`: settings, your `players.toml`, logs, reports) and leftover player sockets in the temp folder | run `castable` to set up again |
 | `castable uninstall` | `firewall -D`, `reset`, then `castable` and `castable-receiver` and the unpacked release folder (on Windows a moment after the command ends; in `/usr/local/bin` it asks for your password) | download it again |

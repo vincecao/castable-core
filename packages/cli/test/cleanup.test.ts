@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { encodePs, firewallPlan, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
+import { encodePs, firewallPlan, legacyLinuxFirewallRules, legacyWindowsFirewallPlan, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
 import { resetPlan, uninstallPlan, type UninstallFacts } from "../src/cleanup.ts";
 
 const none = () => false;
@@ -23,6 +23,17 @@ test("Windows firewall limits Castable media ingress to Private local subnets", 
   assert.ok(!dynamic.some((line) => line.includes("-Protocol TCP")));
   const [cleanup] = undoFirewallPlan(facts);
   assert.deepEqual(cleanup!.preview, [lines[0]], "cleanup removes both owned rules even after a port change");
+});
+
+test("legacy cleanup is restricted to the selected executable or media port and zone", () => {
+  const legacy = legacyWindowsFirewallPlan("C:\\Ann's PC\\castable-receiver.exe");
+  assert.match(legacy.preview!.join("\n"), /ExpandEnvironmentVariables\(\$_\.Program\) -eq 'C:\\Ann''s PC\\castable-receiver.exe'/);
+  assert.doesNotMatch(legacy.preview!.join("\n"), /-like|Set-NetConnectionProfile/);
+  assert.deepEqual(legacyLinuxFirewallRules(51000, true, "home"), [
+    { backend: "ufw", port: 0 }, { backend: "ufw", port: 51000 },
+    { backend: "firewalld", port: 0, zone: "home" }, { backend: "firewalld", port: 51000, zone: "home" },
+  ]);
+  assert.deepEqual(legacyLinuxFirewallRules(0, false, "home"), [{ backend: "firewalld", port: 0, zone: "home" }]);
 });
 
 test("macOS and Linux firewall commands, and their undo", () => {
@@ -198,7 +209,7 @@ test("reset keeps firewall records for a later uninstall", () => {
 test("a known empty record never falls back to deleting unowned rules", () => {
   const plan = uninstallPlan(facts({ has: () => true, recorded: [] }));
   assert.deepEqual(plan.firewall, []);
-  assert.match(plan.notes.join(" "), /Rules from older Castable releases may still need manual removal/);
+  assert.match(plan.notes.join(" "), /castable firewall -D --legacy/);
 });
 
 

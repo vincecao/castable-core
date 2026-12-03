@@ -403,6 +403,9 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
   the record after failure. It does not guess at legacy ownership. Reset preserves the record
   and a linked config folder that holds it. Uninstall stops before deleting files if firewall
   cleanup fails. Windows and macOS cleanup does not alter network privacy permissions.
+  `firewall -D --legacy` is a separate, opt-in preview for unrecorded rules matching the exact
+  Windows executable or the current Linux ports and default zone. Uninstall never assumes
+  legacy ownership.
 - **players**: `install` runs the player's `install` from players.toml only when it is brew or
   winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the
   ledger, then switches to it; anything else is shown as what to run by hand. `use` sets `player`

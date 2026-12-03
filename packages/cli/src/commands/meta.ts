@@ -41,7 +41,7 @@ export const COMMANDS = [
     name: "firewall",
     args: "",
     summary: "let phones through this computer's firewall (asks for permission)",
-    undo: "remove those firewall rules again",
+    undo: "remove those firewall rules again; add --legacy to inspect rules from older installs",
     key: "f",
     from: "terminal",
     back: true,

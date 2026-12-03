@@ -30,8 +30,8 @@ export type LinuxFirewallRule = UfwRule | FirewalldRule;
 type LinuxFirewallTarget = { backend: LinuxFirewallRule["backend"]; port: number };
 
 export const FIREWALL_RULES_DIR = "firewall-rules";
-export const LEGACY_FIREWALL_NOTE = "No saved firewall rule record. No unowned rules will be removed; review any old Castable rules manually.";
-export const TRACKED_FIREWALL_NOTE = "Cleanup covers recorded rules. Rules from older Castable releases may still need manual removal.";
+export const LEGACY_FIREWALL_NOTE = "No recorded rules. To review matching older rules separately, run `castable firewall -D --legacy`.";
+export const TRACKED_FIREWALL_NOTE = "Cleanup covers recorded rules. To review matching older rules separately, run `castable firewall -D --legacy`.";
 
 export const validFirewallZone = (zone: string) => /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(zone);
 
@@ -216,6 +216,23 @@ export function undoFirewallPlan(f: FirewallFacts & { recorded?: readonly LinuxF
       return [...ufwRemoval(ufw), ...firewalldRemoval(firewalld, firewalld.length > 0 && f.active?.("firewall-cmd") === false)];
     }
   }
+}
+
+/** Explicit legacy cleanup can affect rules the user or OS created; never run it during uninstall. */
+export function legacyWindowsFirewallPlan(receiver: string): Step {
+  const line = "Get-NetFirewallApplicationFilter -PolicyStore PersistentStore | " +
+    `Where-Object { [Environment]::ExpandEnvironmentVariables($_.Program) -eq ${psQuote(receiver)} } | ` +
+    "Get-NetFirewallRule | Where-Object { $_.Name -notin 'Castable.DLNA.SSDP','Castable.DLNA.HTTP' } | Remove-NetFirewallRule";
+  return windowsElevated("Removing older firewall rules for this exact executable", [line]);
+}
+
+/** Candidate port rules have no ownership marker. The caller must show and confirm actual matches. */
+export function legacyLinuxFirewallRules(port: number | undefined, hasUfw: boolean, zone: string | undefined): LinuxFirewallRule[] {
+  const ports = linuxPorts(port);
+  return [
+    ...(hasUfw ? ports.map((port) => ({ backend: "ufw" as const, port })) : []),
+    ...(zone ? ports.map((port) => ({ backend: "firewalld" as const, port, zone })) : []),
+  ];
 }
 
 function ufwRemoval(rules: UfwRule[]): Step[] {

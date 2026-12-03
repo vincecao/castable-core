@@ -1,7 +1,8 @@
 // castable firewall: let phones through this computer's firewall.
 // castable firewall -D: take those rules out again (uninstall runs this too).
 
-import { firewallPlan, LEGACY_FIREWALL_NOTE, shellLine, TRACKED_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "../firewall.ts";
+import { resolve } from "node:path";
+import { firewallPlan, legacyLinuxFirewallRules, legacyWindowsFirewallPlan, LEGACY_FIREWALL_NOTE, ruleKey, shellLine, TRACKED_FIREWALL_NOTE, undoFirewallPlan, type LinuxFirewallRule, type Step } from "../firewall.ts";
 import { publicNetworks, thisOs as os } from "../help.ts";
 import * as sys from "../system.ts";
 import { confirm, receiver, report, runStep, type Run } from "./io.ts";
@@ -98,6 +99,7 @@ async function remove(bin: string): Promise<number> {
   const recorded = os === "linux" ? sys.readFirewallRules(bin) : undefined;
   const steps = undoFirewallPlan({ os, receiver: bin, port: sys.savedPort(bin), has: sys.onPath, active: sys.firewallActive, ...(recorded ? { recorded } : {}) });
   if (os === "linux") console.log(`  note: ${recorded ? TRACKED_FIREWALL_NOTE : LEGACY_FIREWALL_NOTE}`);
+  if (os === "win32") console.log("Older rules for this executable can be reviewed separately with `castable firewall -D --legacy`.");
   if (!steps.length) {
     console.log(recorded ? "No recorded firewall rules to remove." : "No firewall removal commands found.");
     return 0;
@@ -111,10 +113,43 @@ async function remove(bin: string): Promise<number> {
   return report(removeFirewallRules(bin, steps, recorded ?? [], "castable firewall -D"), "Castable's firewall rules are removed.");
 }
 
+async function removeLegacy(bin: string): Promise<number> {
+  if (os === "darwin") {
+    return report(["Use `castable firewall -D` to remove the executable's macOS firewall entry."], "");
+  }
+  let steps: Step[];
+  if (os === "win32") {
+    steps = [legacyWindowsFirewallPlan(resolve(bin))];
+    console.log("Legacy cleanup removes local rules for this exact executable, including first-run rules. Check with your administrator before removing any policy they set.");
+  } else {
+    console.log("Checking for older rules at the current TCP port and UDP 1900 (read-only; may ask for your password).");
+    const offline = sys.firewallActive("firewall-cmd") === false;
+    const firewalld = sys.onPath(offline ? "firewall-offline-cmd" : "firewall-cmd");
+    const zone = firewalld ? sys.firewalldZone(offline) : undefined;
+    const port = sys.savedPort(bin);
+    const tracked = new Set(sys.readFirewallRules(bin)?.map(ruleKey));
+    const matches = legacyLinuxFirewallRules(port, sys.onPath("ufw"), zone)
+      .filter((rule) => !tracked.has(ruleKey(rule)) && sys.firewallRuleExists(rule, offline));
+    steps = undoFirewallPlan({ os, receiver: bin, port, has: sys.onPath, active: () => !offline, recorded: matches });
+    console.log("Ownership of these older rules is unknown. Remove them only if you recognize them; check old ports and zones separately.");
+  }
+  if (!steps.length) {
+    console.log("No matching legacy firewall rules to remove.");
+    return 0;
+  }
+  showFirewallCommands(steps);
+  if (!(await confirm(false, "Remove the legacy firewall rules shown above?"))) {
+    console.log("Nothing changed.");
+    return 0;
+  }
+  return report(runSteps(steps, "castable firewall -D --legacy"), "Legacy firewall cleanup finished.");
+}
+
 export const firewall: Run = async (args) => {
   const bin = receiver();
   if (!bin) return 1;
   const f = parseFlags(args);
+  if (f.undo && f.rest.length === 1 && f.rest[0] === "--legacy") return removeLegacy(bin);
   if (f.rest.length) return report(["Unsupported firewall arguments. Select a trusted network in system settings; Castable does not change network profiles."], "");
   return f.undo ? remove(bin) : allow(bin);
 };

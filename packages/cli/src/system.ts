@@ -185,8 +185,8 @@ function queryFirewall(args: string[]): { status: number; output: string } {
   return { status: result.status, output: result.stdout.trim() };
 }
 
-export function firewalldZone(): string {
-  const result = queryFirewall(["firewall-cmd", "--get-default-zone"]);
+export function firewalldZone(offline = false): string {
+  const result = queryFirewall([offline ? "firewall-offline-cmd" : "firewall-cmd", "--get-default-zone"]);
   if (result.status !== 0 || !validFirewallZone(result.output)) throw new Error("Could not determine the firewalld default zone.");
   return result.output;
 }

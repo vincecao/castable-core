@@ -141,7 +141,7 @@ export function uninstallPlan(f: UninstallFacts): UninstallPlan {
     notes.push("The firewall rules are by port: if another app needs UDP 1900 (another DLNA or UPnP app), allow it again.");
   }
   if (f.os === "linux") notes.push(f.recorded ? TRACKED_FIREWALL_NOTE : LEGACY_FIREWALL_NOTE);
-  if (f.os === "win32") notes.push("Networks you set to Private stay Private (Settings › Network & internet).");
+  if (f.os === "win32") notes.push("Network profiles stay unchanged. To review rules from older Windows installs, run `castable firewall -D --legacy` before uninstalling.");
   if (f.os === "darwin") notes.push("Your terminal keeps its Local Network permission (System Settings › Privacy & Security › Local Network).");
   notes.push("The downloaded archive stays: delete it as you would any download.");
   return { firewall, reset: resetPlan(f, false), programs, extras, folder, notes };
