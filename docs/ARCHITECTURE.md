@@ -287,6 +287,24 @@ nothing else: draw `views` with `@castable/ui`, play `commands`, report events. 
 `castable-net` for `aarch64-linux-android` and `aarch64-apple-ios`. A desktop app, a phone app or a test fake all implement the same
 seam. The dispatch is generic (`run<P: Player>`), not `dyn`.
 
+`RouteAttempts` governs automatic retries at the same command/event seam for a
+product with multiple eligible playback routes. Core owns attempt identity and
+the retry rule. Products supply the eligible order and explicitly attest that
+the particular source can be opened again. A media type, HTTP URL or on-demand
+hint alone does not prove replayability. Only the typed unsupported-format
+outcome can retry automatically, and only before the provider reports that
+playback actually started. A provider can report ready and wait for Play
+without crossing that boundary.
+
+The product adapter associates provider events with an attempt, drops stale
+events before forwarding them to the session, and cleans up the previous
+provider before issuing the next Load. Failed or cancelled attempts hand back
+the route to clean up. Cancellation, a replacement cast and a route change
+invalidate the previous token. Provider names, eligibility and device
+compatibility stay with the product. Existing single-provider dispatch retains
+its behavior.
+
+
 ## 5. Players
 
 Desktop players are **data, not code**. `crates/castable-players/players.toml` lists each one:

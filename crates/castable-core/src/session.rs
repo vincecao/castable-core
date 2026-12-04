@@ -580,6 +580,29 @@ impl Session {
         }
     }
 
+    /// Reset provider-specific state after the routing adapter selects an eligible
+    /// pre-start retry. The cast generation and pending Play intent are preserved.
+    /// The adapter filters old attempt events and applies Stop before the new Load.
+    pub fn retry_route(&mut self, gen: Gen) -> Outcome {
+        let (cast, then) = match &self.phase {
+            Phase::Loading { cast, then, .. } if cast.gen == gen => (cast, *then),
+            Phase::Loaded { cast, playback } if cast.gen == gen => {
+                let then = if *playback == Playback::Playing { AfterLoad::Play } else { AfterLoad::Hold };
+                (cast, then)
+            }
+            _ => return Outcome::default(),
+        };
+        let (mut phase, mut commands) = Phase::load_generation(cast.media.clone(), then, gen);
+        if let Phase::Loading { cast: next, .. } = &mut phase {
+            next.position = cast.position;
+            next.rate = cast.rate;
+        }
+        let changed = !matches!(self.phase, Phase::Loading { .. }) || cast.can_seek() != !cast.media.is_live();
+        self.phase = phase;
+        commands.insert(0, PlayerCommand::Stop);
+        Outcome { commands, changed }
+    }
+
     pub fn handle(&mut self, input: Input) -> Result<Outcome, UpnpError> {
         let before = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
@@ -608,7 +631,10 @@ impl Phase {
     /// Starts loading `media` as a new generation.
     fn load(media: MediaDescriptor, then: AfterLoad, last_gen: &mut u64) -> (Phase, Vec<PlayerCommand>) {
         *last_gen += 1;
-        let gen = Gen(*last_gen);
+        Self::load_generation(media, then, Gen(*last_gen))
+    }
+
+    fn load_generation(media: MediaDescriptor, then: AfterLoad, gen: Gen) -> (Phase, Vec<PlayerCommand>) {
         let cast = Cast {
             gen,
             media: media.clone(),
