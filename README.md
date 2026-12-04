@@ -137,6 +137,8 @@ port rules for the local subnet on Private networks without changing profiles. O
 source-scoped IPv4 rules and offers to replace older unrestricted rules. Review the listed
 subnets and removals; on managed networks, ask your administrator first. `castable help` shows
 the steps for your OS.
+Review every detected subnet: a subnet is not proof of trust. If a listed subnet is not trusted,
+decline and configure only the trusted subnet by hand using `castable help`.
 Review the exact commands printed by `castable firewall` before answering **Yes**. Declining
 leaves settings unchanged. `castable firewall -D` and uninstall likewise preview removals and
 ask before changing the firewall. If cleanup fails, retry before deleting Castable.

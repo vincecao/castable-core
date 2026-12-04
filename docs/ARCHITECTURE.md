@@ -418,11 +418,10 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
   no subnet is found, it falls back to `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
   `169.254.0.0/16` and `100.64.0.0/10`. The command shows the source ranges even when the rules
   are already present. These rules do not override other firewall policy; use a trusted LAN.
-  All changes are previewed before confirmation. On Linux, the preview includes removal of
-  recorded unrestricted rules, owned rules for source ranges no longer selected, and exact
-  unrecorded matches for the current ports on the selected backend (default zone for firewalld).
-  After confirmation, scoped rules are added before old rules are removed. A failed migration
-  is reported rather than claiming the ports are scoped.
+  Linux migrates rules only in the selected backend and zone, and reports recorded unrestricted
+  rules left elsewhere. Unrecorded firewalld SSDP services require separate `-D --legacy`
+  confirmation. Existing scoped rules survive fallback when LAN discovery finds no subnet.
+  Before removing old rules, the CLI rechecks that all replacements exist.
   firewalld is changed directly in the saved and running stores, never by reloading (which
   would drop runtime-only rules). A rule is owned only after a successful add, and per store,
   so an equivalent scoped rule that already existed in one store is not claimed. The ledger
@@ -435,6 +434,8 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
   Linux adds (a `.pending` receipt) or Windows rules for a program path that no longer exists.
   `firewall -D --legacy` can also preview and remove unrecorded wide-open rules matching the
   current Linux ports and default zone, or older Windows rules for this exact executable.
+  Before downgrading to a CLI that predates scoped rules, run `castable firewall -D` with the
+  newer CLI: the older CLI does not recognize `v2-` records.
   Uninstall never assumes legacy ownership.
 - **players**: `install` runs the player's `install` from players.toml only when it is brew or
   winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the

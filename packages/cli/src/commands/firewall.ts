@@ -115,12 +115,14 @@ export async function reviewLeftovers(bin: string, recorded: readonly LinuxFirew
 async function allow(bin: string): Promise<number> {
   const stillPublic = os === "win32" ? publicNetworks(sys.windowsNetworkLines()) : [];
   const port = sys.savedPort(bin);
+  const detected = os === "linux" ? sys.lanSubnets(bin) : undefined;
   const plan = firewallPlan({ os, receiver: bin, port, has: sys.onPath, active: sys.firewallActive,
-    ...(os === "linux" ? { lanSubnets: sys.lanSubnets(bin) } : {}),
+    ...(detected ? { lanSubnets: detected } : {}),
   });
   let zone: string | undefined;
   const subnets = new Set<string>();
   const steps: { command: Step; rule?: LinuxFirewallRule }[] = [];
+  const desired: LinuxFirewallRule[] = [];
   if (plan.steps.some((step) => step.linux?.kind === "add")) console.log("Checking current firewall settings (read-only; may ask for your password).");
   for (const step of plan.steps) {
     if (step.linux?.kind !== "add") {
@@ -132,6 +134,7 @@ async function allow(bin: string): Promise<number> {
     const rule: LinuxFirewallRule = target.backend === "ufw"
       ? target
       : { ...target, zone: zone ??= sys.firewalldZone() };
+    desired.push(rule);
     if (alreadyAllowed(rule)) {
       console.log(`Already configured: ${step.say}.`);
       continue;
@@ -141,24 +144,35 @@ async function allow(bin: string): Promise<number> {
   }
   for (const note of plan.notes) console.log(`  · ${note}`);
   const usesUfw = plan.steps.some((step) => step.linux?.kind === "add" && step.linux.target.backend === "ufw");
+  const deferred: string[] = [];
   let oldRecords: LinuxFirewallRule[] = [];
   let migration: Step[] = [];
-  if (usesUfw || zone) {
+  if (os === "linux") {
     const recorded = sys.readFirewallRules(bin) ?? [];
-    const offline = !zone && firewalldOffline(recorded);
-    const available = recorded.filter((rule) => sys.onPath(rule.backend === "ufw"
-      ? "ufw" : offline ? "firewall-offline-cmd" : "firewall-cmd"));
-    const replacements = linuxMigrationPlan(available, legacyLinuxRemovalTargets(port, usesUfw, zone, offline), offline, subnets);
+    const selected = recorded.filter((rule) => rule.backend === "ufw" ? usesUfw : rule.zone === zone);
+    if (recorded.some((rule) => !rule.cidr && !selected.includes(rule))) {
+      deferred.push("Recorded unrestricted rules outside the selected backend or zone were left unchanged. Review them with `castable firewall -D` before using Castable.");
+    }
+    const owned = new Set(linuxRemovalTargets(selected, false).map(removalKey));
+    const candidates = legacyLinuxRemovalTargets(port, usesUfw, zone, false).filter((target) => {
+      // The shared firewalld service can also be used by another app or allow IPv6.
+      if (target.backend !== "firewalld" || target.port || target.legacySsdpPort || owned.has(removalKey(target))) return true;
+      if (removalExists(target) && !deferred.some((note) => note.includes("--legacy"))) {
+        deferred.push("An unrecorded firewalld SSDP service was left unchanged. Review it separately with `castable firewall -D --legacy`.");
+      }
+      return false;
+    });
+    const replacements = linuxMigrationPlan(selected, candidates, false, detected?.some((cidr) => subnets.has(cidr)) ? subnets : undefined);
     oldRecords = replacements.records;
     migration = replacements.steps.filter((step) => step.linux?.kind === "remove" && removalExists(step.linux.target));
     if (zone) console.log(`firewalld zone: ${zone}. The saved and running configurations are changed without a reload.`);
   }
   if (!steps.length && !migration.length) {
-    const problems = sys.forgetFirewallRules(bin, oldRecords);
+    const problems = [...sys.forgetFirewallRules(bin, oldRecords), ...deferred];
     return problems.length ? report(problems, "") : 0;
   }
   if (migration.length) {
-    console.log("After adding scoped rules, Castable will remove older, unrestricted rules and saved rules for source ranges no longer selected. Unrecorded matches might belong to another app or administrator; check the commands before confirming.");
+    console.log("After adding scoped rules, Castable will remove the older rules shown below. Unrecorded matches might belong to another app or administrator; check the commands before confirming.");
   }
   showFirewallCommands([...steps.map(({ command }) => command), ...migration]);
   if (!(await confirm(false, "Apply the firewall commands shown above?"))) {
@@ -176,8 +190,11 @@ async function allow(bin: string): Promise<number> {
       return 1;
     }
   }
-  const problems = removeFirewallRules(bin, migration, oldRecords, "castable firewall");
-  if (problems.length) return report(problems, ""); // A wide-open rule may remain; don't report success.
+  if (migration.length && desired.some((rule) => !alreadyAllowed(rule))) {
+    return report(["Scoped rules changed while applying the plan. Older rules were left in place; run `castable firewall` again."], "");
+  }
+  const problems = [...removeFirewallRules(bin, migration, oldRecords, "castable firewall"), ...deferred];
+  if (problems.length) return report(problems, "");
   console.log(publicLeftMessage(stillPublic) ?? "Firewall rules saved. Test discovery from the sender.");
   return 0;
 }

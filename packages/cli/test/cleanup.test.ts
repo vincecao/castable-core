@@ -76,6 +76,7 @@ test("Linux migration removes exact old shapes and obsolete sources, never the c
     { backend: "ufw", port: 0, cidr: "198.51.100.0/24" },
     { backend: "firewalld", port: 49000, zone: "old-zone", scope: "runtime" },
   ], candidates, false, new Set([scoped.cidr]));
+  assert.deepEqual(linuxMigrationPlan([scoped], [], false, undefined), { steps: [], records: [] }, "fallback must not retire known LAN rules");
   assert.deepEqual(migration.steps.map((step) => step.args), [
     ["ufw", "delete", "allow", "51000/tcp"],
     ["ufw", "delete", "allow", "from", "198.51.100.0/24", "to", "any", "port", "1900", "proto", "udp"],

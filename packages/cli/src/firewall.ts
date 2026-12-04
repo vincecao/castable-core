@@ -363,9 +363,9 @@ export function legacyLinuxRemovalTargets(port: number | undefined, hasUfw: bool
 
 /** Replace unrestricted rules and owned rules for source ranges no longer selected. */
 export function linuxMigrationPlan(
-  recorded: readonly LinuxFirewallRule[], candidates: readonly LinuxFirewallRemoval[], offline: boolean, subnets: ReadonlySet<string>,
+  recorded: readonly LinuxFirewallRule[], candidates: readonly LinuxFirewallRemoval[], offline: boolean, subnets: ReadonlySet<string> | undefined,
 ): { steps: Step[]; records: LinuxFirewallRule[] } {
-  const records = recorded.filter((rule) => !rule.cidr || !subnets.has(rule.cidr));
+  const records = recorded.filter((rule) => !rule.cidr || (subnets !== undefined && !subnets.has(rule.cidr)));
   const targets = linuxRemovalTargets(records, offline);
   const unique = new Map([...targets, ...candidates].map((target) => [removalKey(target), target]));
   return { steps: [...unique.values()].map(linuxRemovalStep), records };
