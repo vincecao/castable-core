@@ -747,9 +747,24 @@ mod tests {
             r.on_screen(seek(gen, 35, 30)).unwrap().commands,
             [PlayerCommand::SeekBuffered { id: 3, from: seconds(35), to: seconds(30) }]
         );
+        // Both endpoints are still retained, but a new gap separates them.
+        r.on_player(PlayerEvent::BufferedSeekRanges {
+            gen,
+            ranges: vec![
+                crate::BufferedRange { start: seconds(25), end: seconds(31) },
+                crate::BufferedRange { start: seconds(33), end: seconds(38) },
+            ],
+        });
+        r.on_player(finish(gen, 3, 30));
+        assert_eq!(serde_json::to_value(r.view()).unwrap()["positionSecs"], 35.0);
+        assert!(r.on_screen(seek(gen, 35, 30)).unwrap().commands.is_empty());
+        assert_eq!(
+            r.on_screen(seek(gen, 35, 38)).unwrap().commands,
+            [PlayerCommand::SeekBuffered { id: 4, from: seconds(35), to: seconds(38) }]
+        );
         r.act(Action::Stop).unwrap();
         assert_eq!(r.act(Action::Play).unwrap().commands, [PlayerCommand::Play]);
-        r.on_player(finish(gen, 3, 30));
+        r.on_player(finish(gen, 4, 38));
         assert_eq!(serde_json::to_value(r.view()).unwrap()["positionSecs"], 0.0);
 
         r.act(source).unwrap();

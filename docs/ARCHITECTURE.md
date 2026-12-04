@@ -129,7 +129,7 @@ against its latest retention state before seeking.
 
 Only one buffered seek is pending at a time. `BufferedSeekFinished` clears it
 when its `id` matches and updates the position if the player confirms a position
-and no newer range snapshot evicted the target. An eviction abandons the target
+and the origin and target have remained in the same retained range. An eviction or gap abandons the target
 while the adapter finishes the outstanding command. Stop and replacement
 abandon the command and its completion. If embedded mpv does not confirm in
 time, it reads `time-pos` back before accepting another buffered seek.

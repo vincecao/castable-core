@@ -45,7 +45,8 @@ impl BufferedRange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BufferedSeek {
     id: u64,
-    // Eviction abandons the target, but the player still owes a completion.
+    from: Duration,
+    // Eviction or a gap abandons the target, but the player still owes a completion.
     target: Option<Duration>,
 }
 
@@ -790,7 +791,7 @@ impl Phase {
                 {
                     cast.buffered_seek_serial += 1;
                     let id = cast.buffered_seek_serial;
-                    cast.buffered_seek_pending = Some(BufferedSeek { id, target: Some(to) });
+                    cast.buffered_seek_pending = Some(BufferedSeek { id, from, target: Some(to) });
                     vec![PlayerCommand::SeekBuffered { id, from, to }]
                 } else {
                     vec![]
@@ -889,7 +890,9 @@ impl Phase {
             (Phase::Loaded { mut cast, playback }, PlayerEvent::BufferedSeekRanges { ranges, .. }) => {
                 if !cast.can_seek() {
                     if let Some(seek) = &mut cast.buffered_seek_pending {
-                        seek.target = seek.target.filter(|target| ranges.iter().any(|range| range.contains(*target)));
+                        seek.target = seek.target.filter(|target| {
+                            ranges.iter().any(|range| range.contains(seek.from) && range.contains(*target))
+                        });
                     }
                     cast.buffered_seek_ranges = ranges;
                 }
@@ -899,8 +902,12 @@ impl Phase {
                 // A completion from before a Stop belongs to a seek already abandoned.
                 if let Some(seek) = cast.buffered_seek_pending.filter(|seek| seek.id == id) {
                     cast.buffered_seek_pending = None;
-                    if let Some(position) = position.filter(|_| seek.target.is_some()) {
-                        cast.position = position;
+                    if let Some((target, position)) = seek.target.zip(position) {
+                        if cast.buffered_ranges().iter().any(|range| {
+                            range.contains(seek.from) && range.contains(target) && range.contains(position)
+                        }) {
+                            cast.position = position;
+                        }
                     }
                 }
                 (Phase::Loaded { cast, playback }, vec![])
