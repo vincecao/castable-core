@@ -24,6 +24,10 @@ pub enum Msg {
         reply: oneshot::Sender<Result<Out, UpnpError>>,
     },
     Player(PlayerEvent),
+    RetryRoute {
+        permit: castable_core::routing::RouteRetry,
+        accepted: oneshot::Sender<bool>,
+    },
     Screen(ScreenCommand),
     /// A player key, turned into a press on what's shown now.
     Key(PlayerKey),
@@ -145,6 +149,12 @@ impl Actor {
                 }
                 let reply = self.renderer.on_player(event);
                 self.apply(reply);
+            }
+            Msg::RetryRoute { permit, accepted } => {
+                let reply = self.renderer.retry_route(permit);
+                let queued = !reply.commands.is_empty();
+                self.apply(reply);
+                let _ = accepted.send(queued);
             }
             Msg::Screen(ScreenCommand { command: ScreenAction::SetSleepTimer { minutes }, .. }) => {
                 tracing::info!(command = "sleep_timer", minutes, "screen press");

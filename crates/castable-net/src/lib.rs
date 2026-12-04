@@ -147,6 +147,15 @@ impl Handle {
         let _ = self.actor.send(actor::Msg::Player(event));
     }
 
+    /// Re-enter loading after the route plan approved a pre-start retry.
+    /// The command stream emits Stop for the old route, then Load for the
+    /// selected route. Keep dropping events from the old attempt.
+    /// Returns false if the cast was stopped, replaced or closed first.
+    pub async fn retry_route(&self, permit: castable_core::routing::RouteRetry) -> bool {
+        let (accepted, result) = oneshot::channel();
+        self.actor.send(actor::Msg::RetryRoute { permit, accepted }).is_ok() && result.await.unwrap_or(false)
+    }
+
     /// A press on the receiver's own screen (a button, a TV remote, a key).
     pub fn screen_command(&self, press: ScreenCommand) {
         let _ = self.actor.send(actor::Msg::Screen(press));

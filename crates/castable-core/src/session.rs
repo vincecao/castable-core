@@ -502,11 +502,12 @@ pub struct Outcome {
 pub struct Session {
     phase: Phase,
     last_gen: u64,
+    route_retry_cancelled: bool,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self { phase: Phase::Idle, last_gen: 0 }
+        Self { phase: Phase::Idle, last_gen: 0, route_retry_cancelled: false }
     }
 }
 
@@ -580,8 +581,42 @@ impl Session {
         }
     }
 
+    /// Reset provider-specific state after the routing adapter selects an eligible
+    /// pre-start retry. The cast generation and pending Play intent are preserved.
+    /// The adapter filters old attempt events and applies Stop before the new Load.
+    pub fn retry_route(&mut self, permit: crate::routing::RouteRetry) -> Outcome {
+        let gen = permit.cast();
+        if self.route_retry_cancelled {
+            return Outcome::default();
+        }
+        let (cast, then) = match &self.phase {
+            Phase::Loading { cast, then, .. } if cast.gen == gen => (cast, *then),
+            Phase::Loaded { cast, playback } if cast.gen == gen => {
+                let then = if *playback == Playback::Playing { AfterLoad::Play } else { AfterLoad::Hold };
+                (cast, then)
+            }
+            _ => return Outcome::default(),
+        };
+        let (mut phase, mut commands) = Phase::load_generation(cast.media.clone(), then, gen);
+        if let Phase::Loading { cast: next, .. } = &mut phase {
+            next.position = cast.position;
+            next.rate = cast.rate;
+            next.unseekable = cast.unseekable;
+        }
+        let changed = !matches!(self.phase, Phase::Loading { .. });
+        self.phase = phase;
+        commands.insert(0, PlayerCommand::Stop);
+        Outcome { commands, changed }
+    }
+
     pub fn handle(&mut self, input: Input) -> Result<Outcome, UpnpError> {
         let before = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
+        let current_gen = self.cast().map(|cast| cast.gen);
+        let stop = match &input {
+            Input::Sender(SenderCommand::Stop) => true,
+            Input::Screen(ScreenCommand { gen, command: ScreenAction::Stop }) => current_gen == Some(*gen),
+            _ => false,
+        };
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
         let (phase, result) = match input {
             Input::Sender(cmd) => phase.on_sender(cmd, &mut self.last_gen),
@@ -597,6 +632,11 @@ impl Session {
         // A refusal hands the phase back unchanged, so there is nothing to restore.
         self.phase = phase;
         let commands = result?;
+        if self.cast().map(|cast| cast.gen) != current_gen {
+            self.route_retry_cancelled = false;
+        } else if stop {
+            self.route_retry_cancelled = true;
+        }
         let after = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         Ok(Outcome { commands, changed: before != after })
     }
@@ -608,7 +648,10 @@ impl Phase {
     /// Starts loading `media` as a new generation.
     fn load(media: MediaDescriptor, then: AfterLoad, last_gen: &mut u64) -> (Phase, Vec<PlayerCommand>) {
         *last_gen += 1;
-        let gen = Gen(*last_gen);
+        Self::load_generation(media, then, Gen(*last_gen))
+    }
+
+    fn load_generation(media: MediaDescriptor, then: AfterLoad, gen: Gen) -> (Phase, Vec<PlayerCommand>) {
         let cast = Cast {
             gen,
             media: media.clone(),

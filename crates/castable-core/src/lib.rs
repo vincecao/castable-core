@@ -12,6 +12,7 @@ mod errors;
 pub mod keys;
 mod media_info;
 mod renderer;
+pub mod routing;
 pub mod service;
 mod session;
 pub mod soap;

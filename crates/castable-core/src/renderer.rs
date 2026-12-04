@@ -252,13 +252,20 @@ impl Renderer {
         self.drive(Input::Player(event)).unwrap_or_default()
     }
 
+    pub fn retry_route(&mut self, permit: crate::routing::RouteRetry) -> Reply {
+        Self::transport_reply(self.session.retry_route(permit))
+    }
+
     fn drive(&mut self, input: Input) -> Result<Reply, UpnpError> {
-        let outcome = self.session.handle(input)?;
-        Ok(Reply {
+        self.session.handle(input).map(Self::transport_reply)
+    }
+
+    fn transport_reply(outcome: crate::Outcome) -> Reply {
+        Reply {
             out: vec![],
             commands: outcome.commands,
             notify: if outcome.changed { vec![Service::AvTransport] } else { vec![] },
-        })
+        }
     }
 
     fn mixer(&mut self, cmd: PlayerCommand, changed: bool, apply: impl FnOnce(&mut Self)) -> Reply {
