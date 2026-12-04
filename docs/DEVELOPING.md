@@ -48,7 +48,12 @@ To publish, open **Actions → Bump version → Run workflow** on GitHub and pic
 `major`. It bumps the version in `packages/cli`, `packages/protocol`, `Cargo.toml` and `Cargo.lock`
 (`scripts/bump-version.mjs`), commits "Release vX.Y.Z" to `main`, tags it, then runs
 `.github/workflows/release.yml`. That builds macOS (arm64, x64), Linux (x64, arm64) and Windows
-(x64), checks each starts, and creates the GitHub release with the archives and `SHA256SUMS`.
+(x64), checks each starts, and creates the GitHub release with the archives and `SHA256SUMS`. Each file is attested
+(`actions/attest-build-provenance`): verify a download with
+`gh attestation verify <file> --repo <owner>/castable-core`, which shows it was built by this
+workflow, not only that it is intact. The archives are not yet Authenticode-signed (Windows) or
+notarized (macOS); do both before public launch, since the setup wizard runs `sudo` firewall steps.
+Workflow actions are pinned to commit SHAs with the version in a comment; Dependabot bumps them.
 Untick "Also build and publish the release" to only bump and tag; to publish that tag later, open
 **Actions → Release → Run workflow** and type it in the "tag" box (for example `v0.0.2`).
 

@@ -33,11 +33,11 @@ jobs:
       - name: Only from main
         if: github.ref != 'refs/heads/main'
         run: echo "Run this from main, not ${{ github.ref_name }}." && exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Bump
@@ -71,3 +71,5 @@ jobs:
       tag: ${{ needs.bump.outputs.tag }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
