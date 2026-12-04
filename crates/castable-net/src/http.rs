@@ -14,6 +14,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_BODY: usize = 256 * 1024;
+/// How long a control request may take to send its body once its headers are in. hyper's header
+/// timeout ends at the headers, so without this a client that announces a body and never sends
+/// it (or a phone that drops off Wi-Fi mid-request) would hold one of the few connection slots
+/// for good.
+const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct Ctx {
     /// The device as it is now: `Handle::rename` changes it.
@@ -55,13 +60,23 @@ pub async fn handle(
     let started = std::time::Instant::now();
     let path = req.uri().path().to_string();
     let method = req.method().clone();
-    let resp = match route(&method, &path) {
-        Route::Description => xml(StatusCode::OK, ctx.device.borrow().description_xml()),
-        Route::Scpd(service) => xml(StatusCode::OK, service.scpd()),
-        Route::Control(service) => control(service, req, &ctx, peer).await,
-        Route::Subscribe(service) => subscribe(service, &req, &ctx, peer).await,
-        Route::Unsubscribe => unsubscribe(&req, &ctx).await,
-        Route::NotFound => empty(StatusCode::NOT_FOUND),
+    let route = route(&method, &path);
+    let changes_state = matches!(route, Route::Control(_) | Route::Subscribe(_) | Route::Unsubscribe);
+    let resp = if changes_state && from_a_web_page(&req) {
+        // A cast app sends no Origin; a browser always does on a POST,
+        // cross-site or after DNS rebinding. Without this, any web page a
+        // person on the LAN opens could cast to, stop or crash the receiver.
+        tracing::info!(peer = %peer.ip(), path = %path, "control refused: request came from a web page");
+        empty(StatusCode::FORBIDDEN)
+    } else {
+        match route {
+            Route::Description => xml(StatusCode::OK, ctx.device.borrow().description_xml()),
+            Route::Scpd(service) => xml(StatusCode::OK, service.scpd()),
+            Route::Control(service) => control(service, req, &ctx, peer).await,
+            Route::Subscribe(service) => subscribe(service, &req, &ctx, peer).await,
+            Route::Unsubscribe => unsubscribe(&req, &ctx).await,
+            Route::NotFound => empty(StatusCode::NOT_FOUND),
+        }
     };
     tracing::debug!(
         peer = %peer.ip(),
@@ -77,9 +92,13 @@ pub async fn handle(
 async fn control(service: Service, req: Request<Incoming>, ctx: &Ctx, peer: std::net::SocketAddr) -> Resp {
     // Which phone and app sent it: worth a line on every cast.
     let agent = header(&req, "user-agent").unwrap_or("").to_owned();
-    let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
-        Ok(b) => String::from_utf8_lossy(&b.to_bytes()).into_owned(),
-        Err(_) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
+    let body = match tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), MAX_BODY).collect()).await {
+        Ok(Ok(b)) => String::from_utf8_lossy(&b.to_bytes()).into_owned(),
+        Ok(Err(_)) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => {
+            tracing::info!(peer = %peer.ip(), service = service.id(), "control refused: the request body didn't arrive in time");
+            return empty(StatusCode::REQUEST_TIMEOUT);
+        }
     };
     let result = async {
         let call = soap::parse_request(&body).inspect_err(|e| {
@@ -103,6 +122,17 @@ async fn control(service: Service, req: Request<Incoming>, ctx: &Ctx, peer: std:
         Ok(xml_body) => with_ext(xml(StatusCode::OK, xml_body)),
         Err(e) => xml(StatusCode::INTERNAL_SERVER_ERROR, soap::fault(&e)),
     }
+}
+
+/// Whether a web page sent the request. Browsers add `Origin` to every POST
+/// (and to the preflight a SUBSCRIBE would need), and a page can't remove it.
+/// A browser extension the person installed (its own `chrome-extension://`,
+/// `moz-extension://` or `safari-web-extension://` origin) is a sender like
+/// an app and may cast; `null` (a sandboxed frame, a `data:` page) may not.
+fn from_a_web_page<B>(req: &Request<B>) -> bool {
+    let Some(origin) = req.headers().get(hyper::header::ORIGIN) else { return false };
+    let origin = origin.to_str().unwrap_or("null").trim().to_ascii_lowercase();
+    !["chrome-extension://", "moz-extension://", "safari-web-extension://"].iter().any(|s| origin.starts_with(s))
 }
 
 fn header<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
@@ -169,4 +199,21 @@ fn with_server(mut r: Resp, device: &DeviceInfo) -> Resp {
         r.headers_mut().insert(SERVER, v);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_from_web_pages_are_recognised() {
+        let with_origin = |o: &str| Request::post("/").header("Origin", o).body(()).unwrap();
+        assert!(!from_a_web_page(&Request::post("/").body(()).unwrap()), "a cast app sends no Origin");
+        for page in ["https://site.example", "http://192.0.2.5:8080", "null", "NULL"] {
+            assert!(from_a_web_page(&with_origin(page)), "{page}");
+        }
+        for extension in ["chrome-extension://abcdef", "moz-extension://1234", "safari-web-extension://x"] {
+            assert!(!from_a_web_page(&with_origin(extension)), "{extension}");
+        }
+    }
 }

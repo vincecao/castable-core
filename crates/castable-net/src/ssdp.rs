@@ -18,6 +18,26 @@ pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 pub const PORT: u16 = 1900;
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(15 * 60);
 const RESCAN_EVERY: Duration = Duration::from_secs(30);
+/// Searches answered at once (each waits up to 500 ms before replying). Past
+/// this a flood of M-SEARCH packets is dropped instead of queueing tasks.
+const MAX_PENDING_REPLIES: usize = 32;
+
+/// Whether an M-SEARCH may be answered: it came from a private, shared
+/// (CGNAT), link-local or loopback address. SSDP is LAN-only; answering a
+/// public address would make the receiver a reflector for spoofed searches
+/// (SSDP amplification) wherever port 1900 is reachable from the internet.
+fn is_local_peer(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || v4.is_link_local() || v4.is_loopback() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments()[0];
+            v6.is_loopback() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80
+        }
+    }
+}
 
 type Networks = BTreeMap<String, Ipv4Addr>;
 
@@ -202,6 +222,7 @@ pub async fn run(
         let (announce_now, rejoin) = tokio::select! {
             r = socket.recv_from(&mut buf) => {
                 let Ok((n, peer)) = r else { continue };
+                if !is_local_peer(peer.ip()) || pending_replies.len() >= MAX_PENDING_REPLIES { continue }
                 let Some(search) = parse_search(&String::from_utf8_lossy(&buf[..n])) else { continue };
                 let Some(ip) = local_ip_for(peer.ip()) else { continue };
                 if !matches!(ip, IpAddr::V4(ip) if serves(http.ipv4, ip)) { continue }
@@ -289,5 +310,25 @@ mod tests {
         assert!(joined.is_empty());
         sync_groups(&socket, &mut joined, &now, false);
         assert!(joined.is_empty());
+    }
+
+    #[test]
+    fn only_local_addresses_are_answered() {
+        for local in [
+            "192.168.1.20",
+            "10.0.0.5",
+            "172.16.3.4",
+            "100.64.0.9",
+            "169.254.1.1",
+            "127.0.0.1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:192.168.1.20",
+        ] {
+            assert!(is_local_peer(local.parse().unwrap()), "{local}");
+        }
+        for public in ["192.0.2.10", "203.0.113.8", "100.128.0.1", "2001:db8::1", "::ffff:203.0.113.8"] {
+            assert!(!is_local_peer(public.parse().unwrap()), "{public}");
+        }
     }
 }

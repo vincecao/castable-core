@@ -409,8 +409,22 @@ pub fn upnp_speed(rate: f64) -> String {
 /// `0.0.0.0`) is refused, so a phone can't point the player at services
 /// listening only locally. (A public name that resolves to loopback isn't
 /// caught: that needs a lookup.)
+///
+/// Players read a URL two ways: browsers and WebViews by the WHATWG URL
+/// standard (which drops tabs and newlines, reads `\` as `/`, decodes `%XX`
+/// and maps full-width characters in the host), FFmpeg-based players by
+/// splitting at the last `@` before the first `/`. The host is checked both
+/// ways, and control characters (tabs and newlines among them) and `\` are refused outright, so
+/// no spelling is loopback to one player and remote to this check.
 pub fn web_url(uri: &str) -> Option<&str> {
     let url = uri.trim();
+    if url.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || whatwg_host_is_this_computer(&parsed)? {
+        return None;
+    }
     let rest = ["https://", "http://"].iter().find_map(|scheme| {
         let n = scheme.len();
         (url.is_char_boundary(n.min(url.len())) && url.len() >= n && url[..n].eq_ignore_ascii_case(scheme))
@@ -423,6 +437,19 @@ pub fn web_url(uri: &str) -> Option<&str> {
         None => host_port.split(':').next().unwrap_or_default(),
     };
     (!host.is_empty() && !is_this_computer(host)).then_some(url)
+}
+
+/// The host as a browser reads it: `None` when there is none.
+fn whatwg_host_is_this_computer(url: &url::Url) -> Option<bool> {
+    use url::Host;
+    Some(match url.host()? {
+        Host::Domain(d) => is_this_computer(d),
+        Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Host::Ipv6(ip) => {
+            let ip = std::net::IpAddr::V6(ip).to_canonical();
+            ip.is_loopback() || ip.is_unspecified()
+        }
+    })
 }
 
 fn is_this_computer(host: &str) -> bool {
@@ -493,6 +520,21 @@ mod tests {
             "http://[::1]:8080/x",
             "http://[::ffff:127.0.0.1]/x",
             "http://user@127.0.0.1/x",
+            // Loopback to a browser or WebView player (WHATWG URL), remote to a naive split.
+            "http://127.0.0.1\\@cdn.example.com/x",
+            "http://loc\talhost:8080/x",
+            "http://127.0.0.1\n.example/x",
+            "http://%6c%6fcalhost/x",
+            "http://%31%32%37.0.0.1/x",
+            "http://\u{ff11}\u{ff12}\u{ff17}.0.0.1/x",
+            "http://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/x",
+            "http://127.0.0.1\u{3002}/x",
+            "http://127.0.0.1%2e/x",
+            "http://loc alhost/x",
+            "http://[0:0:0:0:0:0:0:1]/x",
+            "http://[::ffff:7f00:1]/x",
+            // Remote to a browser, loopback to FFmpeg's split at the last `@`.
+            "http://cdn.example.com\\@127.0.0.1/x",
         ] {
             let e = r.act(Action::SetUri { uri: bad.into(), metadata: String::new() });
             assert!(matches!(e, Err(UpnpError::InvalidArgs)), "{bad} was accepted");
@@ -503,6 +545,9 @@ mod tests {
             "http://[2001:db8::1]/a.mp4",
             "http://例.example/a.mp4",
             "http://cafe.example/a.mp4",
+            // Spaces in a path or query are common in file names, CJK ones included.
+            "http://cdn.example.com/My Video.mp4",
+            "http://cdn.example.com/\u{7b2c}\u{3000}1\u{96c6}.mp4?title=Episode 1",
         ] {
             assert!(r.act(Action::SetUri { uri: good.into(), metadata: String::new() }).is_ok(), "{good} was refused");
         }
