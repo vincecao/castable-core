@@ -61,15 +61,17 @@ jobs:
           # Both or neither, so main never says a version that has no tag.
           git push --atomic origin HEAD:main "refs/tags/$TAG"
 
-  # A tag pushed with the workflow's own token doesn't start other workflows,
-  # so call the release directly.
+  # GITHUB_TOKEN tag pushes don't trigger workflows. An explicit dispatch at
+  # the tag does, and gives the attestation the same source SHA as the build.
   release:
     needs: bump
     if: inputs.release
-    uses: ./.github/workflows/release.yml
-    with:
-      tag: ${{ needs.bump.outputs.tag }}
+    runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      actions: write
+    steps:
+      - name: Dispatch release at the new tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.bump.outputs.tag }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f publish=true
