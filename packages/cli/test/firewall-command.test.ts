@@ -30,7 +30,7 @@ test("firewall records accumulate per rule across runs and clear on successful c
     const receiver = join(dir, "receiver");
     writeFileSync(receiver, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ configDir: dir })}'\n`, { mode: 0o700 });
     const old = { backend: "firewalld", port: 50000, zone: "home-net" } as const;
-    const current = { backend: "ufw", port: 51000 } as const;
+    const current = { backend: "ufw", port: 51000, cidr: "198.51.100.128/25" } as const;
     assert.equal(readFirewallRules(receiver), undefined);
     const interrupted = prepareFirewallRule(receiver, old);
     assert.deepEqual(readFirewallRules(receiver), [], "pending attempts are never owned");
@@ -71,7 +71,7 @@ test("firewall inspection detects existing UFW rules and queries the explicit fi
     const sudo = join(dir, "sudo");
     writeFileSync(sudo, `#!/bin/sh
 case "$*" in
-  "env LC_ALL=C ufw show added") printf "Added user rules:\\nufw allow 1900/udp comment 'DLNA'\\n" ;;
+  "env LC_ALL=C ufw show added") printf "Added user rules:\\nufw allow 1900/udp comment 'DLNA'\\nufw allow from 192.0.2.0/24 to any port 50000 proto tcp\\nufw allow from 203.0.113.8 to any port 1900 proto udp\\n" ;;
   "env LC_ALL=C firewall-cmd --get-default-zone") printf "home-net\\n" ;;
   "env LC_ALL=C firewall-cmd --permanent --zone=home-net --query-service=ssdp") printf "yes\\n" ;;
   "env LC_ALL=C firewall-cmd --permanent --zone=home-net --query-port=50000/tcp") printf "no\\n"; exit 1 ;;
@@ -84,6 +84,10 @@ esac
     process.env.PATH = dir;
     assert.equal(firewallRuleExists({ backend: "ufw", port: 0 }), true);
     assert.equal(firewallRuleExists({ backend: "ufw", port: 50000 }), false);
+    assert.equal(firewallRuleExists({ backend: "ufw", port: 50000, cidr: "192.0.2.0/24" }), true);
+    assert.equal(firewallRuleExists({ backend: "ufw", port: 50000, cidr: "198.51.100.0/24" }), false);
+    assert.equal(firewallRuleExists({ backend: "ufw", port: 0, cidr: "192.0.2.0/24" }), false, "a bare rule cannot satisfy a scoped query");
+    assert.equal(firewallRuleExists({ backend: "ufw", port: 0, cidr: "203.0.113.8/32" }), true);
     const zone = firewalldZone();
     assert.equal(zone, "home-net");
     assert.equal(firewallRuleExists({ backend: "firewalld", zone, port: 0 }), true);
@@ -103,7 +107,7 @@ esac
 test("saved firewall rules require a zone only for firewalld", () => {
   assert.deepEqual(parseRuleKey("firewalld-50000-home-net"), { backend: "firewalld", port: 50000, zone: "home-net" });
   assert.deepEqual(parseRuleKey("ufw-0"), { backend: "ufw", port: 0 });
-  for (const key of ["firewalld-50000", "firewalld-50000-../home", "ufw-50000-home", "ufw-65536"]) {
+  for (const key of ["firewalld-50000", "firewalld-50000-../home", "ufw-50000-home", "ufw-65536", "v2-ufw-0@0.0.0.0-0", "v2-ufw-0@192.0.2.0-33", "v2-ufw-0@192.0.300.0-24"]) {
     assert.equal(parseRuleKey(key), null);
   }
 });

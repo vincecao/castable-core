@@ -16,8 +16,9 @@ test("each OS gets its own firewall steps, with the receiver's real path", () =>
   assert.match(mac, /Local Network/);
 
   const linux = networkHelp({ os: "linux", receiver: null, port: 50000 });
-  assert.match(linux, /sudo ufw allow 50000\/tcp/);
-  assert.match(linux, /--add-service=ssdp[^\n]*\n[^\n]*--add-port=50000\/tcp/);
+  assert.match(linux, /sudo ufw allow from 192\.0\.2\.0\/24 to any port 50000 proto tcp/);
+  assert.match(linux, /--add-rich-rule=rule family="ipv4" source address="192\.0\.2\.0\/24" port port="1900" protocol="udp" accept/);
+  assert.match(linux, /port port="50000" protocol="tcp" accept/);
 });
 
 test("help shows exactly what `castable firewall` runs, so the two can't drift", () => {

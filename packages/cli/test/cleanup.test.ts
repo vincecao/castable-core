@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { encodePs, firewallPlan, legacyLinuxFirewallRules, legacyWindowsFirewallPlan, linuxRemovalTargets, parseRuleKey, ruleKey, staleWindowsFirewallPlan, staleWindowsRules, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
+import { encodePs, firewallPlan, legacyLinuxRemovalTargets, legacyWindowsFirewallPlan, linuxMigrationPlan, linuxRemovalTargets, parseRuleKey, ruleKey, staleWindowsFirewallPlan, staleWindowsRules, undoFirewallPlan, windowsAdminLines } from "../src/firewall.ts";
 import { resetPlan, uninstallPlan, type UninstallFacts } from "../src/cleanup.ts";
 
 const none = () => false;
@@ -27,36 +27,88 @@ test("Windows firewall limits Castable media ingress to Private local subnets", 
   assert.notDeepEqual(undoFirewallPlan({ ...facts, receiver: "C:\\Other\\castable-receiver.exe" })[0]!.preview, cleanup!.preview);
 });
 
-test("legacy cleanup is restricted to the selected executable or media port and zone", () => {
+test("legacy Windows cleanup is restricted to the selected executable", () => {
   const legacy = legacyWindowsFirewallPlan("C:\\Ann's PC\\castable-receiver.exe", ["{reviewed-id}", "Ann's rule"]);
   assert.match(legacy.preview!.join("\n"), /ExpandEnvironmentVariables\(\$_\.Program\) -eq 'C:\\Ann''s PC\\castable-receiver.exe'/);
   assert.match(legacy.preview!.join("\n"), /\$_\.Name -in @\('\{reviewed-id\}','Ann''s rule'\)/);
   assert.doesNotMatch(legacy.preview!.join("\n"), /-like|Set-NetConnectionProfile/);
-  assert.deepEqual(legacyLinuxFirewallRules(51000, true, "home"), [
-    { backend: "ufw", port: 0 }, { backend: "ufw", port: 51000 },
-    { backend: "firewalld", port: 0, zone: "home" }, { backend: "firewalld", port: 51000, zone: "home" },
-  ]);
-  assert.deepEqual(legacyLinuxFirewallRules(0, false, "home"), [{ backend: "firewalld", port: 0, zone: "home" }]);
 });
 
-test("macOS and Linux firewall commands, and their undo", () => {
+test("macOS firewall commands and undo", () => {
   const mac = firewallPlan({ os: "darwin", receiver: "/opt/castable-receiver", port: 49494, has: none });
   assert.deepEqual(mac.steps.map((s) => s.args[1]), ["--add", "--unblockapp"]);
   assert.deepEqual(undoFirewallPlan({ os: "darwin", receiver: "/opt/castable-receiver" })[0]!.args.slice(1), ["--remove", "/opt/castable-receiver"]);
+});
 
-  const ufw = (p: string) => p === "ufw";
-  assert.deepEqual(firewallPlan({ os: "linux", receiver: "r", port: 50000, has: ufw }).steps.map((s) => s.args.join(" ")), ["ufw allow 1900/udp", "ufw allow 50000/tcp"]);
-  assert.equal(firewallPlan({ os: "linux", receiver: "r", port: undefined, has: none }).steps.length, 0);
+const linuxFacts = { os: "linux", receiver: "r", port: undefined } as const;
+const lanSubnets = ["192.0.2.0/24", "198.51.100.128/25"];
+
+test("UFW adds only the detected LAN subnets for SSDP and the configured TCP port", () => {
+  const plan = firewallPlan({ ...linuxFacts, port: 50000, has: (p) => p === "ufw", lanSubnets: [...lanSubnets, lanSubnets[0]!] });
+  assert.deepEqual(plan.steps.map((s) => s.args), [
+    ["ufw", "allow", "from", "192.0.2.0/24", "to", "any", "port", "1900", "proto", "udp"],
+    ["ufw", "allow", "from", "198.51.100.128/25", "to", "any", "port", "1900", "proto", "udp"],
+    ["ufw", "allow", "from", "192.0.2.0/24", "to", "any", "port", "50000", "proto", "tcp"],
+    ["ufw", "allow", "from", "198.51.100.128/25", "to", "any", "port", "50000", "proto", "tcp"],
+  ]);
+  assert.match(plan.notes.join("\n"), /LAN IPv4 source ranges: 192\.0\.2\.0\/24, 198\.51\.100\.128\/25/);
+});
+
+test("both Linux backends fall back to all five IPv4 ranges, never an unrestricted rule", () => {
+  const ranges = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"];
+  const ufw = firewallPlan({ ...linuxFacts, port: 0, has: (p) => p === "ufw", lanSubnets: ["0.0.0.0/0", "not a subnet"] });
+  assert.deepEqual(ufw.steps.map((s) => s.args), ranges.map((cidr) =>
+    ["ufw", "allow", "from", cidr, "to", "any", "port", "1900", "proto", "udp"]));
+  assert.match(ufw.notes.join("\n"), /fallback/);
+  const firewalld = firewallPlan({ ...linuxFacts, has: (p) => p === "firewall-cmd", lanSubnets: [] });
+  assert.deepEqual(firewalld.steps.map((s) => s.args.at(-1)), [
+    ...ranges.flatMap((cidr) => Array(2).fill(`--add-rich-rule=rule family="ipv4" source address="${cidr}" port port="1900" protocol="udp" accept`)),
+    ...ranges.flatMap((cidr) => Array(2).fill(`--add-rich-rule=rule family="ipv4" source address="${cidr}" port port="49494" protocol="tcp" accept`)),
+  ]);
+});
+
+test("Linux migration removes exact old shapes and obsolete sources, never the current LAN rules", () => {
+  const scoped = { backend: "ufw", port: 0, cidr: "203.0.113.0/24" } as const;
+  const candidates = legacyLinuxRemovalTargets(51000, true, "home", false);
+  const migration = linuxMigrationPlan([
+    scoped,
+    { backend: "ufw", port: 51000 },
+    { backend: "ufw", port: 0, cidr: "198.51.100.0/24" },
+    { backend: "firewalld", port: 49000, zone: "old-zone", scope: "runtime" },
+  ], candidates, false, new Set([scoped.cidr]));
+  assert.deepEqual(migration.steps.map((step) => step.args), [
+    ["ufw", "delete", "allow", "51000/tcp"],
+    ["ufw", "delete", "allow", "from", "198.51.100.0/24", "to", "any", "port", "1900", "proto", "udp"],
+    ["firewall-cmd", "--zone=old-zone", "--remove-port=49000/tcp"],
+    ["ufw", "delete", "allow", "1900/udp"],
+    ["firewall-cmd", "--permanent", "--zone=home", "--remove-service=ssdp"],
+    ["firewall-cmd", "--zone=home", "--remove-service=ssdp"],
+    ["firewall-cmd", "--permanent", "--zone=home", "--remove-port=51000/tcp"],
+    ["firewall-cmd", "--zone=home", "--remove-port=51000/tcp"],
+    ["firewall-cmd", "--permanent", "--zone=home", "--remove-port=1900/udp"],
+    ["firewall-cmd", "--zone=home", "--remove-port=1900/udp"],
+  ]);
+  assert.deepEqual(undoFirewallPlan({ os: "linux", offline: true, rules: [
+    scoped, { backend: "ufw", port: 0 },
+    { backend: "firewalld", port: 49494, zone: "home" },
+    { backend: "firewalld", port: 49494, zone: "home", scope: "permanent", cidr: "192.0.2.0/24" },
+  ] }).map((step) => step.args), [
+    ["ufw", "delete", "allow", "from", "203.0.113.0/24", "to", "any", "port", "1900", "proto", "udp"],
+    ["ufw", "delete", "allow", "1900/udp"],
+    ["firewall-offline-cmd", "--zone=home", "--remove-port=49494/tcp"],
+    ["firewall-offline-cmd", "--zone=home", '--remove-rich-rule=rule family="ipv4" source address="192.0.2.0/24" port port="49494" protocol="tcp" accept'],
+  ]);
 });
 
 test("Linux firewall: an installed-but-off firewall is not planned — the one actually running is", () => {
   const both = () => true;
   const fwdActive = (p: string) => p === "firewall-cmd";
-  const plan = firewallPlan({ os: "linux", receiver: "r", port: 50000, has: both, active: fwdActive });
-  assert.deepEqual(plan.steps.map((s) => s.args.join(" ")), [
-    "firewall-cmd --permanent --add-service=ssdp", "firewall-cmd --add-service=ssdp",
-    "firewall-cmd --permanent --add-port=50000/tcp", "firewall-cmd --add-port=50000/tcp",
-  ], "each store is changed directly; no --reload that would drop runtime-only rules");
+  const plan = firewallPlan({ ...linuxFacts, port: 50000, has: both, active: fwdActive, lanSubnets });
+  assert.deepEqual(plan.steps.map((s) => s.args), [1900, 50000].flatMap((port) =>
+    lanSubnets.flatMap((cidr) => {
+      const rule = `--add-rich-rule=rule family="ipv4" source address="${cidr}" port port="${port}" protocol="${port === 1900 ? "udp" : "tcp"}" accept`;
+      return [["firewall-cmd", "--permanent", rule], ["firewall-cmd", rule]];
+    })), "change each store directly without reloading");
   assert.deepEqual(
     undoFirewallPlan({ os: "linux", offline: false, rules: [{ backend: "firewalld", port: 0, zone: "home" }] }).map((s) => s.args.join(" ")),
     ["firewall-cmd --permanent --zone=home --remove-service=ssdp", "firewall-cmd --zone=home --remove-service=ssdp"],
@@ -84,6 +136,8 @@ test("firewalld rules are scoped to the store Castable changed, and removal cove
     { backend: "firewalld", port: 0, zone: "home", scope: "permanent" },
     { backend: "firewalld", port: 0, zone: "home" },
     { backend: "ufw", port: 0 },
+    { backend: "ufw", port: 49494, cidr: "192.0.2.0/24" },
+    { backend: "firewalld", port: 0, zone: "home-net", scope: "runtime", cidr: "203.0.113.0/24" },
   ] as const) assert.deepEqual(parseRuleKey(ruleKey(rule)), rule);
   for (const key of ["ufw-runtime-1900", "firewalld-runtime-50000", "firewalld-other-50000-home"]) assert.equal(parseRuleKey(key), null);
 

@@ -74,6 +74,8 @@ struct Flags {
     print_paths: bool,
     /// `--print-default-name`: the name a fresh install shows (the setup wizard's suggestion).
     print_default_name: bool,
+    /// `--print-lan-subnets`: IPv4 CIDRs for the Linux firewall, one per line.
+    print_lan_subnets: bool,
     /// Where this run's detailed log goes; `None` with `--no-log-file`.
     log_file: Option<PathBuf>,
     /// `--report [PATH]`: write a report and exit.
@@ -137,6 +139,7 @@ fn flags() -> Flags {
             "--print-config-path" => f.print_config_path = true,
             "--print-paths" => f.print_paths = true,
             "--print-default-name" => f.print_default_name = true,
+            "--print-lan-subnets" => f.print_lan_subnets = true,
             "--json" => f.json = true,
             "--control" => match value().as_str() {
                 "stdin" => f.control_stdin = true,
@@ -226,12 +229,19 @@ async fn main() -> std::io::Result<()> {
         print_config_path,
         print_paths,
         print_default_name,
+        print_lan_subnets,
         log_file,
         report: report_to,
         control_stdin,
     } = flags();
     if print_default_name {
         println!("{}", castable_net::profile::default_name());
+        return Ok(());
+    }
+    if print_lan_subnets {
+        for (network, prefix) in castable_net::lan_ipv4_subnets() {
+            println!("{network}/{prefix}");
+        }
         return Ok(());
     }
     if print_paths {

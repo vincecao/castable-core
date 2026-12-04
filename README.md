@@ -133,9 +133,10 @@ A phone finds the receiver by asking the network "who's there?" (SSDP, UDP port 
 through the receiver's TCP port (49494 unless you chose another). Both must reach the computer.
 `castable firewall` is a separate, privileged command, not a setup step. Use it only if the
 receiver's firewall is blocking DLNA on a trusted LAN. On Windows it adds only Castable's DLNA
-port rules for the local subnet on Private networks. It does not change network profiles or
-remove rules made by an administrator or an older release. On managed networks, ask the
-administrator before changing a firewall rule. `castable help` shows the steps for your OS.
+port rules for the local subnet on Private networks without changing profiles. On Linux it adds
+source-scoped IPv4 rules and offers to replace older unrestricted rules. Review the listed
+subnets and removals; on managed networks, ask your administrator first. `castable help` shows
+the steps for your OS.
 Review the exact commands printed by `castable firewall` before answering **Yes**. Declining
 leaves settings unchanged. `castable firewall -D` and uninstall likewise preview removals and
 ask before changing the firewall. If cleanup fails, retry before deleting Castable.

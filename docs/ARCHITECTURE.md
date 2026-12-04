@@ -365,7 +365,7 @@ the CLI act alike for the people using them:
 | Install id | `device-id` in the config folder |
 | User players | `players.toml` in the config folder |
 | Players Castable installed | `installed-players.json` in the config folder (name, the install command, when): the CLI's ledger, so it only ever removes what it installed |
-| Linux firewall rules | `firewall-rules/` in the config folder records the backend, zone, and ports for cleanup across firewall and port changes |
+| Linux firewall rules | `firewall-rules/` in the config folder records the backend, zone, ports, and source ranges for cleanup even after the network, firewall or port changes |
 | Config folder | `%APPDATA%\castable` on Windows, else `$XDG_CONFIG_HOME/castable` or `~/.config/castable` |
 | Overrides | `$CASTABLE_CONFIG`, `$CASTABLE_PLAYERS` |
 
@@ -413,23 +413,29 @@ runners are thin: they gather facts, call a pure planner, show the plan, ask, an
   executable's SSDP and configured TCP port, limited to `LocalSubnet` on Private networks. It
   does not change profiles or override existing policy. Its rule IDs are per executable path, so
   two copies keep independent rules. macOS uses `sudo socketfilterfw --add/--unblockapp`; Linux
-  uses `sudo ufw allow` or `firewall-cmd --add-service=ssdp --add-port`.
-  All changes and removals are previewed before a separate confirmation. firewalld is changed one
-  store at a time (saved, then running) and never reloaded: `--reload` would replace the running
-  configuration and drop rules that exist only there. A Linux rule is recorded as owned only
-  after a successful add, and per store (`firewalld-<store>-<port>-<zone>`), so an entry an
-  administrator already had in one store is never removed with the other. A record without a
-  store (older releases) covers both. Cleanup uses the recorded backend, zone, ports and stores,
-  and retains the record after failure. Reset preserves the record and a linked config folder
-  that holds it. Uninstall stops before deleting files if firewall cleanup fails. Windows and
-  macOS cleanup does not alter network privacy permissions.
-  `firewall -D` and uninstall then offer, apart from the owned rules and default No, what they
-  cannot prove is still theirs: a still-matching Linux add that was interrupted before its record
-  was kept (a `.pending` receipt), or Windows rules whose ID is the hash of a program path that no
-  longer exists (a moved or deleted copy). Each is shown with its exact commands, path and IDs.
-  `firewall -D --legacy` is a separate, opt-in preview for unrecorded rules matching the exact
-  Windows executable or the current Linux ports and default zone. Uninstall never assumes
-  legacy ownership.
+  adds an IPv4 source rule per LAN subnet (`ufw allow from …` or firewalld rich rules in the
+  default zone). It uses the receiver's existing LAN interface scan (`--print-lan-subnets`); when
+  no subnet is found, it falls back to `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+  `169.254.0.0/16` and `100.64.0.0/10`. The command shows the source ranges even when the rules
+  are already present. These rules do not override other firewall policy; use a trusted LAN.
+  All changes are previewed before confirmation. On Linux, the preview includes removal of
+  recorded unrestricted rules, owned rules for source ranges no longer selected, and exact
+  unrecorded matches for the current ports on the selected backend (default zone for firewalld).
+  After confirmation, scoped rules are added before old rules are removed. A failed migration
+  is reported rather than claiming the ports are scoped.
+  firewalld is changed directly in the saved and running stores, never by reloading (which
+  would drop runtime-only rules). A rule is owned only after a successful add, and per store,
+  so an equivalent scoped rule that already existed in one store is not claimed. The ledger
+  reads unversioned bare-rule keys and `v2-` keys that also identify a source CIDR. Old firewalld
+  keys without a store cover both. Cleanup uses the recorded backend, zone, ports, source
+  ranges and stores, and retains records after failure. Reset preserves the ledger and a linked
+  config folder that holds it. Uninstall stops before deleting files if firewall cleanup fails.
+  Windows and macOS cleanup does not alter network privacy permissions.
+  `firewall -D` and uninstall offer, separately and default No, still-matching interrupted
+  Linux adds (a `.pending` receipt) or Windows rules for a program path that no longer exists.
+  `firewall -D --legacy` can also preview and remove unrecorded wide-open rules matching the
+  current Linux ports and default zone, or older Windows rules for this exact executable.
+  Uninstall never assumes legacy ownership.
 - **players**: `install` runs the player's `install` from players.toml only when it is brew or
   winget and that manager is here (never sudo, never a shell: `sys.runPackage`), records it in the
   ledger, then switches to it; anything else is shown as what to run by hand. `use` sets `player`

@@ -4,6 +4,7 @@
 
 import { commandsText, statusKeys, USAGE } from "./commands/meta.ts";
 import { firewallPlan, shellLine, windowsAdminLines } from "./firewall.ts";
+import type { FirewallFacts } from "./firewall.ts";
 
 export type Os = "win32" | "darwin" | "linux";
 
@@ -40,8 +41,8 @@ function portText(port: number | undefined): string {
   return `TCP ${port ?? 49494}`;
 }
 
-/** `castable firewall`'s own commands, as shell lines: help shows exactly what it runs. */
-function commands(f: Omit<HelpFacts, "receiver"> & { receiver: string }, has: (p: string) => boolean, indent: string): string {
+/** Shell examples share the command planner; the Linux example CIDR is replaced by the real subnet. */
+function commands(f: Pick<FirewallFacts, "os" | "receiver" | "port" | "lanSubnets">, has: (p: string) => boolean, indent: string): string {
   return firewallPlan({ ...f, has })
     .steps.map((s) => indent + shellLine(s))
     .join("\n");
@@ -90,15 +91,15 @@ ${commands({ os: "darwin", receiver: program, port: f.port }, () => false, "    
 function linux(f: HelpFacts): string {
   const port = f.port === 0 ? 49494 : (f.port ?? 49494);
   return `On Linux, if the firewall is blocking Castable, allow UDP 1900 and TCP ${port}
-only from the trusted LAN interface or subnet. \`castable firewall\` can add port rules for ufw
-(all interfaces) or firewalld (the selected zone). On a machine attached to an untrusted network,
-scope the rules manually instead. Default commands:
+only from the trusted LAN. \`castable firewall\` previews IPv4 source ranges for ufw or for
+firewalld's default zone. If configuring by hand, replace 192.0.2.0/24 in these examples with
+your trusted IPv4 LAN subnet, and remove any existing unrestricted rules for those ports.
 
   ufw (Ubuntu, Mint, Debian):
-${commands({ os: "linux", receiver: "", port: f.port }, (p) => p === "ufw", "    ")}
+${commands({ os: "linux", receiver: "", port: f.port, lanSubnets: ["192.0.2.0/24"] }, (p) => p === "ufw", "    ")}
 
   firewalld (Fedora, RHEL, openSUSE):
-${commands({ os: "linux", receiver: "", port: f.port }, (p) => p === "firewall-cmd", "    ")}
+${commands({ os: "linux", receiver: "", port: f.port, lanSubnets: ["192.0.2.0/24"] }, (p) => p === "firewall-cmd", "    ")}
 
   Inside WSL 2 on Windows, phones can't reach Linux: run the Windows build instead.`;
 }
