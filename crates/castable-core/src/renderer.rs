@@ -696,6 +696,88 @@ mod tests {
     }
 
     #[test]
+    fn live_buffered_seeks_remain_local_and_reject_evicted_targets() {
+        let mut r = Renderer::new();
+        let metadata =
+            "<DIDL-Lite><item><upnp:class>object.item.videoItem.videoBroadcast</upnp:class></item></DIDL-Lite>";
+        let source = Action::SetUri { uri: "http://media.example.com/live.ts".into(), metadata: metadata.into() };
+        r.act(source.clone()).unwrap();
+        r.act(Action::Play).unwrap();
+        let gen = Gen(1);
+        let seconds = Duration::from_secs;
+        let ranges = |gen, start, end| PlayerEvent::BufferedSeekRanges {
+            gen,
+            ranges: vec![crate::BufferedRange { start: seconds(start), end: seconds(end) }],
+        };
+        let seek = |gen, from, to| ScreenCommand {
+            gen,
+            command: ScreenAction::SeekBuffered { from: seconds(from), to: seconds(to) },
+        };
+        let finish = |gen, id, at| PlayerEvent::BufferedSeekFinished { gen, id, position: Some(seconds(at)) };
+        r.on_player(PlayerEvent::Loaded { gen, duration: Some(seconds(60)) });
+        r.on_player(PlayerEvent::Progress { gen, position: seconds(28), duration: Some(seconds(60)) });
+        r.on_player(ranges(gen, 10, 30));
+        // Even a platform-reported full seek does not grant it for a DLNA broadcast.
+        r.on_player(PlayerEvent::Seekability { gen, seekable: true });
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["bufferedSeekRanges"], serde_json::json!([{"startSecs":10.0,"endSecs":30.0}]));
+        assert!(view.get("durationSecs").is_none());
+        assert!(!r.available_actions().contains("Seek"));
+        assert_eq!(r.act(Action::Seek(seconds(20))).unwrap_err(), UpnpError::SeekModeNotSupported);
+
+        assert_eq!(
+            r.on_screen(seek(gen, 28, 20)).unwrap().commands,
+            [PlayerCommand::SeekBuffered { id: 1, from: seconds(28), to: seconds(20) }]
+        );
+        r.on_player(ranges(gen, 25, 35));
+        assert!(r.on_screen(seek(gen, 28, 35)).unwrap().commands.is_empty());
+        r.on_player(finish(gen, 1, 25));
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["positionSecs"], 28.0);
+        assert!(view.get("bufferedSeekPending").is_none());
+        assert!(r.on_screen(seek(gen, 28, 20)).unwrap().commands.is_empty());
+
+        assert_eq!(
+            r.on_screen(seek(gen, 28, 35)).unwrap().commands,
+            [PlayerCommand::SeekBuffered { id: 2, from: seconds(28), to: seconds(35) }]
+        );
+        r.on_player(finish(gen, 2, 35));
+        assert_eq!(serde_json::to_value(r.view()).unwrap()["positionSecs"], 35.0);
+        assert_eq!(
+            r.on_screen(seek(gen, 35, 30)).unwrap().commands,
+            [PlayerCommand::SeekBuffered { id: 3, from: seconds(35), to: seconds(30) }]
+        );
+        // Both endpoints are still retained, but a new gap separates them.
+        r.on_player(PlayerEvent::BufferedSeekRanges {
+            gen,
+            ranges: vec![
+                crate::BufferedRange { start: seconds(25), end: seconds(31) },
+                crate::BufferedRange { start: seconds(33), end: seconds(38) },
+            ],
+        });
+        r.on_player(finish(gen, 3, 30));
+        assert_eq!(serde_json::to_value(r.view()).unwrap()["positionSecs"], 35.0);
+        assert!(r.on_screen(seek(gen, 35, 30)).unwrap().commands.is_empty());
+        assert_eq!(
+            r.on_screen(seek(gen, 35, 38)).unwrap().commands,
+            [PlayerCommand::SeekBuffered { id: 4, from: seconds(35), to: seconds(38) }]
+        );
+        r.act(Action::Stop).unwrap();
+        assert_eq!(r.act(Action::Play).unwrap().commands, [PlayerCommand::Play]);
+        r.on_player(finish(gen, 4, 38));
+        assert_eq!(serde_json::to_value(r.view()).unwrap()["positionSecs"], 0.0);
+
+        r.act(source).unwrap();
+        r.act(Action::Play).unwrap();
+        r.on_player(PlayerEvent::Loaded { gen: Gen(2), duration: None });
+        r.on_player(ranges(gen, 25, 35));
+        r.on_player(finish(gen, 2, 35));
+        let view = serde_json::to_value(r.view()).unwrap();
+        assert_eq!(view["positionSecs"], 0.0);
+        assert!(view.get("bufferedSeekRanges").is_none());
+    }
+
+    #[test]
     fn losing_seek_notifies_subscribers_and_a_closed_player_restarts_at_zero() {
         let mut r = Renderer::new();
         r.act(Action::SetUri { uri: "http://media.example.com/stream.ts".into(), metadata: String::new() }).unwrap();

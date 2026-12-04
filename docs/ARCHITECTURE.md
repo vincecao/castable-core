@@ -121,13 +121,18 @@ Inputs come from two sides and produce **`PlayerCommand`s** for whoever plays th
 | Output | `PlayerCommand` (`Load{gen,media}`, `Play`, `Pause`, `Stop`, `Seek`, `SeekBuffered{id,from,to}`, `SetVolume`, `SetMuted`, `SetRate`, `SelectTrack`) | → the player |
 
 For sequential playback, `Seekability` still removes full duration and DLNA
-`Seek`. Embedded mpv may additionally emit `BufferedSeekRanges`, a snapshot of
-the regions retained in memory. A local `SeekBuffered` can move within the same
-retained region while playing or paused; a phone's SOAP `Seek` cannot. Only one
-buffered seek is pending at a time, and it carries an `id`: `BufferedSeekFinished`
-clears it only when its `id` matches (a completion from before a Stop is ignored),
-and updates elapsed time only when the player confirms a position. If the player
-does not confirm in time, it reads `time-pos` back before it accepts another seek.
+`Seek`. Broadcast-marked live casts also omit full duration and DLNA `Seek`.
+For either kind, an adapter may emit `BufferedSeekRanges`, a snapshot of its
+confirmed retained regions. A local `SeekBuffered` can move within the same
+retained region while playing or paused. The adapter must revalidate the target
+against its latest retention state before seeking.
+
+Only one buffered seek is pending at a time. `BufferedSeekFinished` clears it
+when its `id` matches and updates the position if the player confirms a position
+and the origin and target have remained in the same retained range. An eviction or gap abandons the target
+while the adapter finishes the outstanding command. Stop and replacement
+abandon the command and its completion. If embedded mpv does not confirm in
+time, it reads `time-pos` back before accepting another buffered seek.
 
 MPEG-TS is a container, not a live flag: it can carry a broadcast, a recorded file or a
 sequential conversion. DLNA broadcast metadata marks a source live. For other sources,

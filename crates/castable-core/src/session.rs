@@ -42,6 +42,14 @@ impl BufferedRange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BufferedSeek {
+    id: u64,
+    from: Duration,
+    // Eviction or a gap abandons the target, but the player still owes a completion.
+    target: Option<Duration>,
+}
+
 /// The media currently cast to the receiver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cast {
@@ -51,8 +59,7 @@ pub struct Cast {
     pub duration: Option<Duration>,
     unseekable: bool,
     buffered_seek_ranges: Vec<BufferedRange>,
-    /// The id of the buffered seek the player is still confirming.
-    buffered_seek_pending: Option<u64>,
+    buffered_seek_pending: Option<BufferedSeek>,
     buffered_seek_serial: u64,
     /// What the player reported about the media (resolution, codecs, ...).
     pub info: MediaInfo,
@@ -71,10 +78,10 @@ impl Cast {
     }
 
     fn buffered_ranges(&self) -> &[BufferedRange] {
-        if self.unseekable && !self.media.is_live() {
-            &self.buffered_seek_ranges
-        } else {
+        if self.can_seek() {
             &[]
+        } else {
+            &self.buffered_seek_ranges
         }
     }
 }
@@ -784,7 +791,7 @@ impl Phase {
                 {
                     cast.buffered_seek_serial += 1;
                     let id = cast.buffered_seek_serial;
-                    cast.buffered_seek_pending = Some(id);
+                    cast.buffered_seek_pending = Some(BufferedSeek { id, from, target: Some(to) });
                     vec![PlayerCommand::SeekBuffered { id, from, to }]
                 } else {
                     vec![]
@@ -872,26 +879,35 @@ impl Phase {
                     _ => unreachable!(),
                 };
                 cast.unseekable = !seekable;
-                if !seekable {
-                    cast.duration = None;
-                } else {
+                if cast.can_seek() {
                     cast.buffered_seek_ranges.clear();
                     cast.buffered_seek_pending = None;
+                } else {
+                    cast.duration = None;
                 }
                 (phase, vec![])
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::BufferedSeekRanges { ranges, .. }) => {
-                if cast.unseekable && !cast.media.is_live() {
+                if !cast.can_seek() {
+                    if let Some(seek) = &mut cast.buffered_seek_pending {
+                        seek.target = seek.target.filter(|target| {
+                            ranges.iter().any(|range| range.contains(seek.from) && range.contains(*target))
+                        });
+                    }
                     cast.buffered_seek_ranges = ranges;
                 }
                 (Phase::Loaded { cast, playback }, vec![])
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::BufferedSeekFinished { id, position, .. }) => {
                 // A completion from before a Stop belongs to a seek already abandoned.
-                if cast.buffered_seek_pending == Some(id) {
+                if let Some(seek) = cast.buffered_seek_pending.filter(|seek| seek.id == id) {
                     cast.buffered_seek_pending = None;
-                    if let Some(position) = position {
-                        cast.position = position;
+                    if let Some((target, position)) = seek.target.zip(position) {
+                        if cast.buffered_ranges().iter().any(|range| {
+                            range.contains(seek.from) && range.contains(target) && range.contains(position)
+                        }) {
+                            cast.position = position;
+                        }
                     }
                 }
                 (Phase::Loaded { cast, playback }, vec![])
