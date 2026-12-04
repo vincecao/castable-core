@@ -47,15 +47,29 @@ from Cargo and `castable`, the CLI compiled into one executable with [bun](https
 To publish, open **Actions → Bump version → Run workflow** on GitHub and pick `patch`, `minor` or
 `major`. It bumps the version in `packages/cli`, `packages/protocol`, `Cargo.toml` and `Cargo.lock`
 (`scripts/bump-version.mjs`), commits "Release vX.Y.Z" to `main`, tags it, then runs
-`.github/workflows/release.yml`. That builds macOS (arm64, x64), Linux (x64, arm64) and Windows
-(x64), checks each starts, and creates the GitHub release with the archives and `SHA256SUMS`.
-Untick "Also build and publish the release" to only bump and tag; to publish that tag later, open
-**Actions → Release → Run workflow** and type it in the "tag" box (for example `v0.0.2`).
+`.github/workflows/release.yml` at that tag. It builds macOS (arm64, x64), Linux (x64, arm64) and
+Windows (x64) and releases the archives and `SHA256SUMS`. Verify that a downloaded file was
+attested by the release workflow at its published tag (substitute the actual version and filename):
+
+```sh
+gh attestation verify ./castable-X.Y.Z-linux-x64.tar.gz \
+  --repo vincecao/castable-core \
+  --signer-workflow vincecao/castable-core/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
+The archives are not yet Authenticode-signed (Windows) or notarized (macOS). Both are required
+before public desktop launch; build attestations do not replace platform signing.
+Workflow actions are pinned to commit SHAs with the version in a comment; Dependabot bumps them.
+
+Untick “Also build and publish the release” to only bump and tag. To publish later, select the tag
+in **Actions → Release → Run workflow** and enable “Publish this run's release tag.” The tag must
+contain the workflow. An unchecked run builds and checks every platform without publishing.
+The release is a separate Actions run; check its status before sharing the downloads.
 
 The same works by hand: `pnpm bump patch` (or `minor`, `major`, `1.2.3`), `cargo update --workspace`,
 commit, then push a matching tag (`git push origin v0.0.2`). A release published in the GitHub UI
-with a new tag gets its archives added the same way. Release → Run workflow with the "tag" box left
-empty builds and checks every platform without publishing, whichever branch or tag it runs from.
+with a new tag gets its archives added the same way.
 
 CI also checks `castable-net` for `aarch64-linux-android` and `aarch64-apple-ios` (add them with
 `rustup target add`) and runs the TLA+ models with Java 21; see `.github/workflows/ci.yml`.

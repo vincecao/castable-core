@@ -33,11 +33,11 @@ jobs:
       - name: Only from main
         if: github.ref != 'refs/heads/main'
         run: echo "Run this from main, not ${{ github.ref_name }}." && exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Bump
@@ -61,13 +61,17 @@ jobs:
           # Both or neither, so main never says a version that has no tag.
           git push --atomic origin HEAD:main "refs/tags/$TAG"
 
-  # A tag pushed with the workflow's own token doesn't start other workflows,
-  # so call the release directly.
+  # GITHUB_TOKEN tag pushes don't trigger workflows. An explicit dispatch at
+  # the tag does, and gives the attestation the same source SHA as the build.
   release:
     needs: bump
     if: inputs.release
-    uses: ./.github/workflows/release.yml
-    with:
-      tag: ${{ needs.bump.outputs.tag }}
+    runs-on: ubuntu-latest
     permissions:
-      contents: write
+      actions: write
+    steps:
+      - name: Dispatch release at the new tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.bump.outputs.tag }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f publish=true

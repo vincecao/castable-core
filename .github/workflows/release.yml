@@ -1,35 +1,20 @@
 name: Release
 
-# Builds downloadable `castable` + `castable-receiver` archives for every
-# platform and publishes them as a GitHub release. Runs when:
-#   - "Bump version" (bump.yml) calls it with the tag it just pushed;
-#   - a tag like v0.0.1 is pushed, or a release is published in the GitHub UI
-#     (which creates its tag): the archives are added to that release;
-#   - Run workflow by hand with a tag: publishes that existing tag (for one
-#     "Bump version" made without releasing);
-#   - Run workflow by hand without a tag: builds and checks only, publishes
-#     nothing, whichever branch or tag it is started from.
-# The tag must match packages/cli/package.json and Cargo.toml.
+# Publish on a v* tag push, or by dispatching this workflow at a v* tag with
+# publish enabled. A dispatch without publish only builds and checks.
+# Provenance names the workflow run's source, so never check out a different SHA.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      tag:
-        description: An existing tag to publish, e.g. v0.0.2. Leave empty for a dry run.
-        type: string
-        default: ""
-  workflow_call:
-    inputs:
-      tag:
-        description: The tag to build and publish, e.g. v0.0.2
-        type: string
-        required: true
+      publish:
+        description: Publish this run's release tag. Leave unchecked for a dry run.
+        type: boolean
+        default: false
 
 env:
-  # The tag being released: the input (bump.yml or Run workflow), or a pushed
-  # tag. Empty for a dry run, even when Run workflow is started from a tag.
-  TAG: ${{ inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+  TAG: ${{ (github.event_name == 'push' || inputs.publish) && github.ref_name || '' }}
 
 permissions:
   contents: read
@@ -50,21 +35,26 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - name: Publish only from a release tag
+        if: inputs.publish && !startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "::error::Select a v* tag as the workflow ref to publish."
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.rust }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.rust }}
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
       - run: pnpm install --frozen-lockfile
@@ -80,7 +70,7 @@ jobs:
           dir=$(ls -d dist/castable-*/)
           "$dir/castable" --version
           "$dir/castable" players
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.rust }}
           path: |
@@ -90,16 +80,22 @@ jobs:
 
   publish:
     needs: build
-    if: inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write # the provenance attestation is signed with the workflow's OIDC identity
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum * > SHA256SUMS
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/*
       - name: Create the release, or add the archives to one made in the UI
         env:
           GH_TOKEN: ${{ github.token }}
