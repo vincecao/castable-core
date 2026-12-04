@@ -14,8 +14,12 @@ function Recent({ lines }: { lines: readonly RecentLine[] }) {
   return (
     <Box flexDirection="column" marginTop={1}>
       {lines.map((r, i) => (
+        // The time keeps its width; a line wider than the terminal truncates its text instead,
+        // which otherwise squeezed the time and wrapped its last digit onto a line of its own.
         <Box key={i} gap={1}>
-          <Text dimColor>{r.at}</Text>
+          <Box flexShrink={0}>
+            <Text dimColor>{r.at}</Text>
+          </Box>
           <Text {...TONES[r.tone]} wrap="truncate-end">
             {r.text}
           </Text>
