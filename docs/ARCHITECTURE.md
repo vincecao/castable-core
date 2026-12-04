@@ -291,15 +291,20 @@ seam. The dispatch is generic (`run<P: Player>`), not `dyn`.
 product with multiple eligible playback routes. Core owns attempt identity and
 the retry rule. Products supply the eligible order and explicitly attest that
 the particular source can be opened again. A media type, HTTP URL or on-demand
-hint alone does not prove replayability. Only the typed unsupported-format
-outcome can retry automatically, and only before the provider reports that
+hint alone does not prove replayability. Only an adapter-confirmed unsupported format
+can retry automatically. A generic display error is insufficient. A retry is eligible, and only before the provider reports that
 playback actually started. A provider can report ready and wait for Play
 without crossing that boundary.
 
 The product adapter associates provider events with an attempt, drops stale
 events before forwarding them to the session, and cleans up the previous
-provider before issuing the next Load. Failed or cancelled attempts hand back
-the route to clean up. Cancellation, a replacement cast and a route change
+provider before applying the next Load. The adapter submits the one-shot
+authorization via `Handle::retry_route`, which re-enters loading and emits
+Stop then Load on the existing command stream. The receiver serializes the
+permit with sender and screen commands and refuses it after Stop, Close or
+replacement, and retains any prior seek denial until the replacement provider
+confirms seekability. Failed or cancelled attempts
+hand back the route to clean up. Cancellation, a replacement cast and a route change
 invalidate the previous token. Provider names, eligibility and device
 compatibility stay with the product. Existing single-provider dispatch retains
 its behavior.
