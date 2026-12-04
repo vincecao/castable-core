@@ -39,6 +39,7 @@ pub use castable_core::{
     VideoInfo,
 };
 pub use player::{run, Control, Player};
+pub use ssdp::lan_ipv4_subnets;
 
 /// This machine's address on the network senders use (the route to the
 /// SSDP multicast group), for showing users where the receiver is.

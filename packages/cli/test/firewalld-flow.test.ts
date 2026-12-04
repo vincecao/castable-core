@@ -14,6 +14,12 @@ import { windowsAdminLines } from "../src/firewall.ts";
 const cli = fileURLToPath(new URL("../src/cli.tsx", import.meta.url));
 const preload = fileURLToPath(new URL("./fixtures/as-linux.mjs", import.meta.url));
 const cwd = fileURLToPath(new URL("..", import.meta.url));
+const lan = "192.0.2.0/24";
+const rich = (port: number, protocol: string) =>
+  `rich-rule=rule family="ipv4" source address="${lan}" port port="${port}" protocol="${protocol}" accept`;
+const ssdp = rich(1900, "udp");
+const http = rich(49494, "tcp");
+const record = (store: string, port: number) => `v2-firewalld-${store}-${port}-public@192.0.2.0-24`;
 
 const FIREWALL_CMD = `#!/bin/sh
 state="$FW_STATE"
@@ -33,8 +39,12 @@ file="$state/$store"; line="$zone $item"
 echo "$store $verb $item" >> "$state/calls"
 case "$verb" in
   query) if grep -qxF "$line" "$file"; then echo yes; else echo no; exit 1; fi ;;
-  add) [ "$FW_FAIL" = "$store $item" ] && exit 1; grep -qxF "$line" "$file" || echo "$line" >> "$file" ;;
-  remove) grep -vxF "$line" "$file" > "$file.tmp"; mv "$file.tmp" "$file" ;;
+  add) [ "$FW_FAIL" = "$store $item" ] && exit 1
+       if [ "$FW_DROP_ON_ADD" = "$store $item" ]; then
+         grep -vxF "$FW_DROP_RULE" "$state/runtime" > "$state/runtime.tmp"; mv "$state/runtime.tmp" "$state/runtime"
+       fi
+       grep -qxF "$line" "$file" || echo "$line" >> "$file" ;;
+  remove) [ "$FW_FAIL_REMOVE" = "$store $item" ] && exit 1; grep -vxF "$line" "$file" > "$file.tmp"; mv "$file.tmp" "$file" ;;
   *) exit 2 ;;
 esac
 `;
@@ -49,7 +59,14 @@ function fixture(initial: { permanent?: string[]; runtime?: string[] } = {}) {
   mkdirSync(config);
   writeFileSync(join(bin, "sudo"), '#!/bin/sh\nexec "$@"\n', { mode: 0o700 });
   writeFileSync(join(bin, "firewall-cmd"), FIREWALL_CMD, { mode: 0o700 });
-  writeFileSync(join(bin, "castable-receiver"), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ configDir: config, settingsFile: null, playersFile: null, logDir: null, runtimeBases: [] })}'\n`, { mode: 0o700 });
+  writeFileSync(join(bin, "castable-receiver"), `#!/bin/sh
+case "$1" in
+  --print-lan-subnets) printf '%s\\n' '${lan}' ;;
+  --print-config-path) printf '%s\\n' '${join(config, "config.toml")}' ;;
+  --print-paths) printf '%s\\n' '${JSON.stringify({ configDir: config, settingsFile: null, playersFile: null, logDir: null, runtimeBases: [] })}' ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
   const write = (store: "permanent" | "runtime", lines: string[] = []) => writeFileSync(join(state, store), lines.map((l) => `${l}\n`).join(""));
   write("permanent", initial.permanent);
   write("runtime", initial.runtime);
@@ -77,42 +94,95 @@ function fixture(initial: { permanent?: string[]; runtime?: string[] } = {}) {
 
 const SKIP = { skip: process.platform === "win32" };
 
-test("firewalld: a runtime-only rule survives, only absent entries are added, and each store is recorded on its own", SKIP, () => {
-  const fw = fixture({ runtime: ["public service=ssdp", "public service=http"] });
+test("firewalld migrates matching ports without touching another zone or claiming a shared rule", SKIP, () => {
+  const fw = fixture({
+    permanent: ["public service=ssdp", "old-zone port=50000/tcp"],
+    runtime: [`public ${ssdp}`, "public port=1900/udp", "public service=http"],
+  });
   try {
+    mkdirSync(fw.rules);
+    writeFileSync(join(fw.rules, "firewalld-permanent-50000-old-zone"), "");
+    const declined = fw.run(["firewall"], "n\n");
+    assert.equal(declined.status, 0, declined.output);
+    assert.match(declined.output, /--remove-port=1900\/udp/);
+    assert.ok(!fw.calls().some((call) => /\b(add|remove)\b/.test(call)));
+
     const result = fw.run(["firewall"], "y\n");
-    assert.equal(result.status, 0, result.output);
-    assert.ok(!fw.calls().includes("reload"), "no reload: it would replace the running configuration");
-    assert.deepEqual(fw.permanent(), ["public service=ssdp", "public port=49494/tcp"]);
-    assert.deepEqual(fw.runtime(), ["public service=ssdp", "public service=http", "public port=49494/tcp"]);
-    assert.match(result.output, /Already configured: Allowing UDP 1900 in firewalld \(running configuration\)/);
-    // The administrator's running ssdp entry is not claimed: Castable never added it there.
-    assert.deepEqual(fw.records(), ["firewalld-permanent-0-public", "firewalld-permanent-49494-public", "firewalld-runtime-49494-public"]);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /outside the selected backend or zone/);
+    assert.match(result.output, /unrecorded firewalld SSDP service was left unchanged/);
+    assert.ok(!fw.calls().includes("reload"));
+    assert.deepEqual(fw.permanent(), ["public service=ssdp", "old-zone port=50000/tcp", `public ${ssdp}`, `public ${http}`]);
+    assert.deepEqual(fw.runtime(), [`public ${ssdp}`, "public service=http", `public ${http}`]);
+    assert.match(result.output, /Already configured: Allowing UDP 1900 from 192\.0\.2\.0\/24 in firewalld \(running configuration\)/);
+    assert.deepEqual(fw.records(), ["firewalld-permanent-50000-old-zone", record("permanent", 0), record("permanent", 49494), record("runtime", 49494)]);
+    const writes = fw.calls().filter((call) => /\b(add|remove)\b/.test(call));
+    assert.deepEqual(writes.map((call) => call.split(" ")[1]), ["add", "add", "add", "remove"]);
+
+    const repeat = fw.run(["firewall"], "");
+    assert.equal(repeat.status, 1, repeat.output);
+    assert.match(repeat.output, /Scope: LAN IPv4 source ranges: 192\.0\.2\.0\/24/);
+    assert.doesNotMatch(repeat.output, /Apply the firewall/);
 
     const undo = fw.run(["firewall", "-D"], "y\n");
     assert.equal(undo.status, 0, undo.output);
-    assert.deepEqual(fw.permanent(), []);
-    assert.deepEqual(fw.runtime(), ["public service=ssdp", "public service=http"], "the entries Castable did not add stay");
+    assert.deepEqual(fw.permanent(), ["public service=ssdp"]);
+    assert.deepEqual(fw.runtime(), [`public ${ssdp}`, "public service=http"]);
     assert.deepEqual(fw.records(), []);
+    const legacy = fw.run(["firewall", "-D", "--legacy"], "y\n");
+    assert.equal(legacy.status, 0, legacy.output);
+    assert.deepEqual(fw.permanent(), []);
+  } finally {
+    fw.cleanup();
+  }
+});
+
+test("firewalld preserves legacy rules if a scoped replacement disappears during apply", SKIP, () => {
+  const fw = fixture({ permanent: ["public port=49494/tcp"], runtime: [`public ${ssdp}`] });
+  try {
+    const result = fw.run(["firewall"], "y\n", { FW_DROP_ON_ADD: `runtime ${http}`, FW_DROP_RULE: `public ${ssdp}` });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /Older rules were left in place/);
+    assert.ok(fw.permanent().includes("public port=49494/tcp"));
   } finally {
     fw.cleanup();
   }
 });
 
 test("firewalld: a failed store keeps what was applied, and a retry adds only what is missing", SKIP, () => {
-  const fw = fixture();
+  const fw = fixture({ permanent: ["public service=ssdp"] });
   try {
-    const failed = fw.run(["firewall"], "y\n", { FW_FAIL: "runtime port=49494/tcp" });
+    mkdirSync(fw.rules);
+    writeFileSync(join(fw.rules, "firewalld-permanent-0-public"), "");
+    const failed = fw.run(["firewall"], "y\n", { FW_FAIL: `runtime ${http}` });
     assert.equal(failed.status, 1, failed.output);
-    assert.deepEqual(fw.records(), ["firewalld-permanent-0-public", "firewalld-permanent-49494-public", "firewalld-runtime-0-public"]);
+    assert.deepEqual(fw.records(), ["firewalld-permanent-0-public", record("permanent", 0), record("permanent", 49494), record("runtime", 0)]);
+    assert.ok(fw.permanent().includes("public service=ssdp"), "do not delete the old rule before scoped adds finish");
 
     const retry = fw.run(["firewall"], "y\n");
     assert.equal(retry.status, 0, retry.output);
     assert.equal(retry.output.match(/→ Allowing/g)?.length, 1, "only the missing entry is applied");
-    assert.deepEqual(fw.runtime(), ["public service=ssdp", "public port=49494/tcp"]);
-    assert.deepEqual(fw.records(), [
-      "firewalld-permanent-0-public", "firewalld-permanent-49494-public", "firewalld-runtime-0-public", "firewalld-runtime-49494-public",
-    ]);
+    assert.deepEqual(fw.runtime(), [`public ${ssdp}`, `public ${http}`]);
+    assert.ok(!fw.permanent().includes("public service=ssdp"));
+    assert.deepEqual(fw.records(), [record("permanent", 0), record("permanent", 49494), record("runtime", 0), record("runtime", 49494)]);
+  } finally {
+    fw.cleanup();
+  }
+});
+
+test("firewalld: a failed legacy removal leaves its record and does not report success", SKIP, () => {
+  const fw = fixture({ permanent: ["public service=ssdp"] });
+  const old = "firewalld-permanent-0-public";
+  try {
+    mkdirSync(fw.rules);
+    writeFileSync(join(fw.rules, old), "");
+    const failed = fw.run(["firewall"], "y\n", { FW_FAIL_REMOVE: "permanent service=ssdp" });
+    assert.equal(failed.status, 1, failed.output);
+    assert.doesNotMatch(failed.output, /Firewall rules saved/);
+    assert.ok(fw.records().includes(old));
+    const undo = fw.run(["firewall", "-D"], "y\n");
+    assert.equal(undo.status, 0, undo.output);
+    assert.deepEqual([fw.permanent(), fw.runtime(), fw.records()], [[], [], []]);
   } finally {
     fw.cleanup();
   }
@@ -135,23 +205,23 @@ test("an add interrupted before its record was kept is offered for removal, neve
   const uuid = "123e4567-e89b-12d3-a456-426614174000";
   const pending = (fw: ReturnType<typeof fixture>) => {
     mkdirSync(fw.rules);
-    writeFileSync(join(fw.rules, `.firewalld-permanent-49494-public.${uuid}.pending`), "");
+    writeFileSync(join(fw.rules, `.${record("permanent", 49494)}.${uuid}.pending`), "");
   };
 
-  const declined = fixture({ permanent: ["public port=49494/tcp"] });
+  const declined = fixture({ permanent: [`public ${http}`] });
   try {
     pending(declined);
     const result = declined.run(["firewall", "-D"], "n\n");
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /interrupted before it kept a record/);
-    assert.match(result.output, /firewall-cmd --permanent --zone=public --remove-port=49494\/tcp/);
-    assert.deepEqual(declined.permanent(), ["public port=49494/tcp"], "declining leaves the rule");
+    assert.match(result.output, /firewall-cmd --permanent --zone=public '--remove-rich-rule=.*192\.0\.2\.0\/24/);
+    assert.deepEqual(declined.permanent(), [`public ${http}`], "declining leaves the rule");
     assert.equal(declined.records().length, 1, "and the receipt");
   } finally {
     declined.cleanup();
   }
 
-  const confirmed = fixture({ permanent: ["public port=49494/tcp"] });
+  const confirmed = fixture({ permanent: [`public ${http}`] });
   try {
     pending(confirmed);
     const result = confirmed.run(["uninstall", "--yes"], "y\n");

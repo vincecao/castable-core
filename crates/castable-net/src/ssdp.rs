@@ -5,6 +5,7 @@
 use crate::{Discovery, DiscoveryStatus};
 use castable_core::device::{announcements, parse_search, search_responses, Announce, DESCRIPTION_PATH};
 use castable_core::DeviceInfo;
+use if_addrs::{IfAddr, Ifv4Addr};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdp};
@@ -62,22 +63,43 @@ fn serves(bound: Option<Ipv4Addr>, ip: Ipv4Addr) -> bool {
     bound.is_some_and(|b| b.is_unspecified() || b == ip)
 }
 
-/// A running interface's first IPv4 address the HTTP listener serves. Exclude
-/// loopback, link-local, and point-to-point interfaces (e.g. cellular or VPN).
-fn lan_networks(bound: Option<Ipv4Addr>) -> Networks {
-    let Ok(interfaces) = if_addrs::get_if_addrs() else { return Networks::new() };
-    let mut networks = Networks::new();
-    for i in interfaces {
-        if !i.is_oper_up() || i.is_p2p() {
-            continue;
+fn lan_ipv4_interfaces() -> impl Iterator<Item = (String, Ifv4Addr)> {
+    if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter_map(|interface| {
+        if !interface.is_oper_up() || interface.is_p2p() {
+            return None;
         }
-        if let IpAddr::V4(ip) = i.ip() {
-            if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && serves(bound, ip) {
-                networks.entry(i.name).or_insert(ip);
+        match interface.addr {
+            IfAddr::V4(addr) if !addr.ip.is_loopback() && !addr.ip.is_link_local() && !addr.ip.is_unspecified() => {
+                Some((interface.name, addr))
             }
+            _ => None,
         }
+    })
+}
+
+/// A running LAN interface's first IPv4 address the HTTP listener serves.
+fn lan_networks(bound: Option<Ipv4Addr>) -> Networks {
+    let mut networks = Networks::new();
+    for (name, addr) in lan_ipv4_interfaces().filter(|(_, addr)| serves(bound, addr.ip)) {
+        networks.entry(name).or_insert(addr.ip);
     }
     networks
+}
+
+fn subnet(ip: Ipv4Addr, prefix: u8) -> Option<(Ipv4Addr, u8)> {
+    // A default route or invalid prefix is not a LAN subnet.
+    if !(1..=32).contains(&prefix) {
+        return None;
+    }
+    Some(((u32::from(ip) & (u32::MAX << (32 - prefix))).into(), prefix))
+}
+
+/// The distinct IPv4 subnets of the interfaces eligible for SSDP.
+pub fn lan_ipv4_subnets() -> Vec<(Ipv4Addr, u8)> {
+    let mut subnets: Vec<_> = lan_ipv4_interfaces().filter_map(|(_, addr)| subnet(addr.ip, addr.prefixlen)).collect();
+    subnets.sort_unstable();
+    subnets.dedup();
+    subnets
 }
 
 fn addresses(networks: &Networks) -> Vec<Ipv4Addr> {
@@ -281,6 +303,13 @@ mod tests {
 
     fn first_network() -> Option<(String, Ipv4Addr)> {
         lan_networks(Some(Ipv4Addr::UNSPECIFIED)).into_iter().next()
+    }
+
+    #[test]
+    fn lan_subnets_are_network_addresses_and_never_the_default_route() {
+        assert_eq!(subnet(Ipv4Addr::new(192, 0, 2, 201), 25), Some((Ipv4Addr::new(192, 0, 2, 128), 25)));
+        assert_eq!(subnet(Ipv4Addr::new(198, 51, 100, 9), 32), Some((Ipv4Addr::new(198, 51, 100, 9), 32)));
+        assert_eq!(subnet(Ipv4Addr::new(203, 0, 113, 8), 0), None);
     }
 
     #[tokio::test]

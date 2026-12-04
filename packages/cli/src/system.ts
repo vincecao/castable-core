@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { dirname, join, delimiter, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { FIREWALL_RULES_DIR, firewalldCommand, firewalldRuleArg, parseRuleKey, ruleKey, staleWindowsRules, ufwPort, validFirewallZone, WIN_RULES, WINDOWS_OWNED_QUERY, windowsLegacyQuery, type FirewalldStore, type LinuxFirewallRemoval, type LinuxFirewallRule, type WindowsOwnedRule } from "./firewall.ts";
+import { FIREWALL_RULES_DIR, firewalldCommand, firewalldRuleArg, parseRuleKey, ruleKey, staleWindowsRules, ufwRuleArgs, validFirewallZone, WIN_RULES, WINDOWS_OWNED_QUERY, windowsLegacyQuery, type FirewalldStore, type LinuxFirewallRemoval, type LinuxFirewallRule, type WindowsOwnedRule } from "./firewall.ts";
 import type { Paths } from "./cleanup.ts";
 import { LEDGER_FILE, parseLedger, withInstalled, without, type Installed } from "./players.ts";
 import { patchToml, RUNNERS, type PlayerInfo, type Runner, type Settings } from "./wizard.ts";
@@ -196,15 +196,19 @@ export function firewallRuleExists(rule: LinuxFirewallRule | LinuxFirewallRemova
   if (rule.backend === "ufw") {
     const result = queryFirewall(["ufw", "show", "added"]);
     if (result.status !== 0) throw new Error("Could not inspect existing UFW rules.");
-    const spec = ufwPort(rule.port);
-    const [port, protocol] = spec.split("/");
+    const args = ufwRuleArgs(rule).join(" ");
+    const [port, protocol] = args.split("/");
     return result.output.split(/\r?\n/).some((line) => {
-      const command = line.trim().split(/\s+comment\s+/, 1)[0];
-      return command === `ufw allow ${spec}` || command === `ufw allow in ${spec}` ||
-        command === `ufw allow from any to any port ${port} proto ${protocol}`;
+      const command = line.trim().split(/\s+comment\s+/, 1)[0]?.replace(/^ufw allow in /, "ufw allow ");
+      if (command === `ufw allow ${args}`) return true;
+      if (rule.cidr) {
+        // ufw can print a single host without its /32.
+        return rule.cidr.endsWith("/32") && command === `ufw allow ${args.replace("/32 ", " ")}`;
+      }
+      return command === `ufw allow from any to any port ${port} proto ${protocol}`;
     });
   }
-  const query = firewalldRuleArg("query", rule.port);
+  const query = firewalldRuleArg("query", rule);
   const result = queryFirewall([...firewalldCommand(store), `--zone=${rule.zone}`, query]);
   if (result.status === 0 && result.output === "yes") return true;
   if (result.status === 1 && result.output === "no") return false;
@@ -301,6 +305,17 @@ const ask = (bin: string, args: string[]) => execFileSync(bin, args, { encoding:
 
 export const listPlayers = (bin: string): PlayerInfo[] => JSON.parse(ask(bin, ["--players", "--json"])) as PlayerInfo[];
 export const settingsPath = (bin: string): string => ask(bin, ["--print-config-path"]);
+
+/** Older receivers may not have this read-only flag. The planner then uses local fallback ranges. */
+export function lanSubnets(bin: string): string[] {
+  try {
+    return execFileSync(bin, ["--print-lan-subnets"], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    }).trim().split(/\r?\n/);
+  } catch {
+    return [];
+  }
+}
 
 /** Reads the keys the wizard writes; the receiver itself validates the file. */
 export function readSettings(path: string): Partial<Settings> {

@@ -1,9 +1,7 @@
-// `castable firewall`: lets phones through this OS's firewall, with the
-// receiver's real path and port filled in; `undoFirewallPlan` takes it back
-// out for `castable uninstall`. Pure: it plans the commands; the CLI
-// (cli.tsx) runs them. The commands are the ones `castable help` shows.
+// `castable firewall` and its undo: pure plans with the receiver's real path and port.
 
 import { createHash } from "node:crypto";
+import { isIPv4 } from "node:net";
 import { win32 } from "node:path";
 import type { Os } from "./help.ts";
 
@@ -12,6 +10,8 @@ export interface FirewallFacts {
   receiver: string;
   /** The saved port: undefined for the default (49494), 0 for "a free one each time". */
   port: number | undefined;
+  /** IPv4 CIDRs from the receiver's LAN interface scan. Empty when unavailable. */
+  lanSubnets?: readonly string[];
   /** Whether a program is on the PATH (ufw, firewall-cmd). */
   has: (program: string) => boolean;
   /**
@@ -22,8 +22,9 @@ export interface FirewallFacts {
   active?: (program: string) => boolean | undefined;
 }
 
-type UfwRule = { backend: "ufw"; port: number; zone?: never; scope?: never };
-type FirewalldTarget = { backend: "firewalld"; port: number; zone: string };
+type MediaRule = { port: number; cidr?: string };
+type UfwRule = MediaRule & { backend: "ufw"; zone?: never; scope?: never };
+type FirewalldTarget = MediaRule & { backend: "firewalld"; zone: string };
 
 export type FirewalldStore = "permanent" | "runtime" | "offline";
 /** The stores a record can own; `offline` only removes. */
@@ -34,7 +35,7 @@ type FirewalldRule = FirewalldTarget & { scope?: FirewalldScope };
 /** Saved rules have a backend-specific identity. Port zero identifies SSDP. */
 export type LinuxFirewallRule = UfwRule | FirewalldRule;
 
-type FirewalldRemoval = FirewalldTarget & { readonly store: FirewalldStore };
+type FirewalldRemoval = FirewalldTarget & { readonly store: FirewalldStore; readonly legacySsdpPort?: true };
 export type LinuxFirewallRemoval = UfwRule | FirewalldRemoval;
 
 export function firewalldCommand(store: FirewalldStore): string[] {
@@ -45,13 +46,22 @@ export function firewalldCommand(store: FirewalldStore): string[] {
   }
 }
 
-/** A planned add has a backend and port. The CLI resolves the firewalld zone before execution. */
-type LinuxFirewallTarget =
-  | { backend: "ufw"; port: number }
-  | { backend: "firewalld"; port: number; scope: FirewalldScope };
+/** The CLI resolves the firewalld zone before execution. */
+type LinuxFirewallTarget = { port: number; cidr: string } & (
+  | { backend: "ufw" }
+  | { backend: "firewalld"; scope: FirewalldScope }
+);
 
 /** firewalld is changed one store at a time: saved configuration first, then the running one. */
 const FIREWALLD_ADD_STORES: readonly FirewalldScope[] = ["permanent", "runtime"];
+
+// The IPv4 peer ranges SSDP answers, excluding loopback.
+const FALLBACK_SUBNETS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"];
+
+function validSubnet(cidr: string): boolean {
+  const parts = /^([0-9.]+)\/([1-9]|[12][0-9]|3[0-2])$/.exec(cidr);
+  return parts !== null && isIPv4(parts[1]!);
+}
 
 export const FIREWALL_RULES_DIR = "firewall-rules";
 export const LEGACY_FIREWALL_NOTE = "No recorded rules. To review matching older rules separately, run `castable firewall -D --legacy`.";
@@ -60,12 +70,25 @@ export const TRACKED_FIREWALL_NOTE = "Cleanup covers recorded rules. To review m
 export const validFirewallZone = (zone: string) => /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(zone);
 
 export function ruleKey(rule: LinuxFirewallRule): string {
-  return rule.backend === "firewalld"
+  const key = rule.backend === "firewalld"
     ? `firewalld-${rule.scope ? `${rule.scope}-` : ""}${rule.port}-${rule.zone}`
     : `ufw-${rule.port}`;
+  // Older versions ignore v2 records rather than misreading them as bare-port rules.
+  return rule.cidr ? `v2-${key}@${rule.cidr.replace("/", "-")}` : key;
 }
 
 export function parseRuleKey(key: string): LinuxFirewallRule | null {
+  if (key.startsWith("v2-")) {
+    const parts = /^v2-([^@]+)@([0-9.]+)-([0-9]+)$/.exec(key);
+    if (!parts) return null;
+    const cidr = `${parts[2]}/${parts[3]}`;
+    const rule = parseLegacyRuleKey(parts[1]!);
+    return rule && validSubnet(cidr) ? { ...rule, cidr } : null;
+  }
+  return parseLegacyRuleKey(key);
+}
+
+function parseLegacyRuleKey(key: string): LinuxFirewallRule | null {
   const match = /^(ufw|firewalld)-(?:(permanent|runtime)-)?(0|[1-9][0-9]{0,4})(?:-(.+))?$/.exec(key);
   if (!match) return null;
   const [, backend, scope, value, zone] = match;
@@ -78,10 +101,21 @@ export function parseRuleKey(key: string): LinuxFirewallRule | null {
   return null;
 }
 
-export const ufwPort = (port: number) => port ? `${port}/tcp` : "1900/udp";
+function mediaPort(port: number) {
+  return port ? { number: port, protocol: "tcp" } : { number: 1900, protocol: "udp" };
+}
 
-export function firewalldRuleArg(action: "add" | "query" | "remove", port: number): string {
-  return port ? `--${action}-port=${port}/tcp` : `--${action}-service=ssdp`;
+export function ufwRuleArgs({ port, cidr }: MediaRule): string[] {
+  const media = mediaPort(port);
+  return cidr
+    ? ["from", cidr, "to", "any", "port", String(media.number), "proto", media.protocol]
+    : [`${media.number}/${media.protocol}`];
+}
+
+export function firewalldRuleArg(action: "add" | "query" | "remove", { port, cidr, legacySsdpPort }: MediaRule & { legacySsdpPort?: true }): string {
+  const media = mediaPort(port);
+  if (cidr) return `--${action}-rich-rule=rule family="ipv4" source address="${cidr}" port port="${media.number}" protocol="${media.protocol}" accept`;
+  return port || legacySsdpPort ? `--${action}-port=${media.number}/${media.protocol}` : `--${action}-service=ssdp`;
 }
 
 /** One command to run, with what it does in plain words. */
@@ -213,34 +247,40 @@ function linux(f: FirewallFacts): Plan {
       steps: [],
       notes: installed.length
         ? [`${offText}, so no rules were added. If a different firewall is blocking Castable, check its settings.`]
-        : [`No ufw or firewalld here. If another firewall is on, allow UDP 1900 and TCP ${port} in it; with none, there's nothing to allow.`],
+        : [`No ufw or firewalld here. If another firewall is on, allow UDP 1900 and TCP ${port} only from the trusted LAN; with none, there's nothing to allow.`],
     };
   }
 
   const notes = [];
   if (f.port === 0) {
-    notes.push('Your port changes every run ("a free one each time"), so only UDP 1900 was allowed. Pick 49494 in `castable setup`, then run `castable firewall` again.');
+    notes.push('Your port changes every run ("a free one each time"), so these rules only cover UDP 1900. Pick 49494 in `castable setup`, then run `castable firewall` again.');
   }
   if (f.active && unknown.includes(which)) {
     notes.push(`Couldn't verify that ${which} is running. If discovery is still blocked, check its status.`);
   }
+  const detected = [...new Set(f.lanSubnets?.filter(validSubnet))];
+  const subnets = detected.length ? detected : FALLBACK_SUBNETS;
+  notes.push(`Scope: LAN IPv4 source ranges${detected.length ? "" : " (private and local fallback; no LAN subnet detected)"}: ${subnets.join(", ")}.`);
+  notes.push("Continue only on a trusted network. Other firewall rules or zone policies can still allow access.");
 
-  const what = (port: number) => port ? `TCP ${port}` : "UDP 1900";
-  // firewalld: each store is changed directly. `--reload` would replace the running
-  // configuration, dropping rules that exist only there (an administrator's or another app's).
-  const steps = linuxPorts(f.port).flatMap((port): Step[] => which === "ufw"
-    ? [{
-        say: `Allowing ${what(port)} in ufw`,
-        program: "sudo",
-        args: ["ufw", "allow", ufwPort(port)],
-        linux: { kind: "add", target: { backend: "ufw", port } },
-      }]
-    : FIREWALLD_ADD_STORES.map((scope): Step => ({
-        say: `Allowing ${what(port)} in firewalld (${scope === "permanent" ? "saved configuration" : "running configuration"})`,
-        program: "sudo",
-        args: [...firewalldCommand(scope), firewalldRuleArg("add", port)],
-        linux: { kind: "add", target: { backend: "firewalld", port, scope } },
-      })));
+  const steps = linuxPorts(f.port).flatMap((port) => subnets.flatMap((cidr): Step[] => {
+    const { number, protocol } = mediaPort(port);
+    const what = `${protocol.toUpperCase()} ${number} from ${cidr}`;
+    const rule = { port, cidr };
+    if (which === "ufw") return [{
+      say: `Allowing ${what} in ufw`,
+      program: "sudo",
+      args: ["ufw", "allow", ...ufwRuleArgs(rule)],
+      linux: { kind: "add", target: { backend: "ufw", ...rule } },
+    }];
+    // No reload: it would replace runtime-only administrator rules.
+    return FIREWALLD_ADD_STORES.map((scope): Step => ({
+      say: `Allowing ${what} in firewalld (${scope === "permanent" ? "saved configuration" : "running configuration"})`,
+      program: "sudo",
+      args: [...firewalldCommand(scope), firewalldRuleArg("add", rule)],
+      linux: { kind: "add", target: { backend: "firewalld", ...rule, scope } },
+    }));
+  }));
   return { steps, notes };
 }
 
@@ -309,13 +349,26 @@ export function staleWindowsFirewallPlan(names: readonly string[]): Step {
   return windowsElevated("Removing Castable's firewall rules for copies that no longer exist (Windows asks for permission)", [line]);
 }
 
-/** Candidate port rules have no ownership marker. The caller must show and confirm actual matches. */
-export function legacyLinuxFirewallRules(port: number | undefined, hasUfw: boolean, zone: string | undefined): LinuxFirewallRule[] {
+/** Candidate wide-open rules have no ownership marker. Only exact matches should be offered. */
+export function legacyLinuxRemovalTargets(port: number | undefined, hasUfw: boolean, zone: string | undefined, offline: boolean): LinuxFirewallRemoval[] {
   const ports = linuxPorts(port);
-  return [
+  const targets = linuxRemovalTargets([
     ...(hasUfw ? ports.map((port) => ({ backend: "ufw" as const, port })) : []),
     ...(zone ? ports.map((port) => ({ backend: "firewalld" as const, port, zone })) : []),
-  ];
+  ], offline);
+  const udpPorts = targets.flatMap((target): FirewalldRemoval[] =>
+    target.backend === "firewalld" && target.port === 0 ? [{ ...target, legacySsdpPort: true }] : []);
+  return [...targets, ...udpPorts];
+}
+
+/** Replace unrestricted rules and owned rules for source ranges no longer selected. */
+export function linuxMigrationPlan(
+  recorded: readonly LinuxFirewallRule[], candidates: readonly LinuxFirewallRemoval[], offline: boolean, subnets: ReadonlySet<string> | undefined,
+): { steps: Step[]; records: LinuxFirewallRule[] } {
+  const records = recorded.filter((rule) => !rule.cidr || (subnets !== undefined && !subnets.has(rule.cidr)));
+  const targets = linuxRemovalTargets(records, offline);
+  const unique = new Map([...targets, ...candidates].map((target) => [removalKey(target), target]));
+  return { steps: [...unique.values()].map(linuxRemovalStep), records };
 }
 
 /**
@@ -330,7 +383,10 @@ export function linuxRemovalTargets(rules: readonly LinuxFirewallRule[], offline
     const stores: readonly FirewalldStore[] = offline
       ? rule.scope === "runtime" ? [] : ["offline"]
       : rule.scope ? [rule.scope] : ["permanent", "runtime"];
-    return stores.map((store): FirewalldRemoval => ({ backend: "firewalld", port: rule.port, zone: rule.zone, store }));
+    return stores.map((store): FirewalldRemoval => {
+      const { scope: _, ...target } = rule;
+      return { ...target, store };
+    });
   }).filter((target) => {
     const key = removalKey(target);
     return !seen.has(key) && seen.add(key);
@@ -339,12 +395,12 @@ export function linuxRemovalTargets(rules: readonly LinuxFirewallRule[], offline
 
 /** Identity of one removal: records and candidates that cover it agree on this. */
 export const removalKey = (target: LinuxFirewallRemoval): string =>
-  target.backend === "ufw" ? ruleKey(target) : `${ruleKey(target)}:${target.store}`;
+  target.backend === "ufw" ? ruleKey(target) : `${ruleKey(target)}:${target.store}${target.legacySsdpPort ? ":udp" : ""}`;
 
 export function linuxRemovalStep(target: LinuxFirewallRemoval): Step {
   const args = target.backend === "ufw"
-    ? ["ufw", "delete", "allow", ufwPort(target.port)]
-    : [...firewalldCommand(target.store), `--zone=${target.zone}`, firewalldRuleArg("remove", target.port)];
+    ? ["ufw", "delete", "allow", ...ufwRuleArgs(target)]
+    : [...firewalldCommand(target.store), `--zone=${target.zone}`, firewalldRuleArg("remove", target)];
   return {
     say: `Removing a firewall rule (${args.join(" ")})`,
     program: "sudo",
