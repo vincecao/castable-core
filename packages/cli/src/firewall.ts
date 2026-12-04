@@ -133,6 +133,8 @@ export interface Plan {
   steps: Step[];
   /** Said after the steps run: what's left to the person. */
   notes: string[];
+  /** Validated interface CIDRs only; absent when planning fallback rules. */
+  detectedSubnets?: ReadonlySet<string>;
 }
 
 /** PowerShell reads all of these as single quotes; doubling one inside '...' keeps it literal. */
@@ -258,9 +260,9 @@ function linux(f: FirewallFacts): Plan {
   if (f.active && unknown.includes(which)) {
     notes.push(`Couldn't verify that ${which} is running. If discovery is still blocked, check its status.`);
   }
-  const detected = [...new Set(f.lanSubnets?.filter(validSubnet))];
-  const subnets = detected.length ? detected : FALLBACK_SUBNETS;
-  notes.push(`Scope: LAN IPv4 source ranges${detected.length ? "" : " (private and local fallback; no LAN subnet detected)"}: ${subnets.join(", ")}.`);
+  const detectedSubnets = new Set(f.lanSubnets?.filter(validSubnet));
+  const subnets = detectedSubnets.size ? [...detectedSubnets] : FALLBACK_SUBNETS;
+  notes.push(`Scope: LAN IPv4 source ranges${detectedSubnets.size ? "" : " (private and local fallback; no LAN subnet detected)"}: ${subnets.join(", ")}.`);
   notes.push("Continue only on a trusted network. Other firewall rules or zone policies can still allow access.");
 
   const steps = linuxPorts(f.port).flatMap((port) => subnets.flatMap((cidr): Step[] => {
@@ -281,7 +283,7 @@ function linux(f: FirewallFacts): Plan {
       linux: { kind: "add", target: { backend: "firewalld", ...rule, scope } },
     }));
   }));
-  return { steps, notes };
+  return { steps, notes, ...(detectedSubnets.size ? { detectedSubnets } : {}) };
 }
 
 export function firewallPlan(f: FirewallFacts): Plan {

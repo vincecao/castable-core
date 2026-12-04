@@ -120,7 +120,6 @@ async function allow(bin: string): Promise<number> {
     ...(detected ? { lanSubnets: detected } : {}),
   });
   let zone: string | undefined;
-  const subnets = new Set<string>();
   const steps: { command: Step; rule?: LinuxFirewallRule }[] = [];
   const desired: LinuxFirewallRule[] = [];
   if (plan.steps.some((step) => step.linux?.kind === "add")) console.log("Checking current firewall settings (read-only; may ask for your password).");
@@ -130,7 +129,6 @@ async function allow(bin: string): Promise<number> {
       continue;
     }
     const { target } = step.linux;
-    subnets.add(target.cidr);
     const rule: LinuxFirewallRule = target.backend === "ufw"
       ? target
       : { ...target, zone: zone ??= sys.firewalldZone() };
@@ -162,7 +160,7 @@ async function allow(bin: string): Promise<number> {
       }
       return false;
     });
-    const replacements = linuxMigrationPlan(selected, candidates, false, detected?.some((cidr) => subnets.has(cidr)) ? subnets : undefined);
+    const replacements = linuxMigrationPlan(selected, candidates, false, plan.detectedSubnets);
     oldRecords = replacements.records;
     migration = replacements.steps.filter((step) => step.linux?.kind === "remove" && removalExists(step.linux.target));
     if (zone) console.log(`firewalld zone: ${zone}. The saved and running configurations are changed without a reload.`);
