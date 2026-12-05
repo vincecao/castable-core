@@ -277,6 +277,9 @@ pub(crate) async fn session_with_events(
 /// observed (the [`load`] of this cast, so no event of it is missed). The mpv
 /// is shared by every cast, so it is never asked to quit. The host owns the
 /// event sink so it can reject callbacks from a retired playback attempt.
+/// The sink runs inline and must not block. Invalidate the attempt before
+/// teardown: an in-flight callback can still be delivered, and a route retry
+/// can reuse the same cast generation.
 pub async fn session_from(
     gen: Gen,
     endpoint: PathBuf,
