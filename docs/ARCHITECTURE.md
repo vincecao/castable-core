@@ -314,6 +314,11 @@ invalidate the previous token. Provider names, eligibility and device
 compatibility stay with the product. Existing single-provider dispatch retains
 its behavior.
 
+An embedded mpv session takes a host-provided event sink. The host can
+associate those `PlayerEvent`s with the same attempt as its other backends
+before forwarding them to `Handle::player_event`. The external mpv runner
+still reports directly to the receiver.
+
 
 ## 5. Players
 
