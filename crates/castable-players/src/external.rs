@@ -6,9 +6,19 @@ use crate::spec::{Control, PlayerSpec, Vars};
 use crate::{mpv, vlc};
 use castable_net::{CastError, ErrorCode, Gen, Handle, MediaDescriptor, Player, PlayerCommand, PlayerEvent};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+static NEXT_MPV_SOCKET: AtomicU64 = AtomicU64::new(0);
+
+fn new_mpv_endpoint() -> Option<PathBuf> {
+    // An incumbent and staged player may share the same cast generation.
+    // The private directory already separates receiver processes on Unix.
+    let id = NEXT_MPV_SOCKET.fetch_add(1, Ordering::Relaxed);
+    mpv::endpoint(&format!("{id:x}"))
+}
 
 pub(crate) type EventSink = Arc<dyn Fn(PlayerEvent) + Send + Sync>;
 
@@ -40,6 +50,8 @@ impl External {
     /// Observes the same typed events as the receiver's default event path.
     /// The callback may run concurrently on the process watcher and control
     /// session. Keep it short and use the attempt identity when forwarding events.
+    /// Invalidate the attempt before closing the player. A pending control
+    /// request can still deliver an event after `Player::close` returns.
     /// Child output is private to diagnosis and load failures contain only the error code.
     pub fn with_event_sink(
         name: &str,
@@ -115,7 +127,7 @@ impl External {
         match self.spec.control {
             Control::MpvIpc => {
                 // No private folder for the socket: refuse rather than put it where others could reach it.
-                let Some(path) = mpv::endpoint(&format!("{}-{}", std::process::id(), gen.0)) else {
+                let Some(path) = new_mpv_endpoint() else {
                     let error =
                         CastError::with_detail(ErrorCode::Io, "no private folder for the player's control socket");
                     tracing::error!(target: "player", code = %error.code.id(), error = error.code.name(), player = %self.name, "can't control the player: no private folder for its socket (check XDG_RUNTIME_DIR and the temp folder)");
@@ -249,6 +261,11 @@ impl Player for External {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_and_incumbent_players_get_different_mpv_endpoints() {
+        assert_ne!(new_mpv_endpoint().unwrap(), new_mpv_endpoint().unwrap());
+    }
 
     #[cfg(unix)]
     #[tokio::test]
