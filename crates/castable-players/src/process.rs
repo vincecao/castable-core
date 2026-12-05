@@ -1,7 +1,8 @@
 //! Starting, stopping and watching a player's process: shared by every backend.
 
 use crate::diagnose::{classify, meaningful, Tail};
-use castable_net::{CastError, ErrorCategory, ErrorCode, Gen, Handle, PlayerEvent};
+use crate::external::EventSink;
+use castable_net::{CastError, ErrorCategory, ErrorCode, Gen, PlayerEvent};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -30,7 +31,13 @@ pub struct Proc {
 }
 
 impl Proc {
-    pub fn spawn(mut cmd: Command, gen: Gen, handle: Handle, on_exit: OnExit) -> std::io::Result<Proc> {
+    pub fn spawn(
+        mut cmd: Command,
+        gen: Gen,
+        emit: EventSink,
+        on_exit: OnExit,
+        trace_output: bool,
+    ) -> std::io::Result<Proc> {
         let program = cmd.as_std().get_program().to_string_lossy().into_owned();
         let mut child =
             cmd.kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -39,10 +46,10 @@ impl Proc {
         // 403 Forbidden"), which its exit code alone doesn't.
         let tail = Tail::default();
         if let Some(out) = child.stdout.take() {
-            tokio::spawn(read_output(out, tail.clone()));
+            tokio::spawn(read_output(out, tail.clone(), trace_output));
         }
         if let Some(err) = child.stderr.take() {
-            tokio::spawn(read_output(err, tail.clone()));
+            tokio::spawn(read_output(err, tail.clone(), trace_output));
         }
         let watched = tail.clone();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -79,7 +86,7 @@ impl Proc {
                     };
                     if let Some(event) = event {
                         if !matches!(on_exit, OnExit::Socket { .. }) || tail.claim_failure() {
-                            handle.player_event(event);
+                            emit(event);
                         }
                     }
                 }
@@ -103,25 +110,26 @@ impl Proc {
     }
 }
 
-/// Reads a player's output line by line: each meaningful line is logged at
-/// debug (with its error code, if it names one) and kept in `tail`.
-async fn read_output(stream: impl AsyncRead + Unpin, tail: Tail) {
+/// Keeps meaningful lines for error classification. The CLI can also trace them.
+async fn read_output(stream: impl AsyncRead + Unpin, tail: Tail, trace_output: bool) {
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Some(line) = meaningful(&line) else { continue };
-        match classify(&line) {
-            Some(code) => {
-                tracing::debug!(target: "player", output = %line, code = %code.id(), error = code.name(), "player says")
+        if trace_output {
+            match classify(&line) {
+                Some(code) => {
+                    tracing::debug!(target: "player", output = %line, code = %code.id(), error = code.name(), "player says")
+                }
+                None => tracing::debug!(target: "player", output = %line, "player says"),
             }
-            None => tracing::debug!(target: "player", output = %line, "player says"),
         }
         tail.push(line);
     }
 }
 
 /// Reports a failed start (the program isn't installed, usually).
-pub fn report_spawn_error(handle: &Handle, gen: Gen, program: &str, e: std::io::Error) {
+pub fn report_spawn_error(emit: &EventSink, gen: Gen, program: &str, e: std::io::Error) {
     let error = CastError::with_detail(ErrorCode::PlayerMissing, format!("{program}: {e}"));
     tracing::error!(target: "player", code = %error.code.id(), error = error.code.name(), detail = %e, program, "can't start the player; is it installed?");
-    handle.player_event(PlayerEvent::LoadFailed { gen, error });
+    emit(PlayerEvent::LoadFailed { gen, error });
 }

@@ -4,18 +4,20 @@
 use crate::process::{report_spawn_error, OnExit, Proc};
 use crate::spec::{Control, PlayerSpec, Vars};
 use crate::{mpv, vlc};
-use castable_net::{
-    player::assume_loaded, CastError, ErrorCode, Gen, Handle, MediaDescriptor, Player, PlayerCommand, PlayerEvent,
-};
+use castable_net::{CastError, ErrorCode, Gen, Handle, MediaDescriptor, Player, PlayerCommand, PlayerEvent};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+pub(crate) type EventSink = Arc<dyn Fn(PlayerEvent) + Send + Sync>;
 
 pub struct External {
     name: String,
     spec: PlayerSpec,
     program: PathBuf,
-    handle: Handle,
+    emit: EventSink,
+    trace_child_output: bool,
     proc: Option<Proc>,
     /// `{font}`: the font for on-screen text and subtitles, if set.
     font: Option<String>,
@@ -32,6 +34,28 @@ pub struct External {
 
 impl External {
     pub fn new(name: &str, spec: PlayerSpec, handle: Handle) -> Result<Self, CastError> {
+        Self::build(name, spec, Arc::new(move |event| handle.player_event(event)), true)
+    }
+
+    /// Observes the same typed events as the receiver's default event path.
+    /// The callback may run concurrently on the process watcher and control
+    /// session. Keep it short and use the attempt identity when forwarding events.
+    /// Child output is private to diagnosis and load failures contain only the error code.
+    pub fn with_event_sink(
+        name: &str,
+        spec: PlayerSpec,
+        emit: impl Fn(PlayerEvent) + Send + Sync + 'static,
+    ) -> Result<Self, CastError> {
+        let emit = Arc::new(move |mut event| {
+            if let PlayerEvent::LoadFailed { error, .. } = &mut event {
+                error.detail = None;
+            }
+            emit(event);
+        });
+        Self::build(name, spec, emit, false)
+    }
+
+    fn build(name: &str, spec: PlayerSpec, emit: EventSink, trace_child_output: bool) -> Result<Self, CastError> {
         if !spec.runs_here() {
             let os = std::env::consts::OS;
             return Err(CastError::with_detail(
@@ -46,7 +70,8 @@ impl External {
             name: name.into(),
             spec,
             program,
-            handle,
+            emit,
+            trace_child_output,
             proc: None,
             font: None,
             gen: None,
@@ -94,7 +119,7 @@ impl External {
                     let error =
                         CastError::with_detail(ErrorCode::Io, "no private folder for the player's control socket");
                     tracing::error!(target: "player", code = %error.code.id(), error = error.code.name(), player = %self.name, "can't control the player: no private folder for its socket (check XDG_RUNTIME_DIR and the temp folder)");
-                    return self.handle.player_event(PlayerEvent::LoadFailed { gen, error });
+                    return (self.emit)(PlayerEvent::LoadFailed { gen, error });
                 };
                 vars.insert("ipc", path.display().to_string());
                 self.socket = Some(path.clone());
@@ -107,7 +132,7 @@ impl External {
             Control::Launch => {}
         }
         let args = self.spec.expand_args(&vars);
-        tracing::debug!(target: "player", player = %self.name, program = %self.program.display(), ?args, "launch");
+        tracing::debug!(target: "player", player = %self.name, program = %self.program.display(), "launch");
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(&args);
         let on_exit = match self.spec.control {
@@ -123,27 +148,32 @@ impl External {
             },
             Control::VlcHttp => OnExit::ClosedOrFailed,
         };
-        let proc = match Proc::spawn(cmd, gen, self.handle.clone(), on_exit) {
+        let proc = match Proc::spawn(cmd, gen, self.emit.clone(), on_exit, self.trace_child_output) {
             Ok(p) => p,
-            Err(e) => return report_spawn_error(&self.handle, gen, &self.name, e),
+            Err(e) => return report_spawn_error(&self.emit, gen, &self.name, e),
         };
         let tail = proc.tail();
         self.proc = Some(proc);
         self.gen = Some(gen);
-        let handle = self.handle.clone();
+        let emit = self.emit.clone();
         match self.spec.control {
             Control::MpvIpc => {
                 let (tx, rx) = unbounded_channel();
                 self.ctl = Some(tx);
-                self.session =
-                    Some(tokio::spawn(mpv::session(gen, socket.expect("set above for mpv-ipc"), rx, handle, tail)));
+                self.session = Some(tokio::spawn(mpv::session_with_events(
+                    gen,
+                    socket.expect("set above for mpv-ipc"),
+                    rx,
+                    emit,
+                    tail,
+                )));
             }
             Control::VlcHttp => {
                 let (tx, rx) = unbounded_channel();
                 self.ctl = Some(tx);
-                tokio::spawn(vlc::session(gen, remote, rx, handle, tail));
+                tokio::spawn(vlc::session(gen, remote, rx, emit, tail));
             }
-            Control::Launch => assume_loaded(&handle, gen),
+            Control::Launch => emit(PlayerEvent::Loaded { gen, duration: None }),
         }
     }
 }
@@ -187,7 +217,7 @@ impl Player for External {
             PlayerCommand::Stop if self.spec.control == Control::Launch => {
                 self.close().await;
                 if let Some(gen) = self.gen.take() {
-                    self.handle.player_event(PlayerEvent::Closed { gen });
+                    (self.emit)(PlayerEvent::Closed { gen });
                 }
             }
             other => self.send(other),
@@ -219,6 +249,39 @@ impl Player for External {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn custom_event_sink_receives_external_process_exit() {
+        for exit in [0, 7] {
+            let command = match exit {
+                0 => "sh -c 'exit 0' {url}",
+                _ => "sh -c 'echo HTTP error 403 Forbidden https://media.example.com/a.mp4?token=example >&2; exit 7' {url}",
+            };
+            let mut spec = PlayerSpec::from_command_line(command).unwrap();
+            spec.control = Control::VlcHttp;
+            let (events, mut received) = unbounded_channel();
+            let mut player = External::with_event_sink("ExampleCast", spec, move |event| {
+                let _ = events.send(event);
+            })
+            .unwrap();
+            let gen = Gen(12);
+            player
+                .apply(PlayerCommand::Load { gen, media: MediaDescriptor::video("https://media.example.com/a.mp4") })
+                .await;
+            let event = tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
+            assert_eq!(event.gen(), gen);
+            match event {
+                PlayerEvent::Closed { .. } if exit == 0 => {}
+                PlayerEvent::LoadFailed { error, .. } if exit == 7 => {
+                    assert_eq!(error.code, ErrorCode::Forbidden);
+                    assert!(error.detail.is_none());
+                }
+                unexpected => panic!("unexpected event for exit {exit}: {unexpected:?}"),
+            }
+            player.close().await;
+        }
+    }
 
     #[test]
     fn media_fills_its_placeholders() {

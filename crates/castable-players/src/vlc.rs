@@ -2,7 +2,8 @@
 //! random password per cast.
 
 use crate::diagnose::Tail;
-use castable_net::{AudioInfo, CastError, ErrorCode, Gen, Handle, MediaInfo, PlayerCommand, PlayerEvent, VideoInfo};
+use crate::external::EventSink;
+use castable_net::{AudioInfo, CastError, ErrorCode, Gen, MediaInfo, PlayerCommand, PlayerEvent, VideoInfo};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -65,7 +66,7 @@ pub async fn session(
     gen: Gen,
     remote: Remote,
     mut controls: UnboundedReceiver<PlayerCommand>,
-    handle: Handle,
+    emit: EventSink,
     tail: Tail,
 ) {
     let started = Instant::now();
@@ -83,7 +84,7 @@ pub async fn session(
                 let Ok(status) = remote.status(None).await else {
                     if !loaded && started.elapsed() > Duration::from_secs(30) {
                         let error = tail.refine(CastError::with_detail(ErrorCode::PlayerUnresponsive, "VLC's web remote never answered"));
-                        handle.player_event(PlayerEvent::LoadFailed { gen, error });
+                        emit(PlayerEvent::LoadFailed { gen, error });
                         return;
                     }
                     continue; // not up yet: keep the pending controls
@@ -97,14 +98,14 @@ pub async fn session(
                 let position = status["time"].as_u64().map(Duration::from_secs).unwrap_or_default();
                 if let Some(info) = media_info(&status).filter(|i| i.differs_notably(&reported)) {
                     reported = info.clone();
-                    handle.player_event(PlayerEvent::Info { gen, info: Box::new(info) });
+                    emit(PlayerEvent::Info { gen, info: Box::new(info) });
                 }
                 if !loaded && (state == "playing" || state == "paused") {
                     loaded = true;
-                    handle.player_event(PlayerEvent::Loaded { gen, duration });
+                    emit(PlayerEvent::Loaded { gen, duration });
                 } else if loaded && last_progress.elapsed() >= Duration::from_secs(1) {
                     last_progress = Instant::now();
-                    handle.player_event(PlayerEvent::Progress { gen, position, duration });
+                    emit(PlayerEvent::Progress { gen, position, duration });
                 }
             }
         }
@@ -174,6 +175,56 @@ fn vlc_codec(codec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn paused_media_reports_readiness_to_the_event_sink() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote = Remote { port: listener.local_addr().unwrap().port(), ..Remote::new() };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /requests/status.json "));
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = r#"{"state":"paused","length":42}"#;
+            stream
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let (controls, rx) = unbounded_channel();
+        let (events, mut received) = unbounded_channel();
+        let gen = Gen(7);
+        let adapter = tokio::spawn(session(
+            gen,
+            remote,
+            rx,
+            Arc::new(move |event| {
+                let _ = events.send(event);
+            }),
+            Tail::default(),
+        ));
+        let ready = tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap();
+        assert!(matches!(ready, Some(PlayerEvent::Loaded { gen: event_gen, duration: Some(duration) })
+            if event_gen == gen && duration == Duration::from_secs(42)));
+        drop(controls);
+        adapter.await.unwrap();
+        server.await.unwrap();
+    }
 
     #[test]
     fn media_info_from_vlc_status() {

@@ -6,11 +6,13 @@
 //! events, errors and media info as an external mpv.
 
 use crate::diagnose::{classify, tidy, Tail};
+use crate::external::EventSink;
 use castable_net::{
     BufferedRange, CastError, ErrorCode, Gen, Handle, MediaDescriptor, MediaInfo, MediaTrack, PlayerCommand,
     PlayerEvent, TrackKind,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 /// A buffered seek the player has not finished confirming.
@@ -258,7 +260,17 @@ pub async fn session(
     handle: Handle,
     tail: Tail,
 ) {
-    run(gen, endpoint, controls, handle, tail, Vec::new(), OnReplace::Quit).await
+    session_with_events(gen, endpoint, controls, Arc::new(move |event| handle.player_event(event)), tail).await
+}
+
+pub(crate) async fn session_with_events(
+    gen: Gen,
+    endpoint: PathBuf,
+    controls: UnboundedReceiver<PlayerCommand>,
+    emit: EventSink,
+    tail: Tail,
+) {
+    run(gen, endpoint, controls, emit, tail, Vec::new(), OnReplace::Quit).await
 }
 
 /// [`session`] for an embedded mpv, sending `first` once the properties are
@@ -272,14 +284,15 @@ pub async fn session_from(
     tail: Tail,
     first: Vec<String>,
 ) {
-    run(gen, endpoint, controls, handle, tail, first, OnReplace::KeepRunning).await
+    let emit = Arc::new(move |event| handle.player_event(event));
+    run(gen, endpoint, controls, emit, tail, first, OnReplace::KeepRunning).await
 }
 
 async fn run(
     gen: Gen,
     endpoint: PathBuf,
     mut controls: UnboundedReceiver<PlayerCommand>,
-    handle: Handle,
+    emit: EventSink,
     tail: Tail,
     first: Vec<String>,
     on_replace: OnReplace,
@@ -295,7 +308,7 @@ async fn run(
             Err(e) => {
                 let error = tail.refine(CastError::with_detail(ErrorCode::PlayerUnresponsive, format!("IPC: {e}")));
                 if on_replace == OnReplace::KeepRunning || tail.claim_failure() {
-                    handle.player_event(PlayerEvent::LoadFailed { gen, error });
+                    emit(PlayerEvent::LoadFailed { gen, error });
                 }
                 return;
             }
@@ -342,19 +355,19 @@ async fn run(
                         seek.deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                         if write.write_all(format!("{}\n", position_query(seek.request)).as_bytes()).await.is_err() {
                             let seek = pending.take().unwrap().seek;
-                            handle.player_event(PlayerEvent::BufferedSeekFinished { gen, id: seek, position: None });
+                            emit(PlayerEvent::BufferedSeekFinished { gen, id: seek, position: None });
                         }
                     }
                     _ => {
                         let seek = pending.take().unwrap().seek;
-                        handle.player_event(PlayerEvent::BufferedSeekFinished { gen, id: seek, position: None });
+                        emit(PlayerEvent::BufferedSeekFinished { gen, id: seek, position: None });
                     }
                 }
             }
             () = async { tokio::time::sleep_until(info_due.unwrap_or_else(tokio::time::Instant::now)).await }, if info_due.is_some() => {
                 info_due = None;
                 if let Some(report) = info.take_notable() {
-                    handle.player_event(PlayerEvent::Info { gen, info: Box::new(report) });
+                    emit(PlayerEvent::Info { gen, info: Box::new(report) });
                 }
             }
             ctl = controls.recv() => match ctl {
@@ -370,7 +383,7 @@ async fn run(
                             continue;
                         }
                     }
-                    handle.player_event(PlayerEvent::BufferedSeekFinished { gen, id: seek, position: None });
+                    emit(PlayerEvent::BufferedSeekFinished { gen, id: seek, position: None });
                 }
                 Some(ctl) => {
                     if matches!(ctl, PlayerCommand::Stop) {
@@ -401,7 +414,7 @@ async fn run(
                     // so by the time its socket ends the channel is closed.
                     // A stale one is dropped by gen.
                     if !controls.is_closed() {
-                        handle.player_event(PlayerEvent::Closed { gen });
+                        emit(PlayerEvent::Closed { gen });
                     }
                     return;
                 };
@@ -410,14 +423,14 @@ async fn run(
                 if matches!(event, Some("start-file" | "end-file")) {
                     position = None;
                     if let Some(seek) = pending.take() {
-                        handle.player_event(PlayerEvent::BufferedSeekFinished { gen, id: seek.seek, position: None });
+                        emit(PlayerEvent::BufferedSeekFinished { gen, id: seek.seek, position: None });
                     }
                 }
                 if event == Some("property-change") && msg["name"] == "time-pos" {
                     position = seconds(&msg["data"]);
                 }
                 if let Some(seekable) = seeking.observe(&msg) {
-                    handle.player_event(PlayerEvent::Seekability { gen, seekable });
+                    emit(PlayerEvent::Seekability { gen, seekable });
                 }
                 if msg["request_id"] == 20 {
                     cache_pending = false;
@@ -425,14 +438,14 @@ async fn run(
                         let ranges = buffered_ranges(&msg["data"]["seekable-ranges"]);
                         if ranges != buffered {
                             buffered.clone_from(&ranges);
-                            handle.player_event(PlayerEvent::BufferedSeekRanges { gen, ranges });
+                            emit(PlayerEvent::BufferedSeekRanges { gen, ranges });
                         }
                     }
                     continue;
                 }
                 if seeking.seekable != Some(false) && !buffered.is_empty() {
                     buffered.clear();
-                    handle.player_event(PlayerEvent::BufferedSeekRanges { gen, ranges: Vec::new() });
+                    emit(PlayerEvent::BufferedSeekRanges { gen, ranges: Vec::new() });
                 }
                 if let Some(seek) = &mut pending {
                     let mut step = seek.observe(&msg);
@@ -450,7 +463,7 @@ async fn run(
                             position = Some(confirmed);
                             last_progress = Instant::now();
                         }
-                        handle.player_event(PlayerEvent::BufferedSeekFinished { gen, id: seek, position: confirmed });
+                        emit(PlayerEvent::BufferedSeekFinished { gen, id: seek, position: confirmed });
                     }
                 }
                 // Don't replace a pending target with a throttled pre-seek position.
@@ -466,11 +479,11 @@ async fn run(
                     Some(PlayerEvent::LoadFailed { gen, error }) => {
                         if on_replace == OnReplace::KeepRunning || tail.claim_failure() {
                             tokio::time::sleep(Duration::from_millis(150)).await;
-                            handle.player_event(PlayerEvent::LoadFailed { gen, error: tail.refine(error) });
+                            emit(PlayerEvent::LoadFailed { gen, error: tail.refine(error) });
                         }
                     }
                     Some(PlayerEvent::Closed { .. }) if controls.is_closed() => {}
-                    Some(event) => handle.player_event(event),
+                    Some(event) => emit(event),
                     None => {}
                 }
             }
