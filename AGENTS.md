@@ -14,3 +14,10 @@
 - **No UI in this repo.** Screens, player controls, menus, key handling, styling and screen text
   live in the apps (a separate closed-source product; `packages/ui` there). Here: the protocol a screen uses (`ScreenAction`, the
   view's fields, `packages/protocol` types) and the session's reaction to it, nothing it draws.
+
+## Linux prerequisites
+
+`mise install` covers the toolchain, but linking needs `libc6-dev`, and the Tauri workspace
+(castable-universal) additionally needs the GTK/webkit dev packages listed in its README's
+"Linux extras". A missing `crtn.o` from `ld` is the symptom of the former. None of these gate
+`cargo test` / `pnpm typecheck` in this repo — only native builds in the apps repo.
