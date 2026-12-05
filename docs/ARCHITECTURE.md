@@ -337,6 +337,17 @@ control = "mpv-ipc"   # mpv-ipc | vlc-http | launch
 | `vlc-http` | Full control and real events | VLC's web interface, polled every 500 ms |
 | `launch` | Start and stop | Spawn the program; `Loaded` is assumed; Stop closes it and reports `Closed` |
 
+The CLI uses `External::new` to deliver backend `PlayerEvent`s straight to the
+receiver `Handle`. A desktop app can use `External::with_event_sink` with the
+same `Player` commands to stage an explicit handoff. Its callback receives events
+from both the control session and the process watcher, potentially concurrently.
+The app can wait for the controlled backend's `Loaded`, keep candidate failures
+separate from the active cast, and gate forwarding on the attempt it committed.
+The callback path keeps child output out of debug traces and forwards typed
+load errors without child output or other error detail.
+Launch-only `Loaded` means the process started. Use a controlled backend to
+verify media readiness for a handoff.
+
 The built-in mpv command opens recognized HLS URLs directly using `{mpv_ytdl}`
 to disable the extractor for that cast. External mpv reports one failure per cast
 across IPC and process exit. Its exit code 2 and generic IPC load errors map to
