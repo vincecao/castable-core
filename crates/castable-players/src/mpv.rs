@@ -275,17 +275,20 @@ pub(crate) async fn session_with_events(
 
 /// [`session`] for an embedded mpv, sending `first` once the properties are
 /// observed (the [`load`] of this cast, so no event of it is missed). The mpv
-/// is shared by every cast, so it is never asked to quit.
+/// is shared by every cast, so it is never asked to quit. The host owns the
+/// event sink so it can reject callbacks from a retired playback attempt.
+/// The sink runs inline and must not block. Invalidate the attempt before
+/// teardown: an in-flight callback can still be delivered, and a route retry
+/// can reuse the same cast generation.
 pub async fn session_from(
     gen: Gen,
     endpoint: PathBuf,
     controls: UnboundedReceiver<PlayerCommand>,
-    handle: Handle,
+    emit: impl Fn(PlayerEvent) + Send + Sync + 'static,
     tail: Tail,
     first: Vec<String>,
 ) {
-    let emit = Arc::new(move |event| handle.player_event(event));
-    run(gen, endpoint, controls, emit, tail, first, OnReplace::KeepRunning).await
+    run(gen, endpoint, controls, Arc::new(emit), tail, first, OnReplace::KeepRunning).await
 }
 
 async fn run(
