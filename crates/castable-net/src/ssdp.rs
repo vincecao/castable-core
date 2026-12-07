@@ -116,6 +116,9 @@ fn bind(port: u16) -> std::io::Result<UdpSocket> {
     s.set_reuse_port(true)?;
     s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
     s.set_multicast_loop_v4(true)?;
+    // UPnP DA 2.0: multicast TTL defaults to 2, so discovery can cross one
+    // router on a segmented trusted LAN without opening it to the internet.
+    s.set_multicast_ttl_v4(2)?;
     s.set_nonblocking(true)?;
     UdpSocket::from_std(s.into())
 }
@@ -303,6 +306,12 @@ mod tests {
 
     fn first_network() -> Option<(String, Ipv4Addr)> {
         lan_networks(Some(Ipv4Addr::UNSPECIFIED)).into_iter().next()
+    }
+
+    #[tokio::test]
+    async fn multicast_messages_use_the_upnp_default_ttl() {
+        let socket = bind(0).unwrap();
+        assert_eq!(SockRef::from(&socket).multicast_ttl_v4().unwrap(), 2);
     }
 
     #[test]
