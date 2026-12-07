@@ -213,8 +213,9 @@ sequenceDiagram
 
 **Discovery on every LAN** (`ssdp.rs`): the SSDP socket joins 239.255.255.250 on each running,
 non-point-to-point interface with a usable IPv4 address (`lan_networks`), not only the OS's default
-one, and sends each alive/byebye out of each network with that network's address in `LOCATION`. A
-VPN or a virtual adapter can be the default route, which is not necessarily the LAN. The receiver
+one, and sends each alive/byebye out of each network with that network's address in `LOCATION`.
+Multicast packets use the UPnP default IPv4 TTL of 2. A VPN or a virtual adapter can be the default
+route, which is not necessarily the LAN. The receiver
 rescans every 30 s and announces again when a network comes or goes. Memberships are tracked per
 interface; an address change leaves and rejoins, and failed joins are retried on later scans.
 A search is answered with the address the OS would use to reach that sender, provided the HTTP
