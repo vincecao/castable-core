@@ -78,6 +78,10 @@ fn views() -> String {
         Input::Sender(SenderCommand::Play),
         Input::Player(PlayerEvent::Loaded { gen: Gen(3), duration: Some(Duration::from_secs(40)) }),
         Input::Player(PlayerEvent::Seekability { gen: Gen(3), seekable: false }),
+        Input::Player(PlayerEvent::BufferedSeekRanges {
+            gen: Gen(3),
+            ranges: vec![BufferedRange { start: Duration::from_secs(15), end: Duration::from_secs(30) }],
+        }),
         Input::Player(PlayerEvent::Progress {
             gen: Gen(3),
             position: Duration::from_secs(20),

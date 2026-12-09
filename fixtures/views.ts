@@ -568,6 +568,12 @@ export const views = [
     "volume": 50
   },
   {
+    "bufferedSeekRanges": [
+      {
+        "endSecs": 30.0,
+        "startSecs": 15.0
+      }
+    ],
     "format": "mpegts",
     "gen": 3,
     "media": {
