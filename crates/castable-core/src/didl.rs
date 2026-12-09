@@ -4,6 +4,9 @@
 
 use crate::descriptor::{Delivery, MediaDescriptor, MediaKind};
 use crate::time::parse_hms;
+
+/// Longest sender-declared duration accepted (100 hours).
+const MAX_DECLARED_DURATION: std::time::Duration = std::time::Duration::from_secs(100 * 3600);
 use crate::xml::parse;
 
 /// Builds the descriptor for a cast from its URI and optional DIDL-Lite.
@@ -33,7 +36,10 @@ pub fn descriptor_from(uri: &str, metadata: Option<&str>) -> MediaDescriptor {
     {
         media.mime = Some(mime.to_string());
     }
-    if let Some(duration) = res.and_then(|r| r.attr("duration")).and_then(parse_hms) {
+    // The sender declares this: keep only a plausible length.
+    if let Some(duration) =
+        res.and_then(|r| r.attr("duration")).and_then(parse_hms).filter(|d| *d <= MAX_DECLARED_DURATION)
+    {
         media.duration = Some(duration);
     }
     let class = item.child_text("class").unwrap_or_default();
@@ -135,6 +141,22 @@ mod tests {
     fn ignores_a_duration_that_is_not_hms() {
         let didl = r#"<DIDL-Lite><item><res duration="90">https://media.example.com/e1.mp4</res></item></DIDL-Lite>"#;
         assert_eq!(descriptor_from("https://media.example.com/e1.mp4", Some(didl)).duration, None);
+    }
+
+    #[test]
+    fn ignores_an_implausible_or_overflowing_declared_duration() {
+        for duration in ["5124095576030431:59:59", "101:00:00"] {
+            let didl = format!(
+                r#"<DIDL-Lite><item><res duration="{duration}">https://media.example.com/e1.mp4</res></item></DIDL-Lite>"#
+            );
+            assert_eq!(descriptor_from("https://media.example.com/e1.mp4", Some(&didl)).duration, None);
+        }
+        let didl =
+            r#"<DIDL-Lite><item><res duration="0:00:00">https://media.example.com/e1.mp4</res></item></DIDL-Lite>"#;
+        assert_eq!(
+            descriptor_from("https://media.example.com/e1.mp4", Some(didl)).duration,
+            Some(std::time::Duration::ZERO)
+        );
     }
 
     #[test]
