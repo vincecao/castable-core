@@ -3,6 +3,10 @@
 //! nothing at all, and the cast must still work.
 
 use crate::descriptor::{Delivery, MediaDescriptor, MediaKind};
+use crate::time::parse_hms;
+
+/// Longest sender-declared duration accepted (100 hours).
+const MAX_DECLARED_DURATION: std::time::Duration = std::time::Duration::from_secs(100 * 3600);
 use crate::xml::parse;
 
 /// Builds the descriptor for a cast from its URI and optional DIDL-Lite.
@@ -31,6 +35,12 @@ pub fn descriptor_from(uri: &str, metadata: Option<&str>) -> MediaDescriptor {
     if let Some(mime) = res.and_then(|r| r.attr("protocolInfo")).and_then(|p| p.split(':').nth(2)).filter(|m| *m != "*")
     {
         media.mime = Some(mime.to_string());
+    }
+    // The sender declares this: keep only a plausible length.
+    if let Some(duration) =
+        res.and_then(|r| r.attr("duration")).and_then(parse_hms).filter(|d| *d <= MAX_DECLARED_DURATION)
+    {
+        media.duration = Some(duration);
     }
     let class = item.child_text("class").unwrap_or_default();
     media.kind = if class.contains("audioItem") {
@@ -91,11 +101,12 @@ mod tests {
 
     #[test]
     fn reads_title_mime_and_class() {
-        let didl = r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>Episode 1</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01">https://media.example.com/e1.mp4</res></item></DIDL-Lite>"#;
+        let didl = r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>Episode 1</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01" duration="0:01:30.500">https://media.example.com/e1.mp4</res></item></DIDL-Lite>"#;
         let m = descriptor_from("https://media.example.com/e1.mp4", Some(didl));
         assert_eq!(m.title.as_deref(), Some("Episode 1"));
         assert_eq!(m.mime.as_deref(), Some("video/mp4"));
         assert_eq!(m.kind, MediaKind::Video);
+        assert_eq!(m.duration, Some(std::time::Duration::from_millis(90_500)));
     }
 
     #[test]
@@ -124,6 +135,28 @@ mod tests {
         assert_eq!(m.mime.as_deref(), Some("application/vnd.apple.mpegurl"));
         let m = descriptor_from("https://media.example.com/song.mp3", Some("<not xml"));
         assert_eq!(m.kind, MediaKind::Audio);
+    }
+
+    #[test]
+    fn ignores_a_duration_that_is_not_hms() {
+        let didl = r#"<DIDL-Lite><item><res duration="90">https://media.example.com/e1.mp4</res></item></DIDL-Lite>"#;
+        assert_eq!(descriptor_from("https://media.example.com/e1.mp4", Some(didl)).duration, None);
+    }
+
+    #[test]
+    fn ignores_an_implausible_or_overflowing_declared_duration() {
+        for duration in ["5124095576030431:59:59", "101:00:00"] {
+            let didl = format!(
+                r#"<DIDL-Lite><item><res duration="{duration}">https://media.example.com/e1.mp4</res></item></DIDL-Lite>"#
+            );
+            assert_eq!(descriptor_from("https://media.example.com/e1.mp4", Some(&didl)).duration, None);
+        }
+        let didl =
+            r#"<DIDL-Lite><item><res duration="0:00:00">https://media.example.com/e1.mp4</res></item></DIDL-Lite>"#;
+        assert_eq!(
+            descriptor_from("https://media.example.com/e1.mp4", Some(didl)).duration,
+            Some(std::time::Duration::ZERO)
+        );
     }
 
     #[test]

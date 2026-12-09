@@ -19,6 +19,7 @@ fn views() -> String {
     let mut media = MediaDescriptor::video("http://192.0.2.10/e1.mp4");
     media.title = Some("Episode 1".into());
     media.mime = Some("video/mp4".into());
+    media.duration = Some(Duration::from_secs(1500));
     let step = |s: &mut Session, out: &mut Vec<serde_json::Value>, input: Input| {
         s.handle(input).unwrap();
         out.push(screen(s, 50, false, None));
@@ -68,14 +69,19 @@ fn views() -> String {
     step(&mut s, &mut out, Input::Sender(SenderCommand::SetUri(live)));
     step(&mut s, &mut out, Input::Sender(SenderCommand::Play));
     step(&mut s, &mut out, Input::Player(PlayerEvent::Loaded { gen: Gen(2), duration: None }));
-    // TS remux with a growing end estimate; the preview shows only elapsed time.
+    // TS remux with a growing end estimate; the preview shows elapsed time plus the sender's declared total.
     let mut sequential = MediaDescriptor::video("http://192.0.2.10/converted.ts");
     sequential.title = Some("Converted stream".into());
+    sequential.duration = Some(Duration::from_secs(1500));
     for input in [
         Input::Sender(SenderCommand::SetUri(sequential)),
         Input::Sender(SenderCommand::Play),
         Input::Player(PlayerEvent::Loaded { gen: Gen(3), duration: Some(Duration::from_secs(40)) }),
         Input::Player(PlayerEvent::Seekability { gen: Gen(3), seekable: false }),
+        Input::Player(PlayerEvent::BufferedSeekRanges {
+            gen: Gen(3),
+            ranges: vec![BufferedRange { start: Duration::from_secs(15), end: Duration::from_secs(30) }],
+        }),
         Input::Player(PlayerEvent::Progress {
             gen: Gen(3),
             position: Duration::from_secs(20),

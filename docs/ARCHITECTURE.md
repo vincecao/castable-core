@@ -10,7 +10,7 @@ architecture document; it isn't linked from here.
 ## 1. The bigger picture
 
 Castable is three products that share one data type, the **`MediaDescriptor`** (a URL plus how to
-fetch it: headers, referer, kind, title and optional artwork).
+fetch it: headers, referer, kind, title, optional artwork and optional sender-declared duration).
 
 ```mermaid
 flowchart LR
@@ -249,6 +249,8 @@ messages over channels; it applies them in order, so there are no locks and no r
   while its URI is current, also when the same media is loaded again.
   The receiver uses the item title, or the program title if the item title is absent or only
   names the series. Sender artwork is optional; its URL follows the same web-only, non-loopback rule.
+  `res@duration` becomes the descriptor's declared source duration when it is valid `H:MM:SS[.mmm]`;
+  it is display metadata, never proof of a seekable timeline.
 - The screen sets only the offered speeds (`keys::SPEEDS`); the SCPD lists them as UPnP writes
   them (`1/2` ... `3`), and `CurrentSpeed` reports them that way.
 - A new GENA subscription's CALLBACK must be the subscriber's own address, or it's refused (412):

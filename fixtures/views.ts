@@ -14,6 +14,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -32,6 +33,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -52,6 +54,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -91,6 +94,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -174,6 +178,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -257,6 +262,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -340,6 +346,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -423,6 +430,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -493,6 +501,7 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "mime": "video/mp4",
       "title": "Episode 1",
@@ -559,12 +568,19 @@ export const views = [
     "volume": 50
   },
   {
+    "bufferedSeekRanges": [
+      {
+        "endSecs": 30.0,
+        "startSecs": 15.0
+      }
+    ],
     "format": "mpegts",
     "gen": 3,
     "media": {
       "delivery": {
         "type": "onDemand"
       },
+      "durationSecs": 1500.0,
       "kind": "video",
       "title": "Converted stream",
       "url": "http://192.0.2.10/converted.ts"

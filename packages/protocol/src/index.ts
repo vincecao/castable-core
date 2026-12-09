@@ -28,6 +28,8 @@ export interface MediaDescriptor {
   title?: string;
   /** Artwork supplied by the sender, if available. */
   artworkUrl?: string;
+  /** The source duration declared by the sender; display metadata, not proof of a seekable timeline. */
+  durationSecs?: number;
   headers?: Record<string, string>;
   subtitles?: Subtitle[];
   delivery?: Delivery;

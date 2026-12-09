@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// What kind of media a descriptor points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,6 +54,10 @@ pub struct MediaDescriptor {
     /// Artwork supplied by the sender, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork_url: Option<String>,
+    /// The source duration declared by the sender, if it knows one. This is
+    /// display metadata, not proof that the stream exposes that timeline.
+    #[serde(default, rename = "durationSecs", with = "crate::time::opt_secs", skip_serializing_if = "Option::is_none")]
+    pub duration: Option<Duration>,
     /// Extra request headers some streams need (Referer, User-Agent).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
@@ -71,6 +76,7 @@ impl MediaDescriptor {
             mime: None,
             title: None,
             artwork_url: None,
+            duration: None,
             headers: BTreeMap::new(),
             subtitles: Vec::new(),
             delivery: Delivery::default(),
