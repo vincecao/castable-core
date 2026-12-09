@@ -465,6 +465,10 @@ pub enum PlayerCommand {
     Play,
     Pause,
     Stop,
+    /// The cast is over (the screen went back to waiting): release the media source, since a
+    /// sender `Stop` rewinds and keeps it loaded. Always follows a `Stop`; players with nothing
+    /// to release ignore it.
+    Close,
     Seek {
         #[serde(rename = "toSecs", with = "crate::time::secs")]
         to: Duration,
@@ -802,7 +806,9 @@ impl Phase {
             // Back to waiting: whatever was loaded or loading is stopped.
             (Phase::Idle, A::Close) => (Phase::Idle, Ok(vec![])),
             (Phase::Unloaded { .. }, A::Close) => (Phase::Idle, Ok(vec![])),
-            (Phase::Loading { .. } | Phase::Loaded { .. }, A::Close) => (Phase::Idle, Ok(vec![PlayerCommand::Stop])),
+            (Phase::Loading { .. } | Phase::Loaded { .. }, A::Close) => {
+                (Phase::Idle, Ok(vec![PlayerCommand::Stop, PlayerCommand::Close]))
+            }
             (Phase::Loaded { mut cast, playback }, A::SetRate { rate }) if crate::keys::SPEEDS.contains(&rate) => {
                 cast.rate = rate;
                 (Phase::Loaded { cast, playback }, Ok(vec![PlayerCommand::SetRate { rate }]))

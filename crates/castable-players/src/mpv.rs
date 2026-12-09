@@ -102,6 +102,7 @@ pub fn encode(ctl: &PlayerCommand) -> Vec<String> {
         PlayerCommand::Pause => vec![set("pause", "true")],
         PlayerCommand::Stop => vec![set("pause", "true"), r#"{"command":["seek",0,"absolute"]}"#.into()],
         PlayerCommand::Seek { to } => vec![format!(r#"{{"command":["seek",{},"absolute"]}}"#, to.as_secs_f64())],
+        PlayerCommand::Close => vec![],               // Stop already paused it
         PlayerCommand::SeekBuffered { .. } => vec![], // handled by the IPC loop, with cache and completion checks
         PlayerCommand::SetVolume { volume: v } => vec![set("volume", &v.to_string())],
         PlayerCommand::SetMuted { muted: m } => vec![set("mute", &m.to_string())],

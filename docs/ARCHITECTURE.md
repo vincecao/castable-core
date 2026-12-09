@@ -118,7 +118,7 @@ Inputs come from two sides and produce **`PlayerCommand`s** for whoever plays th
 | Sender commands | `SenderCommand` (`SetUri`, `Play`, `Pause`, `Stop`, `Seek`) | A phone, via SOAP. Volume and mute skip the session: the renderer turns them straight into `SetVolume` / `SetMuted` |
 | Screen presses | `ScreenCommand { gen, command: ScreenAction }` | The receiver's screen, remote or keyboard. A press for a replaced cast is dropped. Transport presses follow the sender rules except for buffered seeks (below). The screen can also close the cast, change speed or tracks, adjust volume or mute, and set a sleep timer. |
 | Player events | `PlayerEvent` (`Loaded`, `LoadFailed`, `Progress`, `DownloadSpeed`, `Seekability`, `BufferedSeekRanges`, `BufferedSeekFinished`, `Ended`, `Closed`, `Info`, `Tracks`) — each tagged with a `Gen` | The player reports playback, measured input throughput, full seekability, retained ranges, buffered-seek completion, media info and tracks. `Closed` means the player went away. `Info` includes the properties used by the loaded view and its quality badge. |
-| Output | `PlayerCommand` (`Load{gen,media}`, `Play`, `Pause`, `Stop`, `Seek`, `SeekBuffered{id,from,to}`, `SetVolume`, `SetMuted`, `SetRate`, `SelectTrack`) | → the player |
+| Output | `PlayerCommand` (`Load{gen,media}`, `Play`, `Pause`, `Stop`, `Close` (after the Stop of a screen Back), `Seek`, `SeekBuffered{id,from,to}`, `SetVolume`, `SetMuted`, `SetRate`, `SelectTrack`) | → the player |
 
 For sequential playback, `Seekability` still removes full duration and DLNA
 `Seek`. Broadcast-marked live casts also omit full duration and DLNA `Seek`.
