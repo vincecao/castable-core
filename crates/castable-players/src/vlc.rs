@@ -14,6 +14,7 @@ pub fn encode(ctl: &PlayerCommand) -> Vec<String> {
         PlayerCommand::Pause => vec!["pl_forcepause".into()],
         PlayerCommand::Stop => vec!["pl_forcepause".into(), "seek&val=0".into()],
         PlayerCommand::Seek { to } => vec![format!("seek&val={}", to.as_secs())],
+        PlayerCommand::Close => vec![],               // Stop already paused it
         PlayerCommand::SeekBuffered { .. } => vec![], // VLC's web remote does not advertise cached ranges
         // VLC's scale: 256 = 100%.
         PlayerCommand::SetVolume { volume: v } => vec![format!("volume&val={}", u32::from(*v) * 256 / 100)],

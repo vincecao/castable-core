@@ -121,6 +121,8 @@ export type PlayerCommand =
   | { type: "play" }
   | { type: "pause" }
   | { type: "stop" }
+  /** The screen went back to waiting: release the media source. Always follows a `stop`. */
+  | { type: "close" }
   | { type: "seek"; toSecs: number }
   | { type: "seekBuffered"; id: number; fromSecs: number; toSecs: number }
   | { type: "setVolume"; volume: number }

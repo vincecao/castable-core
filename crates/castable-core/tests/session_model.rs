@@ -34,6 +34,7 @@ impl FakePlayer {
                 self.playing = true;
             }
             PlayerCommand::Pause => self.playing = false,
+            PlayerCommand::Close => {}
             PlayerCommand::Stop => {
                 self.playing = false;
                 self.loading = None;
@@ -392,7 +393,7 @@ fn press(gen: u64, command: ScreenAction) -> Input {
 fn the_back_button_returns_to_waiting_and_stops_the_player() {
     let mut w = replay(vec![cast("https://media.example.com/1.mp4"), loaded(1)]);
     let out = w.session.handle(press(1, ScreenAction::Close)).unwrap();
-    assert_eq!(out.commands, vec![PlayerCommand::Stop]);
+    assert_eq!(out.commands, vec![PlayerCommand::Stop, PlayerCommand::Close]);
     assert!(out.changed, "phones see the media go away");
     assert_eq!(w.session.phase(), &Phase::Idle);
     // Nothing to stop the second time.

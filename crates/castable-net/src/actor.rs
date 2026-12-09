@@ -357,6 +357,7 @@ fn log_command(c: &PlayerCommand) {
                 "player command"
             )
         }
+        PlayerCommand::Close => tracing::info!(command = "close", "player command"),
         PlayerCommand::Play => tracing::info!(command = "play", "player command"),
         PlayerCommand::Pause => tracing::info!(command = "pause", "player command"),
         PlayerCommand::Stop => tracing::info!(command = "stop", "player command"),
