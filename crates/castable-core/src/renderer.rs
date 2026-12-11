@@ -546,6 +546,34 @@ mod tests {
         assert!(renderer.replay(MediaDescriptor::video("file:///example.mp4")).is_err());
     }
 
+    #[test]
+    fn loaded_view_publishes_the_descriptor_for_playback_history() {
+        use crate::descriptor::{Delivery, Subtitle};
+        use std::time::Duration;
+
+        let mut renderer = Renderer::default();
+        let mut media = MediaDescriptor::video("https://media.example.com/episode.mp4");
+        media.title = Some("Example episode".into());
+        media.mime = Some("video/mp4".into());
+        media.artwork_url = Some("https://media.example.com/poster.jpg".into());
+        media.duration = Some(Duration::from_secs(120));
+        media.subtitles = vec![Subtitle {
+            url: "https://media.example.com/episode.en.vtt".into(),
+            lang: Some("en".into()),
+            label: Some("English".into()),
+        }];
+        media.delivery = Delivery::OnDemand { start_at_secs: Some(10.0) };
+
+        renderer.replay(media.clone()).unwrap();
+        renderer.on_player(PlayerEvent::Loaded { gen: Gen(1), duration: Some(Duration::from_secs(125)) });
+        let view = serde_json::to_value(renderer.view()).unwrap();
+        assert_eq!(view["phase"], "loaded");
+        assert_eq!(view["playback"], "playing");
+        assert_eq!(view["title"], "Example episode");
+        assert_eq!(view["durationSecs"], 125.0);
+        assert_eq!(view["media"], serde_json::to_value(media).unwrap());
+    }
+
     fn call(service: Service, body: &str) -> Action {
         let xml = format!(
             r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>{body}</s:Body></s:Envelope>"#
