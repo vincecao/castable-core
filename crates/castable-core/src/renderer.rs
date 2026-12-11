@@ -3,6 +3,7 @@
 //! Requests are parsed once into [`Action`], a discriminated union, so every
 //! later step works with typed values instead of strings.
 
+use crate::descriptor::MediaDescriptor;
 use crate::didl::descriptor_from;
 use crate::error::UpnpError;
 use crate::service::{sink_protocol_info, Service};
@@ -229,6 +230,25 @@ impl Renderer {
             }
             query => Reply { out: self.query(&query), ..Reply::default() },
         })
+    }
+
+    /// Plays a cast the screen remembered: a sender's SetURI and Play in one. The same URL rules apply, and
+    /// request headers are dropped.
+    pub fn replay(&mut self, mut media: MediaDescriptor) -> Result<Reply, UpnpError> {
+        let Some(url) = web_url(&media.url).map(str::to_owned) else {
+            return Err(UpnpError::InvalidArgs);
+        };
+        media.url = url;
+        media.headers.clear();
+        media.subtitles.retain(|subtitle| web_url(&subtitle.url).is_some());
+        if media.artwork_url.as_deref().is_some_and(|art| web_url(art).is_none()) {
+            media.artwork_url = None;
+        }
+        let mut reply = self.drive(Input::Sender(SenderCommand::SetUri(media)))?;
+        self.metadata = None;
+        let play = self.drive(Input::Sender(SenderCommand::Play))?;
+        reply.commands.extend(play.commands);
+        Ok(reply)
     }
 
     /// Feeds a player event (load finished, progress, ended...).
@@ -498,6 +518,17 @@ mod tests {
     use super::*;
     use crate::session::Gen;
     use crate::soap::parse_request;
+
+    #[test]
+    fn replay_loads_and_plays_web_media_only() {
+        let media = |url: &str| {
+            serde_json::from_value::<MediaDescriptor>(serde_json::json!({ "url": url, "kind": "video" })).unwrap()
+        };
+        let mut renderer = Renderer::default();
+        let reply = renderer.replay(media("http://192.0.2.9/a.mp4")).unwrap();
+        assert!(reply.commands.iter().any(|c| matches!(c, PlayerCommand::Load { .. })));
+        assert!(renderer.replay(media("file:///etc/passwd")).is_err());
+    }
 
     fn call(service: Service, body: &str) -> Action {
         let xml = format!(
