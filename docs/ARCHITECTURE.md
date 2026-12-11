@@ -117,6 +117,7 @@ Inputs come from two sides and produce **`PlayerCommand`s** for whoever plays th
 | --- | --- | --- |
 | Sender commands | `SenderCommand` (`SetUri`, `Play`, `Pause`, `Stop`, `Seek`) | A phone, via SOAP. Volume and mute skip the session: the renderer turns them straight into `SetVolume` / `SetMuted` |
 | Screen presses | `ScreenCommand { gen, command: ScreenAction }` | The receiver's screen, remote or keyboard. A press for a replaced cast is dropped. Transport presses follow the sender rules except for buffered seeks (below). The screen can also close the cast, change speed or tracks, adjust volume or mute, and set a sleep timer. |
+| Screen replay | `Handle::replay(MediaDescriptor)` | The app submits a remembered cast. The actor applies SetURI and Play together. |
 | Player events | `PlayerEvent` (`Loaded`, `LoadFailed`, `Progress`, `DownloadSpeed`, `Seekability`, `BufferedSeekRanges`, `BufferedSeekFinished`, `Ended`, `Closed`, `Info`, `Tracks`) — each tagged with a `Gen` | The player reports playback, measured input throughput, full seekability, retained ranges, buffered-seek completion, media info and tracks. `Closed` means the player went away. `Info` includes the properties used by the loaded view and its quality badge. |
 | Output | `PlayerCommand` (`Load{gen,media}`, `Play`, `Pause`, `Stop`, `Close` (after the Stop of a screen Back), `Seek`, `SeekBuffered{id,from,to}`, `SetVolume`, `SetMuted`, `SetRate`, `SelectTrack`) | → the player |
 
@@ -238,6 +239,10 @@ DLNA HTTP is unauthenticated; embed on a trusted LAN or use loopback with SSDP d
 
 **The actor** (`actor.rs`) is the only owner of the `Session`. HTTP handlers and the player send it
 messages over channels; it applies them in order, so there are no locks and no races on state.
+
+The app can submit a remembered descriptor through `Handle::replay`. The actor applies SetURI
+and Play together, so playback starts once loading completes. Replay follows the web-only URL
+rule, discards invalid artwork and subtitle URLs, and drops request headers and sender DIDL-Lite.
 
 **What a sender may ask** (anyone on the network can, unauthenticated):
 - `SetAVTransportURI` takes only `http://` and `https://` URLs (any case, trimmed) with a host
