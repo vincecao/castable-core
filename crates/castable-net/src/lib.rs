@@ -161,6 +161,11 @@ impl Handle {
         let _ = self.actor.send(actor::Msg::Screen(press));
     }
 
+    /// Plays a cast again from the screen's own memory of it (see `Renderer::replay`).
+    pub fn replay(&self, media: castable_core::MediaDescriptor) {
+        let _ = self.actor.send(actor::Msg::Replay(Box::new(media)));
+    }
+
     /// A player key (`castable_core::keys`), acted on with what's shown now:
     /// for screens that send keys rather than build presses (the CLI).
     pub fn key(&self, key: PlayerKey) {

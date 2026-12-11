@@ -29,6 +29,8 @@ pub enum Msg {
         accepted: oneshot::Sender<bool>,
     },
     Screen(ScreenCommand),
+    /// A remembered cast, played again from the screen.
+    Replay(Box<castable_core::MediaDescriptor>),
     /// A player key, turned into a press on what's shown now.
     Key(PlayerKey),
     Subscribe {
@@ -186,6 +188,12 @@ impl Actor {
                     }
                 }
             }
+            Msg::Replay(media) => match self.renderer.replay(*media) {
+                Ok(reply) => {
+                    self.apply(reply);
+                }
+                Err(e) => tracing::info!(upnp = e.code(), "replay refused"),
+            },
             Msg::Screen(press) => {
                 let (command, gen) = (press.command.kind(), press.gen.0);
                 tracing::info!(command, gen, "screen press");

@@ -3,6 +3,7 @@
 //! Requests are parsed once into [`Action`], a discriminated union, so every
 //! later step works with typed values instead of strings.
 
+use crate::descriptor::MediaDescriptor;
 use crate::didl::descriptor_from;
 use crate::error::UpnpError;
 use crate::service::{sink_protocol_info, Service};
@@ -210,9 +211,7 @@ impl Renderer {
                     return Err(UpnpError::InvalidArgs);
                 };
                 let mut media = descriptor_from(url, Some(&metadata));
-                if media.artwork_url.as_deref().is_some_and(|art| web_url(art).is_none()) {
-                    media.artwork_url = None;
-                }
+                sanitize_artwork(&mut media);
                 let reply = sender(self, SenderCommand::SetUri(media))?;
                 self.metadata = Some((url.to_owned(), metadata));
                 reply
@@ -229,6 +228,23 @@ impl Renderer {
             }
             query => Reply { out: self.query(&query), ..Reply::default() },
         })
+    }
+
+    /// Plays a cast the screen remembered: a sender's SetURI and Play in one. The same URL rules apply, and
+    /// request headers are dropped.
+    pub fn replay(&mut self, mut media: MediaDescriptor) -> Result<Reply, UpnpError> {
+        let Some(url) = web_url(&media.url).map(str::to_owned) else {
+            return Err(UpnpError::InvalidArgs);
+        };
+        media.url = url;
+        media.headers.clear();
+        media.subtitles.retain(|subtitle| web_url(&subtitle.url).is_some());
+        sanitize_artwork(&mut media);
+        let mut reply = self.drive(Input::Sender(SenderCommand::SetUri(media)))?;
+        self.metadata = None;
+        let play = self.drive(Input::Sender(SenderCommand::Play))?;
+        reply.commands.extend(play.commands);
+        Ok(reply)
     }
 
     /// Feeds a player event (load finished, progress, ended...).
@@ -410,6 +426,12 @@ pub fn upnp_speed(rate: f64) -> String {
     rate.to_string()
 }
 
+fn sanitize_artwork(media: &mut MediaDescriptor) {
+    if media.artwork_url.as_deref().is_some_and(|url| web_url(url).is_none()) {
+        media.artwork_url = None;
+    }
+}
+
 /// The URL to cast, trimmed, if it's web media a phone may send: `http` or
 /// `https` (any case) with a host that isn't this computer. Loopback in any
 /// spelling a resolver takes (`localhost`, `127.1`, `2130706433`, `[::1]`,
@@ -498,6 +520,59 @@ mod tests {
     use super::*;
     use crate::session::Gen;
     use crate::soap::parse_request;
+
+    #[test]
+    fn replay_loads_and_plays_web_media_only() {
+        use crate::descriptor::Subtitle;
+
+        let mut renderer = Renderer::default();
+        let mut media = MediaDescriptor::video("  https://media.example.com/a.mp4  ");
+        media.headers.insert("Authorization".into(), "example".into());
+        media.artwork_url = Some("file:///example.png".into());
+        media.subtitles = ["file:///example.vtt", "https://media.example.com/subs.vtt"]
+            .map(|url| Subtitle { url: url.into(), lang: None, label: None })
+            .to_vec();
+        let reply = renderer.replay(media).unwrap();
+        let [PlayerCommand::Load { media, .. }, ..] = reply.commands.as_slice() else {
+            panic!("replay should load the remembered media");
+        };
+        assert_eq!(media.url, "https://media.example.com/a.mp4");
+        assert!(media.headers.is_empty());
+        assert_eq!(media.artwork_url, None);
+        assert_eq!(media.subtitles.len(), 1);
+        assert_eq!(media.subtitles[0].url, "https://media.example.com/subs.vtt");
+        let view = serde_json::to_value(renderer.session().view()).unwrap();
+        assert_eq!(view["playWhenReady"], true, "a replay plays once loaded");
+        assert!(renderer.replay(MediaDescriptor::video("file:///example.mp4")).is_err());
+    }
+
+    #[test]
+    fn loaded_view_publishes_the_descriptor_for_playback_history() {
+        use crate::descriptor::{Delivery, Subtitle};
+        use std::time::Duration;
+
+        let mut renderer = Renderer::default();
+        let mut media = MediaDescriptor::video("https://media.example.com/episode.mp4");
+        media.title = Some("Example episode".into());
+        media.mime = Some("video/mp4".into());
+        media.artwork_url = Some("https://media.example.com/poster.jpg".into());
+        media.duration = Some(Duration::from_secs(120));
+        media.subtitles = vec![Subtitle {
+            url: "https://media.example.com/episode.en.vtt".into(),
+            lang: Some("en".into()),
+            label: Some("English".into()),
+        }];
+        media.delivery = Delivery::OnDemand { start_at_secs: Some(10.0) };
+
+        renderer.replay(media.clone()).unwrap();
+        renderer.on_player(PlayerEvent::Loaded { gen: Gen(1), duration: Some(Duration::from_secs(125)) });
+        let view = serde_json::to_value(renderer.view()).unwrap();
+        assert_eq!(view["phase"], "loaded");
+        assert_eq!(view["playback"], "playing");
+        assert_eq!(view["title"], "Example episode");
+        assert_eq!(view["durationSecs"], 125.0);
+        assert_eq!(view["media"], serde_json::to_value(media).unwrap());
+    }
 
     fn call(service: Service, body: &str) -> Action {
         let xml = format!(
