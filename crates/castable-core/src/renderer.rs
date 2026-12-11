@@ -527,6 +527,8 @@ mod tests {
         let mut renderer = Renderer::default();
         let reply = renderer.replay(media("http://192.0.2.9/a.mp4")).unwrap();
         assert!(reply.commands.iter().any(|c| matches!(c, PlayerCommand::Load { .. })));
+        let view = serde_json::to_value(renderer.session().view()).unwrap();
+        assert_eq!(view["playWhenReady"], true, "a replay plays once loaded");
         assert!(renderer.replay(media("file:///etc/passwd")).is_err());
     }
 
