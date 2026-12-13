@@ -33,7 +33,7 @@ jobs:
       - name: Only from main
         if: github.ref != 'refs/heads/main'
         run: echo "Run this from main, not ${{ github.ref_name }}." && exit 1
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
