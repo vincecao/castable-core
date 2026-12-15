@@ -59,6 +59,10 @@ pub struct Actor {
     /// The last transport state logged, so each change is logged once.
     logged_state: TransportState,
     subs: Subscriptions,
+    /// The loopback stream proxy, when the host enabled it. The actor
+    /// registers each load's sender URL with it and rewrites the load;
+    /// see `apply`.
+    proxy: Option<Arc<crate::proxy::Proxy>>,
     commands: mpsc::UnboundedSender<PlayerCommand>,
     notifier: mpsc::UnboundedSender<Outbound>,
     /// The current view as JSON, for an app that draws the receiver's screen.
@@ -75,6 +79,7 @@ pub struct Actor {
 
 impl Actor {
     pub fn spawn(
+        proxy: Option<Arc<crate::proxy::Proxy>>,
         commands: mpsc::UnboundedSender<PlayerCommand>,
         views: watch::Sender<Arc<str>>,
     ) -> mpsc::UnboundedSender<Msg> {
@@ -88,6 +93,7 @@ impl Actor {
             commands,
             notifier,
             views,
+            proxy,
             me: tx.downgrade(),
             timers: 0,
             sleep_timer: None,
@@ -245,6 +251,29 @@ impl Actor {
     /// the SOAP output arguments.
     fn apply(&mut self, reply: Reply) -> Out {
         for c in reply.commands {
+            let mut c = c;
+            // The proxy is fed only here, from commands the session
+            // itself produced: a load is registered and rewritten to its
+            // loopback URL, and Close (or a load the proxy does not
+            // serve) revokes the token. Stop keeps the session, so media
+            // already loaded stays playable.
+            match &mut c {
+                PlayerCommand::Load { gen, media } => {
+                    if let Some(proxy) = &self.proxy {
+                        if crate::proxy::eligible(media) {
+                            media.url = proxy.activate(gen.0, media);
+                        } else {
+                            proxy.revoke();
+                        }
+                    }
+                }
+                PlayerCommand::Close => {
+                    if let Some(proxy) = &self.proxy {
+                        proxy.revoke();
+                    }
+                }
+                _ => {}
+            }
             log_command(&c);
             let _ = self.commands.send(c);
         }

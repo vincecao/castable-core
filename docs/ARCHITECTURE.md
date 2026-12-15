@@ -328,6 +328,42 @@ before forwarding them to `Handle::player_event`. The external mpv runner
 still reports directly to the receiver.
 
 
+### The loopback stream proxy (ME-117)
+
+A WebView player can only seek streams it may read cross-origin, and sender media servers
+usually send no CORS headers. With `Config::stream_proxy` on (WebView hosts opt in; native
+players leave it off), the actor rewrites each load the session produces for a labelled
+HLS or MPEG-TS web URL to a loopback URL, and `proxy.rs` in `castable-net` serves those
+bytes with CORS headers: byte-for-byte forwarding for media (ranges pass through, nothing
+is buffered whole or stored), and playlist rewriting for HLS, where segment, variant,
+key, map and subtitle URIs become proxy paths. The session itself is unchanged: the same
+generation, the same commands, only the URL in a `Load` differs, so a proxied load also keeps
+signed sender URLs out of player-side logs and diagnostics.
+
+Security review (recorded with ME-117):
+
+- Only URLs the actor registers from session-produced loads are fetchable: the cast URL,
+  plus URLs referenced by a playlist served from it. A request names a per-cast token and
+  an index, never a URL, so the proxy is not an arbitrary fetcher.
+- Playlist-referenced URLs and redirect hops must pass `web_url` (http/https, host not
+  this computer in any spelling) or stay on the referencing host, so a public playlist
+  cannot make the receiver fetch its own loopback services. The known residual is the
+  one `web_url` already documents: a public name resolving to loopback.
+- The listener binds 127.0.0.1 only, peers must be loopback, and the token is an
+  unguessable per-cast value revoked on replacement, on a load the proxy does not serve,
+  and on Close. Stop keeps it, because loaded media stays playable after Stop.
+- Bounds: 64 client connections, 16 concurrent upstream fetches, 10 s connect, 15 s to
+  upstream headers, 30 s between streamed chunks, 5 redirects, playlists buffered to at
+  most 2 MiB, 4096 referenced URLs per cast. Media streams chunk by chunk.
+- The page's Origin, Cookie and Authorization never go upstream, upstream Set-Cookie
+  never comes back, and the only descriptor headers forwarded are Referer and
+  User-Agent. URLs are never logged. CORS echoes the request Origin only alongside a
+  valid token, and exposes the range and length headers MSE players need.
+
+Unlabelled URLs (no `.ts` or `.m3u8` suffix and no MIME hint) are not proxied: core cannot
+label them without spending a one-shot sender URL on a probe, so they keep today's
+direct path.
+
 ## 5. Players
 
 Desktop players are **data, not code**. `crates/castable-players/players.toml` lists each one:

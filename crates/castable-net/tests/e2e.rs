@@ -477,3 +477,55 @@ async fn a_taken_port_falls_back_to_a_free_one() {
     assert_ne!(rx.http_addr.port(), port);
     assert_ne!(rx.http_addr.port(), 0);
 }
+
+/// With the stream proxy on, a labelled TS cast reaches the player as a
+/// loopback URL that answers CORS preflight, and Close revokes its token.
+/// An MP4 cast is handed over untouched.
+#[tokio::test]
+async fn stream_proxy_rewrites_labelled_loads_and_revokes_on_close() {
+    let mut config = local_config();
+    config.stream_proxy = true;
+    let mut rx = castable_net::start(config).await.unwrap();
+    let proxy_addr = rx.stream_proxy_addr.expect("stream proxy bound");
+    let addr = rx.http_addr;
+
+    let set = avt(
+        addr,
+        "SetAVTransportURI",
+        "<CurrentURI>http://media.example.com/live.ts</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let (gen, media_url) = match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { gen, media } => (gen, media.url),
+        other => panic!("expected Load, got {other:?}"),
+    };
+    assert_eq!(gen, Gen(1));
+    let path = media_url.strip_prefix(&format!("http://127.0.0.1:{}/", proxy_addr.port())).expect("loopback proxy URL");
+    let preflight =
+        http(proxy_addr, "OPTIONS", &format!("/{path}"), &[("Origin", "https://receiver.example")], "").await;
+    assert_eq!(preflight.status, 204, "{}", preflight.head);
+    assert!(preflight.head.contains("access-control-allow-origin"), "{}", preflight.head);
+
+    rx.handle.player_event(PlayerEvent::Loaded { gen, duration: None });
+    rx.handle.screen_command(castable_net::ScreenCommand { gen, command: castable_net::ScreenAction::Close });
+    assert!(matches!(next_command(&mut rx.commands).await, PlayerCommand::Stop), "stop before close");
+    assert!(matches!(next_command(&mut rx.commands).await, PlayerCommand::Close), "close");
+    // The actor revokes before forwarding Close, so by the time the
+    // player saw it the token is already dead.
+    let after = http(proxy_addr, "OPTIONS", &format!("/{path}"), &[("Origin", "https://receiver.example")], "").await;
+    assert_eq!(after.status, 404, "{}", after.head);
+
+    let set = avt(
+        addr,
+        "SetAVTransportURI",
+        "<CurrentURI>http://media.example.com/movie.mp4</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { media, .. } => assert_eq!(media.url, "http://media.example.com/movie.mp4"),
+        other => panic!("expected Load, got {other:?}"),
+    }
+    rx.handle.shutdown().await;
+}
