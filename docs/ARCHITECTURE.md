@@ -332,7 +332,7 @@ still reports directly to the receiver.
 
 A WebView player can only seek streams it may read cross-origin, and sender media servers
 usually send no CORS headers. With `Config::stream_proxy` on (WebView hosts opt in; native
-players leave it off), the actor rewrites each load the session produces for a labelled
+players leave it off; on Android/iOS the module stubs out and loads pass through), the actor rewrites each load the session produces for a labelled
 HLS or MPEG-TS web URL to a loopback URL, and `proxy.rs` in `castable-net` serves those
 bytes with CORS headers: byte-for-byte forwarding for media (ranges pass through, nothing
 is buffered whole or stored), and playlist rewriting for HLS, where segment, variant,
