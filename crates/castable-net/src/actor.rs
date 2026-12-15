@@ -59,6 +59,10 @@ pub struct Actor {
     /// The last transport state logged, so each change is logged once.
     logged_state: TransportState,
     subs: Subscriptions,
+    /// The loopback stream proxy, when the host enabled it. The actor
+    /// registers each load's sender URL with it and rewrites the load;
+    /// see `apply`.
+    proxy: Option<Arc<crate::proxy::Proxy>>,
     commands: mpsc::UnboundedSender<PlayerCommand>,
     notifier: mpsc::UnboundedSender<Outbound>,
     /// The current view as JSON, for an app that draws the receiver's screen.
@@ -75,6 +79,7 @@ pub struct Actor {
 
 impl Actor {
     pub fn spawn(
+        proxy: Option<Arc<crate::proxy::Proxy>>,
         commands: mpsc::UnboundedSender<PlayerCommand>,
         views: watch::Sender<Arc<str>>,
     ) -> mpsc::UnboundedSender<Msg> {
@@ -88,6 +93,7 @@ impl Actor {
             commands,
             notifier,
             views,
+            proxy,
             me: tx.downgrade(),
             timers: 0,
             sleep_timer: None,
@@ -245,6 +251,29 @@ impl Actor {
     /// the SOAP output arguments.
     fn apply(&mut self, reply: Reply) -> Out {
         for c in reply.commands {
+            let mut c = c;
+            // The proxy is fed only here, from commands the session
+            // itself produced: a load is registered and rewritten to its
+            // loopback URL, and Close (or a load the proxy does not
+            // serve) revokes the token. Stop keeps the session, so media
+            // already loaded stays playable.
+            match &mut c {
+                PlayerCommand::Load { gen, media } => {
+                    if let Some(proxy) = &self.proxy {
+                        if crate::proxy::eligible(media) {
+                            rewrite_media_for_proxy(media, proxy.activate(gen.0, media));
+                        } else {
+                            proxy.revoke();
+                        }
+                    }
+                }
+                PlayerCommand::Close => {
+                    if let Some(proxy) = &self.proxy {
+                        proxy.revoke();
+                    }
+                }
+                _ => {}
+            }
             log_command(&c);
             let _ = self.commands.send(c);
         }
@@ -340,21 +369,46 @@ fn log_info(gen: u64, i: &castable_core::MediaInfo) {
     );
 }
 
+/// Rewrites a proxied load without losing the metadata the direct URL
+/// implied. The fallback display title is materialized before the opaque
+/// bearer-token path replaces the sender URL, and the container MIME survives
+/// the loss of the original filename suffix.
+fn rewrite_media_for_proxy(media: &mut castable_core::MediaDescriptor, proxy_url: String) {
+    let canonical_mime = media.canonical_format_mime();
+    let display_title = media.display_title();
+    media.url = proxy_url;
+    if media.title.as_deref().map(str::trim).is_none_or(str::is_empty) {
+        media.title = Some(display_title);
+    }
+    if let Some(mime) = canonical_mime {
+        media.mime = Some(mime.to_owned());
+    }
+}
+
+/// What a load URL may show in logs: a proxied loopback URL carries the
+/// per-cast bearer token in its path, so only its origin is logged.
+fn shown_url(url: &str) -> String {
+    crate::proxy::redacted_proxy_url(url).unwrap_or_else(|| url.to_owned())
+}
+
 fn log_command(c: &PlayerCommand) {
     match c {
-        PlayerCommand::Load { gen, media } => tracing::info!(
-            command = "load",
-            gen = gen.0,
-            url = %media.url,
-            title = %media.display_title(),
-            host = %media.host(),
-            format = media.format().unwrap_or(""),
-            kind = ?media.kind,
-            mime = media.mime.as_deref().unwrap_or(""),
-            live = media.is_live(),
-            headers = media.headers.len(),
-            "player command"
-        ),
+        PlayerCommand::Load { gen, media } => {
+            let shown = shown_url(&media.url);
+            tracing::info!(
+                command = "load",
+                gen = gen.0,
+                url = %shown,
+                title = %media.display_title(),
+                host = %media.host(),
+                format = media.format().unwrap_or(""),
+                kind = ?media.kind,
+                mime = media.mime.as_deref().unwrap_or(""),
+                live = media.is_live(),
+                headers = media.headers.len(),
+                "player command"
+            )
+        }
         PlayerCommand::Seek { to } => tracing::info!(command = "seek", to_s = to.as_secs_f64(), "player command"),
         PlayerCommand::SeekBuffered { id, from, to } => {
             tracing::info!(
@@ -518,5 +572,33 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(metrics.num_alive_tasks() <= before, "ended subscriptions leave no workers");
+    }
+    #[test]
+    fn proxy_rewrite_preserves_the_direct_url_display_title_and_container() {
+        let mut media =
+            castable_core::MediaDescriptor::video("https://media.example.com/Sample%20Feed.mts?token=secret");
+        rewrite_media_for_proxy(&mut media, "http://127.0.0.1:49152/p/0123456789abcdef0123456789abcdef".into());
+        assert_eq!(media.title.as_deref(), Some("Sample Feed"));
+        assert_eq!(media.mime.as_deref(), Some("video/mp2t"));
+        assert_eq!(media.display_title(), "Sample Feed");
+        assert!(!media.display_title().contains("0123456789abcdef"));
+
+        let mut titled = castable_core::MediaDescriptor::video("https://media.example.com/other.mts");
+        titled.title = Some("Sender Title".into());
+        rewrite_media_for_proxy(&mut titled, "http://127.0.0.1:49152/p/fedcba9876543210fedcba9876543210".into());
+        assert_eq!(titled.title.as_deref(), Some("Sender Title"));
+    }
+
+    #[test]
+    fn shown_url_redacts_proxy_tokens() {
+        assert_eq!(
+            shown_url("http://127.0.0.1:49152/p/0123456789abcdef0123456789abcdef"),
+            "http://127.0.0.1:49152/p/…"
+        );
+        assert_eq!(
+            shown_url("https://media.example.com/live.ts?token=abc"),
+            "https://media.example.com/live.ts?token=abc"
+        );
+        assert_eq!(shown_url("http://127.0.0.1:9000/other"), "http://127.0.0.1:9000/other");
     }
 }

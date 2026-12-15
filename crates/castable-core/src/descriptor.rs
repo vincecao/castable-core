@@ -113,8 +113,9 @@ impl MediaDescriptor {
 
     /// The delivery format, from the MIME type or the URL: "hls", "dash",
     /// "mp4", "webm", "matroska", "mpegts", "mp3"... `None` if unclear.
+    /// MIME parameters (`video/mp2t; codecs=...`) do not alter the container.
     pub fn format(&self) -> Option<&'static str> {
-        let mime = self.mime.as_deref().unwrap_or("").to_ascii_lowercase();
+        let mime = self.mime.as_deref().unwrap_or("").split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
         let ext = extension(&self.url);
         Some(match (mime.as_str(), ext.as_str()) {
             (m, _) if m.contains("mpegurl") => "hls",
@@ -124,11 +125,22 @@ impl MediaDescriptor {
             ("video/mp4" | "audio/mp4", _) | (_, "mp4" | "m4v" | "m4a" | "mov") => "mp4",
             ("video/webm" | "audio/webm", _) | (_, "webm") => "webm",
             ("video/x-matroska", _) | (_, "mkv") => "matroska",
-            ("video/mp2t", _) | (_, "ts" | "m2ts") => "mpegts",
+            ("video/mp2t" | "video/vnd.dlna.mpeg-tts", _) | (_, "ts" | "m2ts" | "mts") => "mpegts",
             ("audio/mpeg", _) | (_, "mp3") => "mp3",
             ("audio/flac", _) | (_, "flac") => "flac",
             _ => return None,
         })
+    }
+
+    /// The canonical MIME type for a proxied stream format, when the proxy
+    /// hides the sender's original suffix and the player still needs the same
+    /// container label the direct URL carried.
+    pub fn canonical_format_mime(&self) -> Option<&'static str> {
+        match self.format() {
+            Some("hls") => Some("application/vnd.apple.mpegurl"),
+            Some("mpegts") => Some("video/mp2t"),
+            _ => None,
+        }
     }
 
     /// What to call the media on screen: the sender's title, else the URL's
@@ -198,5 +210,26 @@ mod title_tests {
         assert_eq!(extension("https://media.example.com/a.mp4?t=1#x"), "mp4");
         m.mime = Some("video/mp4".into());
         assert_eq!(m.format(), Some("mp4"));
+        assert_eq!(MediaDescriptor::video("https://media.example.com/a.mts").format(), Some("mpegts"));
+        assert_eq!(
+            MediaDescriptor::from_url_and_mime(
+                "https://media.example.com/live",
+                Some("video/mp2t; codecs=avc1".into())
+            )
+            .format(),
+            Some("mpegts")
+        );
+        assert_eq!(
+            MediaDescriptor::from_url_and_mime(
+                "https://media.example.com/live",
+                Some("video/vnd.dlna.mpeg-tts".into())
+            )
+            .format(),
+            Some("mpegts")
+        );
+        assert_eq!(
+            MediaDescriptor::video("https://media.example.com/a.mts").canonical_format_mime(),
+            Some("video/mp2t")
+        );
     }
 }

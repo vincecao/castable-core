@@ -30,6 +30,7 @@ mod http;
 mod network;
 pub mod player;
 pub mod profile;
+mod proxy;
 mod ssdp;
 
 pub use castable_core::device::{NameError, MAX_NAME_CHARS};
@@ -69,6 +70,11 @@ pub struct Config {
     pub http: SocketAddr,
     /// SSDP port; `None` turns discovery off (tests, or IP-only use).
     pub ssdp_port: Option<u16>,
+    /// Whether labelled HLS/MPEG-TS loads are rewritten to loopback proxy
+    /// URLs instead of the sender URL (ME-117), for WebView hosts whose
+    /// players can only seek streams they may read cross-origin. Off by
+    /// default: native players fetch sender URLs directly.
+    pub stream_proxy: bool,
 }
 
 impl Config {
@@ -78,6 +84,7 @@ impl Config {
             uuid: None,
             http: SocketAddr::from((Ipv4Addr::UNSPECIFIED, PREFERRED_PORT)),
             ssdp_port: Some(ssdp::PORT),
+            stream_proxy: false,
         }
     }
 }
@@ -129,6 +136,9 @@ pub struct Receiver {
     pub handle: Handle,
     /// Initial listener address. Hosts that restart should read `discovery` for the current port.
     pub http_addr: SocketAddr,
+    /// The loopback stream proxy's address, when `Config::stream_proxy`
+    /// bound one.
+    pub stream_proxy_addr: Option<SocketAddr>,
     pub device: DeviceInfo,
 }
 
@@ -225,8 +235,23 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let (device_tx, device_rx) = watch::channel(device.clone());
     let (cmd_tx, commands) = mpsc::unbounded_channel();
     let (views_tx, views) = watch::channel(Arc::from(""));
-    let actor = actor::Actor::spawn(cmd_tx, views_tx);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (proxy, stream_proxy_addr) = if config.stream_proxy {
+        match proxy::Proxy::bind().await {
+            Ok((proxy, listener)) => {
+                let addr = proxy.addr();
+                tokio::spawn(proxy::serve_listener(listener, proxy.clone(), shutdown_rx.clone()));
+                (Some(proxy), Some(addr))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "stream proxy unavailable; players get sender URLs directly");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let actor = actor::Actor::spawn(proxy, cmd_tx, views_tx);
 
     let bound = network::bind_http(config.http, true)?;
     let http_addr = bound.addr;
@@ -258,6 +283,7 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
             restart,
         },
         http_addr,
+        stream_proxy_addr,
         device,
     })
 }

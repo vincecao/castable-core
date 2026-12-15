@@ -23,6 +23,11 @@ if-addrs = "0.15"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
+# The stream proxy (ME-117) is desktop/WebView only; mobile builds link no TLS client.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip"] }
+futures-core = "0.3"
+
 [dev-dependencies]
 # Paused clock for tests that wait out a timeout without waiting in real time.
 tokio = { workspace = true, features = ["test-util"] }
