@@ -354,7 +354,7 @@ Security review (recorded with ME-117):
   and on Close. Stop keeps it, because loaded media stays playable after Stop.
 - Bounds: 64 client connections, 16 concurrent upstream fetches, 10 s connect, 15 s to
   upstream headers, 30 s between streamed chunks, 5 redirects, playlists buffered to at
-  most 2 MiB, 4096 referenced URLs per cast. Media streams chunk by chunk.
+  most 2 MiB, 16384 referenced URLs per cast. Media streams chunk by chunk.
 - The page's Origin, Cookie and Authorization never go upstream, upstream Set-Cookie
   never comes back, and the only descriptor headers forwarded are Referer and
   User-Agent. URLs are never logged. CORS echoes the request Origin only alongside a

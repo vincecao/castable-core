@@ -369,21 +369,33 @@ fn log_info(gen: u64, i: &castable_core::MediaInfo) {
     );
 }
 
+/// What a load URL may show in logs: a proxied loopback URL carries the
+/// per-cast bearer token in its path, so only its origin is logged.
+fn shown_url(url: &str) -> String {
+    match url.split_once("/p/") {
+        Some((origin, _)) if origin.starts_with("http://127.0.0.1:") => format!("{origin}/p/…"),
+        _ => url.to_owned(),
+    }
+}
+
 fn log_command(c: &PlayerCommand) {
     match c {
-        PlayerCommand::Load { gen, media } => tracing::info!(
-            command = "load",
-            gen = gen.0,
-            url = %media.url,
-            title = %media.display_title(),
-            host = %media.host(),
-            format = media.format().unwrap_or(""),
-            kind = ?media.kind,
-            mime = media.mime.as_deref().unwrap_or(""),
-            live = media.is_live(),
-            headers = media.headers.len(),
-            "player command"
-        ),
+        PlayerCommand::Load { gen, media } => {
+            let shown = shown_url(&media.url);
+            tracing::info!(
+                command = "load",
+                gen = gen.0,
+                url = %shown,
+                title = %media.display_title(),
+                host = %media.host(),
+                format = media.format().unwrap_or(""),
+                kind = ?media.kind,
+                mime = media.mime.as_deref().unwrap_or(""),
+                live = media.is_live(),
+                headers = media.headers.len(),
+                "player command"
+            )
+        }
         PlayerCommand::Seek { to } => tracing::info!(command = "seek", to_s = to.as_secs_f64(), "player command"),
         PlayerCommand::SeekBuffered { id, from, to } => {
             tracing::info!(
@@ -547,5 +559,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(metrics.num_alive_tasks() <= before, "ended subscriptions leave no workers");
+    }
+    #[test]
+    fn shown_url_redacts_proxy_tokens() {
+        assert_eq!(
+            shown_url("http://127.0.0.1:49152/p/0123456789abcdef0123456789abcdef"),
+            "http://127.0.0.1:49152/p/…"
+        );
+        assert_eq!(
+            shown_url("https://media.example.com/live.ts?token=abc"),
+            "https://media.example.com/live.ts?token=abc"
+        );
+        assert_eq!(shown_url("http://127.0.0.1:9000/other"), "http://127.0.0.1:9000/other");
     }
 }

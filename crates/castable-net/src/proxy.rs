@@ -25,7 +25,7 @@
 //!   fetches, 10 s to connect, 15 s to upstream response headers, 30 s
 //!   between streamed chunks, 5 redirects, playlists buffered up to 2 MiB
 //!   (media streams through chunk by chunk, never buffered whole), and at
-//!   most 4096 playlist-referenced URLs per cast.
+//!   most 16384 playlist-referenced URLs per cast.
 //! - The page's `Origin`, `Cookie` and `Authorization` are never forwarded
 //!   upstream, and upstream `Set-Cookie` is never forwarded back. The only
 //!   sender-supplied request headers sent on are the descriptor's Referer
@@ -74,8 +74,8 @@ mod imp {
         user_agent: Option<String>,
         /// Playlist-referenced URLs, in discovery order. A request names an
         /// index here; it can never name a URL of its own.
-        entries: Vec<reqwest::Url>,
-        by_url: HashMap<String, u32>,
+        entries: Vec<String>,
+        defines: HashMap<String, String>,
     }
 
     /// What one proxied request is allowed to fetch, copied out of the session
@@ -89,7 +89,7 @@ mod imp {
 
     const MAX_CONNECTIONS: usize = 64;
     const MAX_UPSTREAM: usize = 16;
-    const MAX_ENTRIES: usize = 4096;
+    const MAX_ENTRIES: usize = 16384;
     const MAX_PLAYLIST: usize = 2 * 1024 * 1024;
     const MAX_REDIRECTS: usize = 5;
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -161,7 +161,7 @@ mod imp {
                     referer: header("referer"),
                     user_agent: header("user-agent"),
                     entries: Vec::new(),
-                    by_url: HashMap::new(),
+                    defines: HashMap::new(),
                 });
             }
             let token = &session.as_ref().expect("session just registered").token;
@@ -188,7 +188,7 @@ mod imp {
             }
             let url = match index {
                 None => s.main_url.clone(),
-                Some(i) => s.entries.get(i as usize)?.clone(),
+                Some(i) => reqwest::Url::parse(s.entries.get(i as usize)?).ok()?,
             };
             Some(Snapshot {
                 url,
@@ -205,20 +205,19 @@ mod imp {
             if uri.starts_with("data:") || uri.starts_with("blob:") {
                 return None;
             }
-            let url = base.join(uri).ok()?;
+            let expanded = expand_defines(uri, &session.defines)?;
+            let url = base.join(&expanded).ok()?;
             if !fetchable(&url, base) {
                 return None;
             }
-            let key = url.as_str().to_owned();
-            if let Some(i) = session.by_url.get(&key) {
+            if let Some(i) = session.entries.iter().position(|e| e == url.as_str()) {
                 return Some(format!("/p/{token}/{i}"));
             }
             if session.entries.len() >= MAX_ENTRIES {
                 return None;
             }
             let index = session.entries.len() as u32;
-            session.entries.push(url);
-            session.by_url.insert(key, index);
+            session.entries.push(url.as_str().to_owned());
             Some(format!("/p/{token}/{index}"))
         }
 
@@ -230,6 +229,12 @@ mod imp {
             let Some(s) = session.as_mut() else { return text.to_owned() };
             if s.token != token {
                 return text.to_owned();
+            }
+            for raw in text.split_inclusive('\n') {
+                let line = raw.trim_end_matches(['\r', '\n']);
+                if let Some(def) = line.strip_prefix("#EXT-X-DEFINE:") {
+                    parse_define(def, &mut s.defines);
+                }
             }
             let mut out = String::with_capacity(text.len());
             for raw in text.split_inclusive('\n') {
@@ -341,13 +346,57 @@ mod imp {
         out
     }
 
+    /// Expands `{$name}` EXT-X-DEFINE variables in a playlist URI. `None`
+    /// when a referenced variable is undefined: the URI then stays as
+    /// written instead of joining to a placeholder URL only we would fetch.
+    fn expand_defines(uri: &str, defines: &HashMap<String, String>) -> Option<String> {
+        if !uri.contains("{$") {
+            return Some(uri.to_owned());
+        }
+        let mut out = String::with_capacity(uri.len());
+        let mut rest = uri;
+        while let Some(start) = rest.find("{$") {
+            let after = &rest[start + 2..];
+            let name = &after[..after.find('}')?];
+            out.push_str(&rest[..start]);
+            out.push_str(defines.get(name)?);
+            rest = &after[name.len() + 1..];
+        }
+        out.push_str(rest);
+        Some(out)
+    }
+
+    /// Records one `#EXT-X-DEFINE:NAME=..,VALUE=..` tag (quoted or bare
+    /// values) for this cast's later URI expansions.
+    fn parse_define(attrs: &str, defines: &mut HashMap<String, String>) {
+        fn attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+            let rest = &attrs[attrs.find(&format!("{key}="))? + key.len() + 1..];
+            if let Some(quoted) = rest.strip_prefix('"') {
+                quoted.split('"').next()
+            } else {
+                Some(rest.split(',').next().unwrap_or(rest))
+            }
+        }
+        if let (Some(name), Some(value)) = (attr(attrs, "NAME"), attr(attrs, "VALUE")) {
+            defines.insert(name.to_owned(), value.to_owned());
+        }
+    }
+
+    fn looks_like_playlist_url(url: &str) -> bool {
+        matches!(extension(url).as_str(), "m3u8" | "m3u")
+    }
+
     fn is_playlist(snap: &Snapshot, response: &reqwest::Response) -> bool {
         if snap.is_main_hls {
             return true;
         }
-        let content_type =
-            response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-        content_type.contains("mpegurl") || extension(response.url().as_str()) == "m3u8"
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        content_type.contains("mpegurl") || looks_like_playlist_url(response.url().as_str())
     }
 
     /// The response body as a stream of frames, fed by the pump task.
@@ -476,7 +525,7 @@ mod imp {
         };
         // A playlist must arrive whole to be rewritten, so never ask upstream
         // for part of one.
-        let suppress_range = snap.is_main_hls || extension(snap.url.as_str()) == "m3u8";
+        let suppress_range = snap.is_main_hls || looks_like_playlist_url(snap.url.as_str());
         let mut upstream = match proxy.fetch(&snap, method.clone(), &req_headers, suppress_range).await {
             Ok(r) => r,
             Err(status) => return with_cors(empty(status), &req_headers),
@@ -509,7 +558,8 @@ mod imp {
             }
             drop(permit);
             let bytes = Bytes::from(buf);
-            let text = String::from_utf8_lossy(&bytes);
+            let decoded = String::from_utf8_lossy(&bytes);
+            let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
             if !text.trim_start().starts_with("#EXTM3U") {
                 // Labelled as a playlist but not one: serve the bytes as-is.
                 let mut r = Response::new(full(bytes));
@@ -517,7 +567,7 @@ mod imp {
                 forward_into(r.headers_mut(), upstream.headers());
                 return with_cors(r, &req_headers);
             }
-            let rewritten = Bytes::from(proxy.rewrite_playlist(&token, upstream.url(), &text));
+            let rewritten = Bytes::from(proxy.rewrite_playlist(&token, upstream.url(), text));
             let mut r = Response::new(full(rewritten.clone()));
             *r.status_mut() = status;
             forward_into(r.headers_mut(), upstream.headers());
@@ -660,6 +710,22 @@ mod imp {
             p if p.starts_with("/seg") || p == "/absseg.ts" || p == "/key.bin" || p == "/init.mp4" => {
                 fixed("HTTP/1.1 200 OK", &[("Content-Type", "application/octet-stream")], format!("DATA:{p}").as_bytes())
             }
+            "/bom.m3u8" => {
+                let mut body = vec![0xEF, 0xBB, 0xBF];
+                body.extend_from_slice(VARIANT.as_bytes());
+                fixed("HTTP/1.1 200 OK", &[("Content-Type", "application/vnd.apple.mpegurl")], &body)
+            }
+            "/list.m3u" => fixed("HTTP/1.1 200 OK", &[("Content-Type", "text/plain")], VARIANT.as_bytes()),
+            "/def.m3u8" => fixed(
+                "HTTP/1.1 200 OK",
+                &[("Content-Type", "application/vnd.apple.mpegurl")],
+                b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"cdn\",VALUE=\"https://cdn.example.com\"\n#EXTINF:4,\n{$cdn}/seg2.ts\n#EXT-X-ENDLIST\n",
+            ),
+            "/gz.m3u8" => fixed(
+                "HTTP/1.1 200 OK",
+                &[("Content-Type", "application/vnd.apple.mpegurl"), ("Content-Encoding", "gzip")],
+                &[31, 139, 8, 0, 0, 0, 0, 0, 2, 19, 83, 118, 141, 8, 241, 53, 14, 229, 82, 6, 210, 186, 17, 186, 33, 142, 65, 238, 174, 33, 46, 161, 65, 142, 33, 158, 254, 126, 86, 38, 96, 113, 79, 63, 55, 43, 19, 29, 174, 226, 212, 116, 75, 189, 146, 98, 152, 82, 87, 63, 23, 31, 207, 224, 16, 46, 0, 236, 137, 170, 223, 66, 0, 0, 0],
+            ),
             _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
         }
         }
@@ -877,6 +943,28 @@ mod imp {
         async fn refuses_oversized_playlists() {
             let (_up, _proxy, addr, url) = setup("/big.m3u8").await;
             assert_eq!(request(addr, "GET", &path_of(&url), &[]).await.status, 502);
+        }
+
+        #[tokio::test]
+        async fn rewrites_bom_m3u_and_gzipped_playlists() {
+            for path in ["/bom.m3u8", "/list.m3u", "/gz.m3u8"] {
+                let (_up, _proxy, addr, url) = setup(path).await;
+                let token = path_of(&url).split('/').nth(2).unwrap().to_owned();
+                let r = request(addr, "GET", &path_of(&url), &[]).await;
+                assert_eq!(r.status, 200, "{path}: {}", r.body);
+                assert!(r.body.contains(&format!("/p/{token}/0")), "{path} segment proxied: {}", r.body);
+                assert!(!r.body.contains('\u{feff}'), "{path} BOM stripped");
+            }
+        }
+
+        #[tokio::test]
+        async fn expands_ext_x_define_variables() {
+            let (_up, _proxy, addr, url) = setup("/def.m3u8").await;
+            let token = path_of(&url).split('/').nth(2).unwrap().to_owned();
+            let r = request(addr, "GET", &path_of(&url), &[]).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            assert!(r.body.contains(&format!("/p/{token}/0")), "defined segment proxied: {}", r.body);
+            assert!(!r.body.contains("{$cdn}"), "variable expanded: {}", r.body);
         }
 
         #[tokio::test]
