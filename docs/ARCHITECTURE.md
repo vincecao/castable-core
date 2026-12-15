@@ -336,7 +336,10 @@ players leave it off; on Android/iOS the module stubs out and loads pass through
 HLS or MPEG-TS web URL to a loopback URL, and `proxy.rs` in `castable-net` serves those
 bytes with CORS headers: byte-for-byte forwarding for media (ranges pass through, nothing
 is buffered whole or stored), and playlist rewriting for HLS, where segment, variant,
-key, map and subtitle URIs become proxy paths. The session itself is unchanged: the same
+key, map, low-latency part and subtitle URIs become proxy paths. HLS `EXT-X-DEFINE`
+variables are resolved per playlist load, including valid `QUERYPARAM` and multivariant
+`IMPORT` forms, then re-emitted as concrete `NAME`/`VALUE` definitions the player can parse;
+they do not persist across playlist reloads. The session itself is unchanged: the same
 generation, the same commands, only the URL in a `Load` differs, so a proxied load also keeps
 signed sender URLs out of player-side logs and diagnostics.
 
@@ -347,24 +350,32 @@ Security review (recorded with ME-117):
   an index, never a URL, so the proxy is not an arbitrary fetcher.
 - Playlist-referenced URLs and redirect hops must pass `web_url` (http/https, host not
   this computer in any spelling) or stay on the referencing host, so a public playlist
-  cannot make the receiver fetch its own loopback services: at fetch time a hostname
-  resolving to loopback is refused too (IP literals are already refused by admission;
-  LAN and public addresses pass). The residual is a rebind between that lookup and
-  the connect, which is not pinned out.
+  cannot make the receiver fetch its own loopback services. The upstream HTTP client uses
+  a validating DNS resolver: loopback and unspecified answers, canonicalized so IPv4-mapped
+  loopback counts as loopback, are filtered from the very address list reqwest connects to.
+  Validation and connection therefore use the same DNS answer, with no lookup/connect rebind
+  gap. LAN and public addresses pass.
 - The listener binds 127.0.0.1 only, peers must be loopback, and the token is an
   unguessable per-cast value revoked on replacement, on a load the proxy does not serve,
   and on Close. Stop keeps it, because loaded media stays playable after Stop.
 - Bounds: 64 client connections, 16 concurrent upstream fetches, 10 s connect, 15 s to
   upstream headers, 30 s between streamed chunks, 5 redirects, playlists buffered to at
-  most 2 MiB, 16384 referenced URLs per cast. Media streams chunk by chunk.
+  most 2 MiB, and a least-recently-used registry bounded to 16384 referenced URLs and
+  8 MiB of URL bytes per cast. Indices are never reused for another URL; eviction makes an
+  old path 404 rather than exhausting later live-playlist reloads. Media streams chunk by
+  chunk, and upstream body errors or idle timeouts propagate as downstream body errors rather
+  than looking like a clean end of stream.
 - The page's Origin, Cookie and Authorization never go upstream, upstream Set-Cookie
   never comes back, and the only descriptor headers forwarded are Referer and
-  User-Agent. URLs are never logged. CORS echoes the request Origin only alongside a
-  valid token, and exposes the range and length headers MSE players need.
+  User-Agent. When the sender does not override User-Agent, the WebView's own playback
+  User-Agent is forwarded instead of a Castable-specific one. URLs are never logged. CORS
+  echoes the request Origin only alongside a valid token, and exposes the range and length
+  headers MSE players need.
 
-Unlabelled URLs (no `.ts` or `.m3u8` suffix and no MIME hint) are not proxied: core cannot
-label them without spending a one-shot sender URL on a probe, so they keep today's
-direct path.
+Unlabelled URLs (no `.ts`, `.m2ts`, `.mts` or `.m3u8` suffix and no MPEG-TS/HLS MIME hint)
+are not proxied: core cannot label them without spending a one-shot sender URL on a probe,
+so they keep today's direct path. MIME parameters do not change those labels, and the DLNA
+MPEG-TS MIME type is the same MPEG-TS label.
 
 ## 5. Players
 

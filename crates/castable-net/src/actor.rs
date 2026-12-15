@@ -261,15 +261,7 @@ impl Actor {
                 PlayerCommand::Load { gen, media } => {
                     if let Some(proxy) = &self.proxy {
                         if crate::proxy::eligible(media) {
-                            let canonical = match media.format() {
-                                Some("hls") => Some("application/vnd.apple.mpegurl"),
-                                Some("mpegts") => Some("video/mp2t"),
-                                _ => None,
-                            };
-                            media.url = proxy.activate(gen.0, media);
-                            if let Some(mime) = canonical {
-                                media.mime = Some(mime.to_owned());
-                            }
+                            rewrite_media_for_proxy(media, proxy.activate(gen.0, media));
                         } else {
                             proxy.revoke();
                         }
@@ -377,13 +369,26 @@ fn log_info(gen: u64, i: &castable_core::MediaInfo) {
     );
 }
 
+/// Rewrites a proxied load without losing the metadata the direct URL
+/// implied. The fallback display title is materialized before the opaque
+/// bearer-token path replaces the sender URL, and the container MIME survives
+/// the loss of the original filename suffix.
+fn rewrite_media_for_proxy(media: &mut castable_core::MediaDescriptor, proxy_url: String) {
+    let canonical_mime = media.canonical_format_mime();
+    let display_title = media.display_title();
+    media.url = proxy_url;
+    if media.title.as_deref().map(str::trim).is_none_or(str::is_empty) {
+        media.title = Some(display_title);
+    }
+    if let Some(mime) = canonical_mime {
+        media.mime = Some(mime.to_owned());
+    }
+}
+
 /// What a load URL may show in logs: a proxied loopback URL carries the
 /// per-cast bearer token in its path, so only its origin is logged.
 fn shown_url(url: &str) -> String {
-    match url.split_once("/p/") {
-        Some((origin, _)) if origin.starts_with("http://127.0.0.1:") => format!("{origin}/p/…"),
-        _ => url.to_owned(),
-    }
+    crate::proxy::redacted_proxy_url(url).unwrap_or_else(|| url.to_owned())
 }
 
 fn log_command(c: &PlayerCommand) {
@@ -568,6 +573,22 @@ mod tests {
         }
         assert!(metrics.num_alive_tasks() <= before, "ended subscriptions leave no workers");
     }
+    #[test]
+    fn proxy_rewrite_preserves_the_direct_url_display_title_and_container() {
+        let mut media =
+            castable_core::MediaDescriptor::video("https://media.example.com/Sample%20Feed.mts?token=secret");
+        rewrite_media_for_proxy(&mut media, "http://127.0.0.1:49152/p/0123456789abcdef0123456789abcdef".into());
+        assert_eq!(media.title.as_deref(), Some("Sample Feed"));
+        assert_eq!(media.mime.as_deref(), Some("video/mp2t"));
+        assert_eq!(media.display_title(), "Sample Feed");
+        assert!(!media.display_title().contains("0123456789abcdef"));
+
+        let mut titled = castable_core::MediaDescriptor::video("https://media.example.com/other.mts");
+        titled.title = Some("Sender Title".into());
+        rewrite_media_for_proxy(&mut titled, "http://127.0.0.1:49152/p/fedcba9876543210fedcba9876543210".into());
+        assert_eq!(titled.title.as_deref(), Some("Sender Title"));
+    }
+
     #[test]
     fn shown_url_redacts_proxy_tokens() {
         assert_eq!(
