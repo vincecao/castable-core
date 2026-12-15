@@ -240,7 +240,7 @@ mod imp {
             }
             for (name, param) in s.define_params.clone() {
                 if let Some((_, value)) = base.query_pairs().find(|(k, _)| k == &param) {
-                    s.defines.entry(name).or_insert_with(|| value.into_owned());
+                    s.defines.insert(name, value.into_owned());
                 }
             }
             let mut out = String::with_capacity(text.len());
@@ -764,6 +764,16 @@ mod imp {
                 &[("Content-Type", "application/vnd.apple.mpegurl")],
                 b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"q\",QUERYPARAM=\"quality\"\n#EXTINF:4,\nseg{$q}.ts\n#EXT-X-ENDLIST\n",
             ),
+            "/defmaster.m3u8" => fixed(
+                "HTTP/1.1 200 OK",
+                &[("Content-Type", "application/vnd.apple.mpegurl")],
+                b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"q\",QUERYPARAM=\"quality\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariantq.m3u8?quality=720\n#EXT-X-STREAM-INF:BANDWIDTH=2\nvariantq.m3u8?quality=480\n",
+            ),
+            "/variantq.m3u8" => fixed(
+                "HTTP/1.1 200 OK",
+                &[("Content-Type", "application/vnd.apple.mpegurl")],
+                b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"q\",QUERYPARAM=\"quality\"\n#EXTINF:4,\nseg{$q}.ts\n#EXT-X-ENDLIST\n",
+            ),
             _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
         }
         }
@@ -1019,6 +1029,20 @@ mod imp {
             proxy.revoke();
             assert_eq!(request(addr, "GET", &path_of(&next), &[]).await.status, 404, "closed cast token revoked");
         }
+        #[tokio::test]
+        async fn query_defined_variables_follow_the_current_playlist() {
+            let (_up, _proxy, addr, url) = setup("/defmaster.m3u8").await;
+            let token = path_of(&url).split('/').nth(2).unwrap().to_owned();
+            let master = request(addr, "GET", &path_of(&url), &[]).await;
+            assert_eq!(master.status, 200, "{}", master.body);
+            let hi = request(addr, "GET", &format!("/p/{token}/0"), &[]).await;
+            assert!(hi.body.contains(&format!("/p/{token}/2")), "720p segment registered: {}", hi.body);
+            assert_eq!(request(addr, "GET", &format!("/p/{token}/2"), &[]).await.body, "DATA:/seg720.ts");
+            let lo = request(addr, "GET", &format!("/p/{token}/1"), &[]).await;
+            assert!(lo.body.contains(&format!("/p/{token}/3")), "480p segment registered after switch: {}", lo.body);
+            assert_eq!(request(addr, "GET", &format!("/p/{token}/3"), &[]).await.body, "DATA:/seg480.ts");
+        }
+
         #[tokio::test]
         async fn expands_query_defined_variables() {
             let (_up, _proxy, addr, url) = setup("/defq.m3u8?quality=720").await;
