@@ -261,7 +261,15 @@ impl Actor {
                 PlayerCommand::Load { gen, media } => {
                     if let Some(proxy) = &self.proxy {
                         if crate::proxy::eligible(media) {
+                            let canonical = match media.format() {
+                                Some("hls") => Some("application/vnd.apple.mpegurl"),
+                                Some("mpegts") => Some("video/mp2t"),
+                                _ => None,
+                            };
                             media.url = proxy.activate(gen.0, media);
+                            if let Some(mime) = canonical {
+                                media.mime = Some(mime.to_owned());
+                            }
                         } else {
                             proxy.revoke();
                         }

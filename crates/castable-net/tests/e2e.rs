@@ -496,11 +496,16 @@ async fn stream_proxy_rewrites_labelled_loads_and_revokes_on_close() {
     )
     .await;
     assert_eq!(set.status, 200, "{}", set.body);
-    let (gen, media_url) = match next_command(&mut rx.commands).await {
-        PlayerCommand::Load { gen, media } => (gen, media.url),
+    let (gen, media_url, media_mime) = match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { gen, media } => (gen, media.url, media.mime),
         other => panic!("expected Load, got {other:?}"),
     };
     assert_eq!(gen, Gen(1));
+    assert_eq!(
+        media_mime.as_deref(),
+        Some("video/mp2t"),
+        "suffix-only TS keeps its label on the extensionless proxy URL"
+    );
     let path = media_url.strip_prefix(&format!("http://127.0.0.1:{}/", proxy_addr.port())).expect("loopback proxy URL");
     let preflight =
         http(proxy_addr, "OPTIONS", &format!("/{path}"), &[("Origin", "https://receiver.example")], "").await;

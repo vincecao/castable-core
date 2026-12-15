@@ -76,6 +76,7 @@ mod imp {
         /// index here; it can never name a URL of its own.
         entries: Vec<String>,
         defines: HashMap<String, String>,
+        define_params: HashMap<String, String>,
     }
 
     /// What one proxied request is allowed to fetch, copied out of the session
@@ -162,6 +163,7 @@ mod imp {
                     user_agent: header("user-agent"),
                     entries: Vec::new(),
                     defines: HashMap::new(),
+                    define_params: HashMap::new(),
                 });
             }
             let token = &session.as_ref().expect("session just registered").token;
@@ -233,7 +235,12 @@ mod imp {
             for raw in text.split_inclusive('\n') {
                 let line = raw.trim_end_matches(['\r', '\n']);
                 if let Some(def) = line.strip_prefix("#EXT-X-DEFINE:") {
-                    parse_define(def, &mut s.defines);
+                    parse_define(def, &mut s.defines, &mut s.define_params);
+                }
+            }
+            for (name, param) in s.define_params.clone() {
+                if let Some((_, value)) = base.query_pairs().find(|(k, _)| k == &param) {
+                    s.defines.entry(name).or_insert_with(|| value.into_owned());
                 }
             }
             let mut out = String::with_capacity(text.len());
@@ -268,6 +275,9 @@ mod imp {
             let mut url = snap.url.clone();
             let mut method = if method == Method::HEAD { reqwest::Method::HEAD } else { reqwest::Method::GET };
             for hop in 0..=MAX_REDIRECTS {
+                if resolves_to_loopback(&url).await {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
                 let mut request = self.client.request(method.clone(), url.clone());
                 if let Some(user_agent) = &snap.user_agent {
                     request = request.header(reqwest::header::USER_AGENT, user_agent.as_str());
@@ -368,7 +378,10 @@ mod imp {
 
     /// Records one `#EXT-X-DEFINE:NAME=..,VALUE=..` tag (quoted or bare
     /// values) for this cast's later URI expansions.
-    fn parse_define(attrs: &str, defines: &mut HashMap<String, String>) {
+    /// Records one `#EXT-X-DEFINE` tag for this cast's later URI
+    /// expansions: `VALUE=` materializes now, `QUERYPARAM=` is resolved
+    /// against each playlist URL's query at rewrite time.
+    fn parse_define(attrs: &str, defines: &mut HashMap<String, String>, params: &mut HashMap<String, String>) {
         fn attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
             let rest = &attrs[attrs.find(&format!("{key}="))? + key.len() + 1..];
             if let Some(quoted) = rest.strip_prefix('"') {
@@ -377,8 +390,28 @@ mod imp {
                 Some(rest.split(',').next().unwrap_or(rest))
             }
         }
-        if let (Some(name), Some(value)) = (attr(attrs, "NAME"), attr(attrs, "VALUE")) {
-            defines.insert(name.to_owned(), value.to_owned());
+        if let Some(name) = attr(attrs, "NAME") {
+            if let Some(value) = attr(attrs, "VALUE") {
+                defines.insert(name.to_owned(), value.to_owned());
+            } else if let Some(param) = attr(attrs, "QUERYPARAM") {
+                params.insert(name.to_owned(), param.to_owned());
+            }
+        }
+    }
+    /// Whether `url`'s host is a name resolving to this computer's
+    /// loopback. IP literals skip the check: URL admission (`web_url` and
+    /// `fetchable`) already refused those spellings. LAN and public
+    /// addresses pass. Best-effort: a rebind between this lookup and the
+    /// connect is not pinned out.
+    async fn resolves_to_loopback(url: &reqwest::Url) -> bool {
+        let Some(host) = url.host_str() else { return false };
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return false;
+        }
+        let port = url.port_or_known_default().unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+        match tokio::net::lookup_host((host, port)).await {
+            Ok(addrs) => addrs.into_iter().any(|a| a.ip().is_loopback()),
+            Err(_) => false,
         }
     }
 
@@ -726,6 +759,11 @@ mod imp {
                 &[("Content-Type", "application/vnd.apple.mpegurl"), ("Content-Encoding", "gzip")],
                 &[31, 139, 8, 0, 0, 0, 0, 0, 2, 19, 83, 118, 141, 8, 241, 53, 14, 229, 82, 6, 210, 186, 17, 186, 33, 142, 65, 238, 174, 33, 46, 161, 65, 142, 33, 158, 254, 126, 86, 38, 96, 113, 79, 63, 55, 43, 19, 29, 174, 226, 212, 116, 75, 189, 146, 98, 152, 82, 87, 63, 23, 31, 207, 224, 16, 46, 0, 236, 137, 170, 223, 66, 0, 0, 0],
             ),
+            "/defq.m3u8" => fixed(
+                "HTTP/1.1 200 OK",
+                &[("Content-Type", "application/vnd.apple.mpegurl")],
+                b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"q\",QUERYPARAM=\"quality\"\n#EXTINF:4,\nseg{$q}.ts\n#EXT-X-ENDLIST\n",
+            ),
             _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
         }
         }
@@ -757,7 +795,8 @@ mod imp {
                         recorded.lock().unwrap().push(text.clone());
                         let mut lines = text.lines();
                         let first = lines.next().unwrap_or("").to_owned();
-                        let path = first.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                        let path =
+                            first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_owned();
                         let range = lines.find_map(|l| {
                             let lower = l.to_ascii_lowercase();
                             lower.strip_prefix("range:").map(|v| v.trim().to_owned())
@@ -979,6 +1018,32 @@ mod imp {
             assert_eq!(request(addr, "GET", &path_of(&next), &[]).await.status, 200);
             proxy.revoke();
             assert_eq!(request(addr, "GET", &path_of(&next), &[]).await.status, 404, "closed cast token revoked");
+        }
+        #[tokio::test]
+        async fn expands_query_defined_variables() {
+            let (_up, _proxy, addr, url) = setup("/defq.m3u8?quality=720").await;
+            let token = path_of(&url).split('/').nth(2).unwrap().to_owned();
+            let r = request(addr, "GET", &path_of(&url), &[]).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            assert!(r.body.contains(&format!("/p/{token}/0")), "query-defined segment proxied: {}", r.body);
+            let seg = request(addr, "GET", &format!("/p/{token}/0"), &[]).await;
+            assert_eq!(seg.body, "DATA:/seg720.ts");
+        }
+
+        #[tokio::test]
+        async fn refuses_names_resolving_to_loopback() {
+            let upstream = start_upstream().await;
+            let (proxy, listener) = Proxy::bind().await.unwrap();
+            let addr = proxy.addr();
+            let (sender, stop) = watch::channel(false);
+            let served = proxy.clone();
+            tokio::spawn(async move {
+                let _sender = sender;
+                super::serve_listener(listener, served, stop).await;
+            });
+            let media = MediaDescriptor::video(format!("http://localhost:{}/feed.ts", upstream.addr.port()));
+            let url = proxy.activate(1, &media);
+            assert_eq!(request(addr, "GET", &path_of(&url), &[]).await.status, 502);
         }
     }
 }

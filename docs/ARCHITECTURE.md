@@ -347,8 +347,10 @@ Security review (recorded with ME-117):
   an index, never a URL, so the proxy is not an arbitrary fetcher.
 - Playlist-referenced URLs and redirect hops must pass `web_url` (http/https, host not
   this computer in any spelling) or stay on the referencing host, so a public playlist
-  cannot make the receiver fetch its own loopback services. The known residual is the
-  one `web_url` already documents: a public name resolving to loopback.
+  cannot make the receiver fetch its own loopback services: at fetch time a hostname
+  resolving to loopback is refused too (IP literals are already refused by admission;
+  LAN and public addresses pass). The residual is a rebind between that lookup and
+  the connect, which is not pinned out.
 - The listener binds 127.0.0.1 only, peers must be loopback, and the token is an
   unguessable per-cast value revoked on replacement, on a load the proxy does not serve,
   and on Close. Stop keeps it, because loaded media stays playable after Stop.
