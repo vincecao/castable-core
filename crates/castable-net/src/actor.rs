@@ -260,7 +260,7 @@ impl Actor {
             match &mut c {
                 PlayerCommand::Load { gen, media } => {
                     if let Some(proxy) = &self.proxy {
-                        if crate::proxy::eligible(media) {
+                        if proxy.eligible(media) {
                             rewrite_media_for_proxy(media, proxy.activate(gen.0, media));
                         } else {
                             proxy.revoke();

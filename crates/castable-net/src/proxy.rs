@@ -52,6 +52,7 @@ pub(crate) fn redacted_proxy_url(url: &str) -> Option<String> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod imp {
     use super::PROXY_PATH_PREFIX;
+    use crate::StreamProxyMode;
     use bytes::Bytes;
     use castable_core::{extension, web_url, MediaDescriptor, MediaKind};
     use http_body_util::combinators::BoxBody;
@@ -104,6 +105,7 @@ mod imp {
     /// The proxy a descriptor's loads are rewritten to, when enabled.
     pub(crate) struct Proxy {
         port: u16,
+        mode: StreamProxyMode,
         client: reqwest::Client,
         session: Mutex<Option<Session>>,
         upstream: Arc<Semaphore>,
@@ -299,17 +301,20 @@ mod imp {
     const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
     const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// Whether a load goes through the proxy: labelled HLS or MPEG-TS from a
-    /// web URL (the same labelling `MediaDescriptor::format` gives the logs),
-    /// never an image. Everything else plays exactly as before.
-    pub(crate) fn eligible(media: &MediaDescriptor) -> bool {
-        media.kind != MediaKind::Image
-            && matches!(media.format(), Some("hls" | "mpegts"))
-            && web_url(&media.url).is_some()
+    /// Whether a load goes through the proxy in `mode`: a labelled web URL
+    /// (the same labelling `MediaDescriptor::format` gives the logs), never an
+    /// image. Everything else plays exactly as before.
+    pub(crate) fn eligible(media: &MediaDescriptor, mode: StreamProxyMode) -> bool {
+        let labelled = match mode {
+            StreamProxyMode::Disabled => false,
+            StreamProxyMode::HlsAndMpegTs => matches!(media.format(), Some("hls" | "mpegts")),
+            StreamProxyMode::MpegTsOnly => media.format() == Some("mpegts"),
+        };
+        media.kind != MediaKind::Image && labelled && web_url(&media.url).is_some()
     }
 
     impl Proxy {
-        pub(crate) async fn bind() -> io::Result<(Arc<Self>, TcpListener)> {
+        pub(crate) async fn bind(mode: StreamProxyMode) -> io::Result<(Arc<Self>, TcpListener)> {
             let client = reqwest::Client::builder()
                 // Redirects are followed by hand in `fetch`, so each hop gets
                 // the host rule a cast URL gets. DNS answers are filtered in
@@ -324,6 +329,7 @@ mod imp {
             Ok((
                 Arc::new(Self {
                     port,
+                    mode,
                     client,
                     session: Mutex::new(None),
                     upstream: Arc::new(Semaphore::new(MAX_UPSTREAM)),
@@ -334,6 +340,10 @@ mod imp {
 
         pub(crate) fn addr(&self) -> SocketAddr {
             SocketAddr::from(([127, 0, 0, 1], self.port))
+        }
+
+        pub(crate) fn eligible(&self, media: &MediaDescriptor) -> bool {
+            eligible(media, self.mode)
         }
 
         /// Registers (or reuses) the session for this load and returns the
@@ -1232,7 +1242,7 @@ mod imp {
             headers: &[(&str, &str)],
         ) -> (Upstream, Arc<Proxy>, SocketAddr, String) {
             let upstream = start_upstream().await;
-            let (proxy, listener) = Proxy::bind().await.unwrap();
+            let (proxy, listener) = Proxy::bind(StreamProxyMode::HlsAndMpegTs).await.unwrap();
             let addr = proxy.addr();
             let (sender, stop) = watch::channel(false);
             let served = proxy.clone();
@@ -1249,27 +1259,34 @@ mod imp {
         }
 
         #[test]
-        fn eligible_only_labels_ts_and_hls_web_urls() {
-            assert!(eligible(&MediaDescriptor::video("https://media.example.com/a.ts")));
-            assert!(eligible(&MediaDescriptor::video("https://media.example.com/a.m3u8")));
-            assert!(eligible(&MediaDescriptor::video("https://media.example.com/a.mts")));
-            assert!(eligible(&MediaDescriptor::from_url_and_mime(
+        fn eligible_only_labels_the_modes_web_urls() {
+            let ts = MediaDescriptor::video("https://media.example.com/a.ts");
+            let hls = MediaDescriptor::video("https://media.example.com/a.m3u8");
+            let mts = MediaDescriptor::video("https://media.example.com/a.mts");
+            let mp2t_params = MediaDescriptor::from_url_and_mime(
                 "https://media.example.com/live",
-                Some("video/mp2t; codecs=avc1".into())
-            )));
-            assert!(eligible(&MediaDescriptor::from_url_and_mime(
+                Some("video/mp2t; codecs=avc1".into()),
+            );
+            let dlna_ts = MediaDescriptor::from_url_and_mime(
                 "https://media.example.com/live",
-                Some("video/vnd.dlna.mpeg-tts".into())
-            )));
-            assert!(eligible(&MediaDescriptor::from_url_and_mime(
-                "https://media.example.com/live",
-                Some("video/mp2t".into())
-            )));
-            assert!(!eligible(&MediaDescriptor::video("https://media.example.com/a.mp4")));
-            assert!(!eligible(&MediaDescriptor::video("http://127.0.0.1:8080/a.ts")));
+                Some("video/vnd.dlna.mpeg-tts".into()),
+            );
+            let mp2t = MediaDescriptor::from_url_and_mime("https://media.example.com/live", Some("video/mp2t".into()));
+            for media in [&ts, &mts, &mp2t_params, &dlna_ts, &mp2t] {
+                assert!(eligible(media, StreamProxyMode::HlsAndMpegTs));
+                assert!(eligible(media, StreamProxyMode::MpegTsOnly));
+                assert!(!eligible(media, StreamProxyMode::Disabled));
+            }
+            assert!(eligible(&hls, StreamProxyMode::HlsAndMpegTs));
+            assert!(!eligible(&hls, StreamProxyMode::MpegTsOnly));
+            assert!(!eligible(
+                &MediaDescriptor::video("https://media.example.com/a.mp4"),
+                StreamProxyMode::HlsAndMpegTs
+            ));
+            assert!(!eligible(&MediaDescriptor::video("http://127.0.0.1:8080/a.ts"), StreamProxyMode::HlsAndMpegTs));
             let mut image = MediaDescriptor::video("https://media.example.com/a.ts");
             image.kind = MediaKind::Image;
-            assert!(!eligible(&image));
+            assert!(!eligible(&image, StreamProxyMode::HlsAndMpegTs));
         }
 
         #[tokio::test]
@@ -1506,7 +1523,7 @@ mod imp {
 
         #[tokio::test]
         async fn define_variables_do_not_persist_across_playlist_reloads() {
-            let (proxy, _listener) = Proxy::bind().await.unwrap();
+            let (proxy, _listener) = Proxy::bind(StreamProxyMode::HlsAndMpegTs).await.unwrap();
             let media = MediaDescriptor::video("https://media.example.com/index.m3u8");
             let url = proxy.activate(1, &media);
             let token = url.rsplit('/').next().unwrap().to_owned();
@@ -1526,7 +1543,7 @@ mod imp {
 
         #[tokio::test]
         async fn define_variables_do_not_resolve_forward_references() {
-            let (proxy, _listener) = Proxy::bind().await.unwrap();
+            let (proxy, _listener) = Proxy::bind(StreamProxyMode::HlsAndMpegTs).await.unwrap();
             let media = MediaDescriptor::video("https://media.example.com/index.m3u8");
             let url = proxy.activate(1, &media);
             let token = url.rsplit('/').next().unwrap().to_owned();
@@ -1543,7 +1560,7 @@ mod imp {
 
         #[tokio::test]
         async fn registry_evicts_oldest_entries_instead_of_exhausting_live_playlists() {
-            let (proxy, _listener) = Proxy::bind().await.unwrap();
+            let (proxy, _listener) = Proxy::bind(StreamProxyMode::HlsAndMpegTs).await.unwrap();
             let media = MediaDescriptor::video("https://media.example.com/index.m3u8");
             let url = proxy.activate(1, &media);
             let token = url.rsplit('/').next().unwrap().to_owned();
@@ -1664,7 +1681,7 @@ mod imp {
         #[tokio::test]
         async fn refuses_names_resolving_to_loopback() {
             let upstream = start_upstream().await;
-            let (proxy, listener) = Proxy::bind().await.unwrap();
+            let (proxy, listener) = Proxy::bind(StreamProxyMode::HlsAndMpegTs).await.unwrap();
             let addr = proxy.addr();
             let (sender, stop) = watch::channel(false);
             let served = proxy.clone();
@@ -1679,7 +1696,7 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{eligible, serve_listener, Proxy};
+pub(crate) use imp::{serve_listener, Proxy};
 
 /// Mobile stub: the proxy is a desktop/WebView facility (ME-117) and
 /// mobile hosts never enable it, so loads pass through untouched and no
@@ -1695,7 +1712,7 @@ mod imp {
     pub(crate) struct Proxy;
 
     impl Proxy {
-        pub(crate) async fn bind() -> std::io::Result<(Arc<Self>, TcpListener)> {
+        pub(crate) async fn bind(_mode: crate::StreamProxyMode) -> std::io::Result<(Arc<Self>, TcpListener)> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             Ok((Arc::new(Self), listener))
         }
@@ -1709,10 +1726,10 @@ mod imp {
         }
 
         pub(crate) fn revoke(&self) {}
-    }
 
-    pub(crate) fn eligible(_media: &MediaDescriptor) -> bool {
-        false
+        pub(crate) fn eligible(&self, _media: &MediaDescriptor) -> bool {
+            false
+        }
     }
 
     pub(crate) async fn serve_listener(_listener: TcpListener, _proxy: Arc<Proxy>, mut stop: watch::Receiver<bool>) {

@@ -331,8 +331,9 @@ still reports directly to the receiver.
 ### The loopback stream proxy (ME-117)
 
 A WebView player can only seek streams it may read cross-origin, and sender media servers
-usually send no CORS headers. With `Config::stream_proxy` on (WebView hosts opt in; native
-players leave it off; on Android/iOS the module stubs out and loads pass through), the actor rewrites each load the session produces for a labelled
+usually send no CORS headers. With `Config::stream_proxy` set to `HlsAndMpegTs` (WebView hosts
+opt in; native players leave it `Disabled`; on Android/iOS the module stubs out and loads pass
+through), the actor rewrites each load the session produces for a labelled
 HLS or MPEG-TS web URL to a loopback URL, and `proxy.rs` in `castable-net` serves those
 bytes with CORS headers: byte-for-byte forwarding for media (ranges pass through, nothing
 is buffered whole or stored), and playlist rewriting for HLS, where segment, variant,
@@ -375,7 +376,9 @@ Security review (recorded with ME-117):
 Unlabelled URLs (no `.ts`, `.m2ts`, `.mts` or `.m3u8` suffix and no MPEG-TS/HLS MIME hint)
 are not proxied: core cannot label them without spending a one-shot sender URL on a probe,
 so they keep today's direct path. MIME parameters do not change those labels, and the DLNA
-MPEG-TS MIME type is the same MPEG-TS label.
+MPEG-TS MIME type is the same MPEG-TS label. `MpegTsOnly` serves the same MPEG-TS loads while
+leaving HLS direct, for a host whose native player owns HLS but whose WebView handles
+standalone TS.
 
 ## 5. Players
 
