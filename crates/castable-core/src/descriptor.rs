@@ -122,6 +122,9 @@ impl MediaDescriptor {
             (_, "m3u8") => "hls",
             (m, _) if m.contains("dash") => "dash",
             (_, "mpd") => "dash",
+            // Some senders advertise every video as MP4. Keep a transport stream
+            // recognizable before the proxy replaces its filename with a token.
+            ("video/mp4", "ts" | "m2ts" | "mts") => "mpegts",
             ("video/mp4" | "audio/mp4", _) | (_, "mp4" | "m4v" | "m4a" | "mov") => "mp4",
             ("video/webm" | "audio/webm", _) | (_, "webm") => "webm",
             ("video/x-matroska", _) | (_, "mkv") => "matroska",
@@ -197,6 +200,21 @@ mod title_tests {
         let mut m = MediaDescriptor::video("https://media.example.com/a.mp4");
         m.title = Some("  Sample Movie ".into());
         assert_eq!(m.display_title(), "Sample Movie");
+    }
+
+    #[test]
+    fn transport_stream_suffix_overrides_a_generic_mp4_video_label() {
+        for suffix in ["ts", "M2TS", "mts"] {
+            let url = format!("https://media.example.com/film.{suffix}?v=1");
+            let media = MediaDescriptor::from_url_and_mime(url, Some("video/mp4; codecs=avc1".into()));
+            assert_eq!(media.format(), Some("mpegts"));
+            assert_eq!(media.canonical_format_mime(), Some("video/mp2t"));
+        }
+        let hls = MediaDescriptor::from_url_and_mime(
+            "https://media.example.com/film.ts",
+            Some("application/vnd.apple.mpegurl".into()),
+        );
+        assert_eq!(hls.format(), Some("hls"));
     }
 
     #[test]
