@@ -2,7 +2,7 @@ use crate::{http, ssdp, Discovery, DiscoveryStatus};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
@@ -30,6 +30,12 @@ pub(crate) struct BoundHttp {
     listener: TcpListener,
     pub addr: SocketAddr,
     ipv4: Option<Ipv4Addr>,
+}
+
+impl BoundHttp {
+    fn is_healthy(&self) -> bool {
+        self.listener.local_addr().is_ok() && matches!(SockRef::from(&self.listener).take_error(), Ok(None))
+    }
 }
 
 pub(crate) fn bind_http(mut addr: SocketAddr, fallback: bool) -> io::Result<BoundHttp> {
@@ -95,7 +101,7 @@ fn exclusive_address(socket: &Socket) -> io::Result<()> {
 
 struct Listeners {
     stop: watch::Sender<bool>,
-    http: JoinHandle<BoundHttp>,
+    http: JoinHandle<Option<BoundHttp>>,
     ssdp: JoinHandle<()>,
 }
 
@@ -103,7 +109,12 @@ impl Listeners {
     async fn stop(self) -> Option<BoundHttp> {
         self.stop.send_replace(true);
         let (http, _) = tokio::join!(self.http, self.ssdp);
-        http.ok()
+        http.ok().flatten().filter(BoundHttp::is_healthy)
+    }
+
+    async fn stop_ssdp(self) {
+        self.stop.send_replace(true);
+        let _ = self.ssdp.await;
     }
 }
 
@@ -129,10 +140,57 @@ impl Network {
         let mut addr = bound.addr;
         let mut running = Some(self.listen(bound));
         loop {
-            let restart = tokio::select! {
-                biased;
-                _ = self.shutdown.changed() => None,
-                request = self.restart.recv() => request,
+            let restart = if let Some(listeners) = running.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.changed() => None,
+                    request = self.restart.recv() => request,
+                    _ = &mut listeners.http => {
+                        if let Some(listeners) = running.take() {
+                            listeners.stop_ssdp().await;
+                        }
+                        if *self.shutdown.borrow() {
+                            break;
+                        }
+                        Discovery::update(&self.discovery, DiscoveryStatus::Checking, None, Vec::new());
+                        match bind_http(addr, true) {
+                            Ok(bound) => {
+                                addr = bound.addr;
+                                Discovery::update(&self.discovery, DiscoveryStatus::Checking, Some(addr.port()), Vec::new());
+                                running = Some(self.listen(bound));
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "http: couldn't rebind listener after failure");
+                                self.refresh.borrow_and_update();
+                                Discovery::update(&self.discovery, DiscoveryStatus::HttpUnavailable, None, Vec::new());
+                            }
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.changed() => None,
+                    request = self.restart.recv() => request,
+                    Ok(()) = self.refresh.changed() => {
+                        if *self.shutdown.borrow() {
+                            break;
+                        }
+                        match bind_http(addr, true) {
+                            Ok(bound) => {
+                                addr = bound.addr;
+                                Discovery::update(&self.discovery, DiscoveryStatus::Checking, Some(addr.port()), Vec::new());
+                                running = Some(self.listen(bound));
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "http: couldn't rebind listener on refresh");
+                                Discovery::update(&self.discovery, DiscoveryStatus::HttpUnavailable, None, Vec::new());
+                            }
+                        }
+                        continue;
+                    }
+                }
             };
             let Some(Restart { port, reply }) = restart else { break };
             let mut requested = addr;
@@ -195,15 +253,35 @@ const MAX_CONNECTIONS: usize = 64;
 /// trickling connection (slowloris) gives its slot back.
 const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-async fn serve(bound: BoundHttp, ctx: Arc<http::Ctx>, mut stop: watch::Receiver<bool>) -> BoundHttp {
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::TimedOut
+    )
+}
+
+async fn serve(bound: BoundHttp, ctx: Arc<http::Ctx>, mut stop: watch::Receiver<bool>) -> Option<BoundHttp> {
     let mut connections = JoinSet::new();
+    let mut healthy = true;
     loop {
         tokio::select! {
             biased;
             _ = stop.changed() => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
             accepted = bound.listener.accept() => {
-                let Ok((stream, peer)) = accepted else { continue };
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) if is_transient_accept_error(&error) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, "http: listener failed; rebinding");
+                        healthy = false;
+                        break;
+                    }
+                };
                 if connections.len() >= MAX_CONNECTIONS {
                     tracing::debug!(peer = %peer.ip(), "http: too many open connections; closing a new one");
                     drop(stream);
@@ -224,5 +302,5 @@ async fn serve(bound: BoundHttp, ctx: Arc<http::Ctx>, mut stop: watch::Receiver<
         }
     }
     connections.shutdown().await;
-    bound
+    healthy.then_some(bound)
 }

@@ -214,89 +214,125 @@ pub async fn run(
     discovery: watch::Sender<Discovery>,
 ) {
     let mut rescan = tokio::time::interval(RESCAN_EVERY);
-    let (socket, port) = loop {
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            _ = rescan.tick() => {},
-            Ok(()) = refresh.changed() => {},
-        }
-        let status = if let Some(port) = port {
-            match bind(port) {
-                Ok(socket) => break (Arc::new(socket), port),
-                Err(error) => {
-                    if discovery.borrow().status != DiscoveryStatus::BindFailed {
-                        tracing::warn!(%error, "ssdp: can't bind UDP {port}; will retry");
-                    }
-                    DiscoveryStatus::BindFailed
-                }
-            }
-        } else {
-            DiscoveryStatus::Disabled
-        };
-        Discovery::update(&discovery, status, Some(http.port), addresses(&lan_networks(http.ipv4)));
-    };
-
     let http_port = http.port;
-    let mut joined = Networks::new();
     let mut device = devices.borrow_and_update().clone();
-    // First tick announces immediately after the socket is bound.
-    let mut ticker = tokio::time::interval(ANNOUNCE_EVERY);
-    let mut buf = [0; 2048];
-    let mut pending_replies = JoinSet::new();
-    loop {
-        let (announce_now, rejoin) = tokio::select! {
-            r = socket.recv_from(&mut buf) => {
-                let Ok((n, peer)) = r else { continue };
-                if !is_local_peer(peer.ip()) || pending_replies.len() >= MAX_PENDING_REPLIES { continue }
-                let Some(search) = parse_search(&String::from_utf8_lossy(&buf[..n])) else { continue };
-                let Some(ip) = local_ip_for(peer.ip()) else { continue };
-                if !matches!(ip, IpAddr::V4(ip) if serves(http.ipv4, ip)) { continue }
-                let replies = search_responses(&device, &search, &location(ip, http_port));
-                if replies.is_empty() { continue }
-                tracing::debug!(peer = %peer.ip(), st = %search.st, replies = replies.len(), "ssdp search");
-                let socket = socket.clone();
-                let delay = jitter(Duration::from_secs(u64::from(search.mx)).min(Duration::from_millis(500)));
-                pending_replies.spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    for reply in replies {
-                        let _ = socket.send_to(reply.as_bytes(), peer).await;
+    'socket: loop {
+        let (mut socket, port) = loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = rescan.tick() => {},
+                Ok(()) = refresh.changed() => {},
+            }
+            let status = if let Some(port) = port {
+                match bind(port) {
+                    Ok(socket) => break (Arc::new(socket), port),
+                    Err(error) => {
+                        if discovery.borrow().status != DiscoveryStatus::BindFailed {
+                            tracing::warn!(%error, "ssdp: can't bind UDP {port}; will retry");
+                        }
+                        DiscoveryStatus::BindFailed
                     }
-                });
-                continue;
-            }
-            _ = pending_replies.join_next(), if !pending_replies.is_empty() => continue,
-            _ = ticker.tick() => (true, false),
-            _ = rescan.tick() => (false, false),
-            Ok(()) = refresh.changed() => (true, true),
-            Ok(()) = devices.changed() => {
-                let renamed = devices.borrow_and_update().clone();
-                tracing::info!(name = %renamed.friendly_name, config_id = renamed.config_id, "renamed; announcing again");
-                announce(&socket, &joined, &device, Announce::ByeBye, http_port, port).await;
-                device = renamed;
-                (true, false)
-            }
-            _ = shutdown.changed() => {
-                pending_replies.shutdown().await;
-                announce(&socket, &joined, &device, Announce::ByeBye, http_port, port).await;
-                tracing::info!("ssdp down");
-                return;
-            }
-        };
-        let networks = lan_networks(http.ipv4);
-        let changed = sync_groups(&socket, &mut joined, &networks, rejoin);
-        let previous = discovery.borrow().status;
-        let status = if networks.is_empty() {
-            DiscoveryStatus::NoNetwork
-        } else if announce_now || changed || previous != DiscoveryStatus::Listening {
-            if announce(&socket, &joined, &device, Announce::Alive, http_port, port).await {
-                DiscoveryStatus::Listening
+                }
             } else {
-                DiscoveryStatus::MulticastUnavailable
-            }
-        } else {
-            previous
+                DiscoveryStatus::Disabled
+            };
+            Discovery::update(&discovery, status, Some(http.port), addresses(&lan_networks(http.ipv4)));
         };
-        Discovery::update(&discovery, status, Some(http_port), addresses(&networks));
+
+        let mut joined = Networks::new();
+        // First tick announces immediately after the socket is bound.
+        let mut ticker = tokio::time::interval(ANNOUNCE_EVERY);
+        let mut buf = [0; 2048];
+        let mut pending_replies = JoinSet::new();
+        loop {
+            let (announce_now, rejoin) = tokio::select! {
+                r = socket.recv_from(&mut buf) => {
+                    let (n, peer) = match r {
+                        Ok(pair) => pair,
+                        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                        Err(error) => {
+                            // iOS and similar mobile OSes can reclaim sockets across lock/background suspension.
+                            tracing::warn!(%error, "ssdp: socket receive error; rebinding");
+                            pending_replies.shutdown().await;
+                            tokio::select! {
+                                _ = shutdown.changed() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                            }
+                            rescan.reset_immediately();
+                            continue 'socket;
+                        }
+                    };
+                    if !is_local_peer(peer.ip()) || pending_replies.len() >= MAX_PENDING_REPLIES { continue }
+                    let Some(search) = parse_search(&String::from_utf8_lossy(&buf[..n])) else { continue };
+                    let Some(ip) = local_ip_for(peer.ip()) else { continue };
+                    if !matches!(ip, IpAddr::V4(ip) if serves(http.ipv4, ip)) { continue }
+                    let replies = search_responses(&device, &search, &location(ip, http_port));
+                    if replies.is_empty() { continue }
+                    tracing::debug!(peer = %peer.ip(), st = %search.st, replies = replies.len(), "ssdp search");
+                    let socket = socket.clone();
+                    let delay = jitter(Duration::from_secs(u64::from(search.mx)).min(Duration::from_millis(500)));
+                    pending_replies.spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        for reply in replies {
+                            let _ = socket.send_to(reply.as_bytes(), peer).await;
+                        }
+                    });
+                    continue;
+                }
+                _ = pending_replies.join_next(), if !pending_replies.is_empty() => continue,
+                _ = ticker.tick() => (true, false),
+                _ = rescan.tick() => (false, false),
+                Ok(()) = refresh.changed() => (true, true),
+                Ok(()) = devices.changed() => {
+                    let renamed = devices.borrow_and_update().clone();
+                    tracing::info!(name = %renamed.friendly_name, config_id = renamed.config_id, "renamed; announcing again");
+                    announce(&socket, &joined, &device, Announce::ByeBye, http_port, port).await;
+                    device = renamed;
+                    (true, false)
+                }
+                _ = shutdown.changed() => {
+                    pending_replies.shutdown().await;
+                    announce(&socket, &joined, &device, Announce::ByeBye, http_port, port).await;
+                    tracing::info!("ssdp down");
+                    return;
+                }
+            };
+            let networks = lan_networks(http.ipv4);
+            let changed = sync_groups(&socket, &mut joined, &networks, rejoin);
+            let previous = discovery.borrow().status;
+            let status = if networks.is_empty() {
+                DiscoveryStatus::NoNetwork
+            } else if announce_now || changed || previous != DiscoveryStatus::Listening {
+                if announce(&socket, &joined, &device, Announce::Alive, http_port, port).await {
+                    DiscoveryStatus::Listening
+                } else if rejoin {
+                    // Explicit foreground/network refresh failed on the existing socket;
+                    // rebind once in case the OS reclaimed it while suspended.
+                    match bind(port) {
+                        Ok(fresh) => {
+                            tracing::info!("ssdp: rebound socket on refresh");
+                            socket = Arc::new(fresh);
+                            joined.clear();
+                            sync_groups(&socket, &mut joined, &networks, true);
+                            if announce(&socket, &joined, &device, Announce::Alive, http_port, port).await {
+                                DiscoveryStatus::Listening
+                            } else {
+                                DiscoveryStatus::MulticastUnavailable
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "ssdp: couldn't rebind UDP {port} on refresh");
+                            DiscoveryStatus::MulticastUnavailable
+                        }
+                    }
+                } else {
+                    DiscoveryStatus::MulticastUnavailable
+                }
+            } else {
+                previous
+            };
+            Discovery::update(&discovery, status, Some(http_port), addresses(&networks));
+        }
     }
 }
 
