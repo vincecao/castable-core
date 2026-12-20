@@ -58,6 +58,20 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// between runs (people type it into senders that can add a receiver by hand).
 pub const PREFERRED_PORT: u16 = 49494;
 
+/// Which labelled media loads the loopback stream proxy serves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StreamProxyMode {
+    /// Loads keep their sender URLs.
+    #[default]
+    Disabled,
+    /// Labelled HLS and MPEG-TS loads use the loopback proxy (ME-117), for
+    /// WebView hosts whose players can only seek streams they may read cross-origin.
+    HlsAndMpegTs,
+    /// Labelled MPEG-TS loads use the loopback proxy while HLS stays direct,
+    /// for a host whose native player owns HLS but whose WebView handles standalone TS.
+    MpegTsOnly,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub name: String,
@@ -70,11 +84,9 @@ pub struct Config {
     pub http: SocketAddr,
     /// SSDP port; `None` turns discovery off (tests, or IP-only use).
     pub ssdp_port: Option<u16>,
-    /// Whether labelled HLS/MPEG-TS loads are rewritten to loopback proxy
-    /// URLs instead of the sender URL (ME-117), for WebView hosts whose
-    /// players can only seek streams they may read cross-origin. Off by
-    /// default: native players fetch sender URLs directly.
-    pub stream_proxy: bool,
+    /// Which labelled loads are rewritten to loopback proxy URLs instead of
+    /// the sender URL. Disabled by default: native players fetch sender URLs directly.
+    pub stream_proxy: StreamProxyMode,
 }
 
 impl Config {
@@ -84,7 +96,7 @@ impl Config {
             uuid: None,
             http: SocketAddr::from((Ipv4Addr::UNSPECIFIED, PREFERRED_PORT)),
             ssdp_port: Some(ssdp::PORT),
-            stream_proxy: false,
+            stream_proxy: StreamProxyMode::Disabled,
         }
     }
 }
@@ -236,8 +248,8 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let (cmd_tx, commands) = mpsc::unbounded_channel();
     let (views_tx, views) = watch::channel(Arc::from(""));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (proxy, stream_proxy_addr) = if config.stream_proxy {
-        match proxy::Proxy::bind().await {
+    let (proxy, stream_proxy_addr) = if config.stream_proxy != StreamProxyMode::Disabled {
+        match proxy::Proxy::bind(config.stream_proxy).await {
             Ok((proxy, listener)) => {
                 let addr = proxy.addr();
                 tokio::spawn(proxy::serve_listener(listener, proxy.clone(), shutdown_rx.clone()));

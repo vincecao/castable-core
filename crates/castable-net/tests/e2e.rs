@@ -484,7 +484,7 @@ async fn a_taken_port_falls_back_to_a_free_one() {
 #[tokio::test]
 async fn stream_proxy_rewrites_labelled_loads_and_revokes_on_close() {
     let mut config = local_config();
-    config.stream_proxy = true;
+    config.stream_proxy = castable_net::StreamProxyMode::HlsAndMpegTs;
     let mut rx = castable_net::start(config).await.unwrap();
     let proxy_addr = rx.stream_proxy_addr.expect("stream proxy bound");
     let addr = rx.http_addr;
@@ -531,6 +531,45 @@ async fn stream_proxy_rewrites_labelled_loads_and_revokes_on_close() {
     match next_command(&mut rx.commands).await {
         PlayerCommand::Load { media, .. } => assert_eq!(media.url, "http://media.example.com/movie.mp4"),
         other => panic!("expected Load, got {other:?}"),
+    }
+    rx.handle.shutdown().await;
+}
+
+/// MPEG-TS-only mode is for a host whose native player keeps HLS: HLS stays
+/// direct while standalone TS still gets the WebView-safe loopback URL.
+#[tokio::test]
+async fn mpegts_only_stream_proxy_leaves_hls_direct() {
+    let mut config = local_config();
+    config.stream_proxy = castable_net::StreamProxyMode::MpegTsOnly;
+    let mut rx = castable_net::start(config).await.unwrap();
+    assert!(rx.stream_proxy_addr.is_some());
+    let addr = rx.http_addr;
+
+    let set = avt(
+        addr,
+        "SetAVTransportURI",
+        "<CurrentURI>http://media.example.com/index.m3u8</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { media, .. } => assert_eq!(media.url, "http://media.example.com/index.m3u8"),
+        other => panic!("expected HLS Load, got {other:?}"),
+    }
+
+    let set = avt(
+        addr,
+        "SetAVTransportURI",
+        "<CurrentURI>http://media.example.com/live.ts</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { media, .. } => {
+            assert!(media.url.starts_with("http://127.0.0.1:"), "TS was not proxied: {}", media.url);
+            assert_eq!(media.mime.as_deref(), Some("video/mp2t"));
+        }
+        other => panic!("expected TS Load, got {other:?}"),
     }
     rx.handle.shutdown().await;
 }
