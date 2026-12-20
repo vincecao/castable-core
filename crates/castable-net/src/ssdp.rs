@@ -205,6 +205,21 @@ async fn announce(
     sent
 }
 
+const REBIND_BACKOFF: Duration = Duration::from_millis(200);
+
+fn is_transient_recv_error(error: &std::io::Error) -> bool {
+    // Winsock delivers WSAECONNRESET (ConnectionReset) on the next recv_from when a
+    // prior UDP reply hit a closed ephemeral port; that is per-peer, not socket loss.
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
 pub async fn run(
     mut devices: watch::Receiver<DeviceInfo>,
     http: HttpEndpoint,
@@ -249,14 +264,14 @@ pub async fn run(
                 r = socket.recv_from(&mut buf) => {
                     let (n, peer) = match r {
                         Ok(pair) => pair,
-                        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                        Err(error) if is_transient_recv_error(&error) => continue,
                         Err(error) => {
                             // iOS and similar mobile OSes can reclaim sockets across lock/background suspension.
                             tracing::warn!(%error, "ssdp: socket receive error; rebinding");
                             pending_replies.shutdown().await;
                             tokio::select! {
                                 _ = shutdown.changed() => return,
-                                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                                _ = tokio::time::sleep(REBIND_BACKOFF) => {}
                             }
                             rescan.reset_immediately();
                             continue 'socket;
@@ -342,6 +357,22 @@ mod tests {
 
     fn first_network() -> Option<(String, Ipv4Addr)> {
         lan_networks(Some(Ipv4Addr::UNSPECIFIED)).into_iter().next()
+    }
+
+    #[test]
+    fn transient_udp_recv_errors_do_not_trigger_ssdp_rebind() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::ConnectionAborted,
+        ] {
+            assert!(is_transient_recv_error(&std::io::Error::new(kind, "transient")), "{kind:?}");
+        }
+        for kind in [std::io::ErrorKind::BrokenPipe, std::io::ErrorKind::InvalidInput, std::io::ErrorKind::Other] {
+            assert!(!is_transient_recv_error(&std::io::Error::new(kind, "fatal")), "{kind:?}");
+        }
     }
 
     #[tokio::test]

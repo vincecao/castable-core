@@ -118,6 +118,8 @@ impl Listeners {
     }
 }
 
+const REBIND_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
 impl Network {
     fn listen(&mut self, bound: BoundHttp) -> Listeners {
         let (stop, stopped) = watch::channel(false);
@@ -136,6 +138,26 @@ impl Network {
         Listeners { stop, http, ssdp }
     }
 
+    fn apply_bind(
+        &mut self,
+        result: io::Result<BoundHttp>,
+        addr: &mut SocketAddr,
+        running: &mut Option<Listeners>,
+    ) -> io::Result<SocketAddr> {
+        match result {
+            Ok(bound) => {
+                *addr = bound.addr;
+                Discovery::update(&self.discovery, DiscoveryStatus::Checking, Some(addr.port()), Vec::new());
+                *running = Some(self.listen(bound));
+                Ok(*addr)
+            }
+            Err(error) => {
+                Discovery::update(&self.discovery, DiscoveryStatus::HttpUnavailable, None, Vec::new());
+                Err(error)
+            }
+        }
+    }
+
     pub async fn run(mut self, bound: BoundHttp) {
         let mut addr = bound.addr;
         let mut running = Some(self.listen(bound));
@@ -146,6 +168,9 @@ impl Network {
                     _ = self.shutdown.changed() => None,
                     request = self.restart.recv() => request,
                     _ = &mut listeners.http => {
+                        // Clear pre-failure refreshes before async teardown/backoff so any
+                        // refresh arriving during recovery is preserved instead of swallowed.
+                        self.refresh.borrow_and_update();
                         if let Some(listeners) = running.take() {
                             listeners.stop_ssdp().await;
                         }
@@ -153,17 +178,12 @@ impl Network {
                             break;
                         }
                         Discovery::update(&self.discovery, DiscoveryStatus::Checking, None, Vec::new());
-                        match bind_http(addr, true) {
-                            Ok(bound) => {
-                                addr = bound.addr;
-                                Discovery::update(&self.discovery, DiscoveryStatus::Checking, Some(addr.port()), Vec::new());
-                                running = Some(self.listen(bound));
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "http: couldn't rebind listener after failure");
-                                self.refresh.borrow_and_update();
-                                Discovery::update(&self.discovery, DiscoveryStatus::HttpUnavailable, None, Vec::new());
-                            }
+                        tokio::select! {
+                            _ = self.shutdown.changed() => break,
+                            _ = tokio::time::sleep(REBIND_BACKOFF) => {}
+                        }
+                        if let Err(error) = self.apply_bind(bind_http(addr, true), &mut addr, &mut running) {
+                            tracing::warn!(%error, "http: couldn't rebind listener after failure");
                         }
                         continue;
                     }
@@ -177,16 +197,8 @@ impl Network {
                         if *self.shutdown.borrow() {
                             break;
                         }
-                        match bind_http(addr, true) {
-                            Ok(bound) => {
-                                addr = bound.addr;
-                                Discovery::update(&self.discovery, DiscoveryStatus::Checking, Some(addr.port()), Vec::new());
-                                running = Some(self.listen(bound));
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "http: couldn't rebind listener on refresh");
-                                Discovery::update(&self.discovery, DiscoveryStatus::HttpUnavailable, None, Vec::new());
-                            }
+                        if let Err(error) = self.apply_bind(bind_http(addr, true), &mut addr, &mut running) {
+                            tracing::warn!(%error, "http: couldn't rebind listener on refresh");
                         }
                         continue;
                     }
@@ -209,6 +221,9 @@ impl Network {
             } else {
                 None
             };
+            // Clear stale pre-restart refreshes before stopping so a failed restart
+            // does not immediately trigger a fallback rebind on an old refresh.
+            self.refresh.borrow_and_update();
             let previous = match running.take() {
                 Some(listeners) => listeners.stop().await,
                 None => None,
@@ -225,18 +240,7 @@ impl Network {
                 Some(bound) => Ok(bound),
                 None => bind_http(requested, port.is_none()),
             };
-            match result {
-                Ok(bound) => {
-                    addr = bound.addr;
-                    Discovery::update(&self.discovery, DiscoveryStatus::Checking, Some(addr.port()), Vec::new());
-                    running = Some(self.listen(bound));
-                    let _ = reply.send(Ok(addr));
-                }
-                Err(error) => {
-                    Discovery::update(&self.discovery, DiscoveryStatus::HttpUnavailable, None, Vec::new());
-                    let _ = reply.send(Err(error));
-                }
-            }
+            let _ = reply.send(self.apply_bind(result, &mut addr, &mut running));
         }
         if let Some(listeners) = running {
             drop(listeners.stop().await);
@@ -303,4 +307,31 @@ async fn serve(bound: BoundHttp, ctx: Arc<http::Ctx>, mut stop: watch::Receiver<
     }
     connections.shutdown().await;
     healthy.then_some(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_accept_errors_do_not_trigger_listener_rebind() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::TimedOut,
+        ] {
+            assert!(is_transient_accept_error(&io::Error::new(kind, "transient")), "{kind:?}");
+        }
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::InvalidInput, io::ErrorKind::Other] {
+            assert!(!is_transient_accept_error(&io::Error::new(kind, "fatal")), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bound_http_reports_healthy_while_listening() {
+        let bound = bind_http(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), false).unwrap();
+        assert!(bound.is_healthy());
+    }
 }
