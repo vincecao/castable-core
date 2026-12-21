@@ -338,6 +338,11 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let (cmd_tx, commands) = mpsc::unbounded_channel();
     let (views_tx, views) = watch::channel(Arc::from(""));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // Bind the HTTP/DLNA listener before the proxy (ME-202): the proxy takes a
+    // free loopback port next, and the OS must not be able to give it the
+    // configured DLNA port — senders using the saved address would silently
+    // stop connecting. Keeping `bound` open reserves that port.
+    let bound = network::bind_http(config.http, true)?;
     // The proxy listener binds regardless of the rewrite mode (ME-202):
     // `stream_proxy` governs only which sender-cast loads are rewritten, while
     // receiver-generated playback must be served for every kind of player.
@@ -360,7 +365,6 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let (proxy, stream_proxy_addr): (Option<std::sync::Arc<proxy::Proxy>>, Option<SocketAddr>) = (None, None);
     let actor = actor::Actor::spawn(proxy, cmd_tx, views_tx);
 
-    let bound = network::bind_http(config.http, true)?;
     let http_addr = bound.addr;
     let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });
     let status = if config.ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };

@@ -132,6 +132,10 @@ mod imp {
         base: &'a reqwest::Url,
         definitions: &'a VariableDefinitions,
         in_multivariant: bool,
+        /// Whether a non-web URL may fall back to the base's own host (the
+        /// server that served the playlist). Unset for receiver-generated
+        /// playlists, whose synthetic loopback base is not such a server.
+        same_host: bool,
     }
 
     /// The parsed shape of the three valid `EXT-X-DEFINE` forms. Every form
@@ -500,6 +504,13 @@ mod imp {
             SocketAddr::from(([127, 0, 0, 1], self.port))
         }
 
+        /// The loopback origin every proxy URL is built from, kept in one place
+        /// so `owns` always recognises the URLs `activate` and
+        /// `activate_generated` emit (ME-202).
+        fn loopback_origin(&self) -> String {
+            format!("http://{}", self.addr())
+        }
+
         pub(crate) fn eligible(&self, media: &MediaDescriptor) -> bool {
             eligible(media, self.mode)
         }
@@ -511,10 +522,8 @@ mod imp {
         /// a stale or forged loopback path does not match and the load is
         /// treated like any other.
         pub(crate) fn owns(&self, url: &str) -> bool {
-            let origin = format!("http://127.0.0.1:{}/", self.port);
-            let Some(rest) = url.strip_prefix(&origin) else { return false };
-            let path = format!("/{rest}");
-            let Some(target) = ProxyPath::parse(&path) else { return false };
+            let Some(path) = url.strip_prefix(&self.loopback_origin()) else { return false };
+            let Some(target) = ProxyPath::parse(path) else { return false };
             self.lock().as_ref().is_some_and(|s| s.token == target.token)
         }
 
@@ -534,7 +543,7 @@ mod imp {
                 *session = Some(Session::new(uuid::Uuid::new_v4().simple().to_string(), gen, media, main_url));
             }
             let token = &session.as_ref().expect("session just registered").token;
-            format!("http://127.0.0.1:{}{}", self.port, proxy_path(token, None))
+            format!("{}{}", self.loopback_origin(), proxy_path(token, None))
         }
 
         /// Registers a receiver-generated playlist as the live session and
@@ -561,7 +570,7 @@ mod imp {
             *session =
                 Some(Session::generated(uuid::Uuid::new_v4().simple().to_string(), gen, playlist.to_owned(), sources)?);
             let token = &session.as_ref().expect("session just registered").token;
-            Ok(format!("http://127.0.0.1:{}{}", self.port, proxy_path(token, None)))
+            Ok(format!("{}{}", self.loopback_origin(), proxy_path(token, None)))
         }
 
         /// Revokes the token: replacement casts, ineligible loads and Close
@@ -624,7 +633,7 @@ mod imp {
             }
             let expanded = expand_defines(uri, rewrite.definitions, position)?;
             let url = rewrite.base.join(&expanded).ok()?;
-            if !fetchable(&url, rewrite.base) {
+            if !fetchable(&url, rewrite.base, rewrite.same_host) {
                 return None;
             }
             if let Some(index) = session.entry_indices.get(url.as_str()).copied() {
@@ -683,7 +692,11 @@ mod imp {
                 });
             }
 
-            let rewrite = PlaylistRewrite { token, base, definitions: &definitions, in_multivariant };
+            // A receiver-generated playlist is served locally; its synthetic
+            // loopback base is not a trusted server, so its relative references
+            // must not ride the same-host fallback (they stay as written).
+            let same_host = !matches!(snap.target, SnapshotTarget::GeneratedMain { .. });
+            let rewrite = PlaylistRewrite { token, base, definitions: &definitions, in_multivariant, same_host };
             let mut out = String::with_capacity(text.len());
             for (position, raw) in text.split_inclusive('\n').enumerate() {
                 let (line, ending) = playlist_line(raw);
@@ -762,7 +775,7 @@ mod imp {
                 else {
                     return Ok(response);
                 };
-                let Some(next) = url.join(location).ok().filter(|u| fetchable(u, &anchor)) else {
+                let Some(next) = url.join(location).ok().filter(|u| fetchable(u, &anchor, true)) else {
                     return Err(StatusCode::BAD_GATEWAY);
                 };
                 if response.status().as_u16() == 303 && method != reqwest::Method::HEAD {
@@ -775,11 +788,17 @@ mod imp {
     }
 
     /// Whether the proxy may fetch `url` on behalf of a playlist that sits at
-    /// `base`: a web URL by the cast rule, or the base's own host (the server
-    /// that served the playlist is the one a cast URL already trusts).
-    fn fetchable(url: &reqwest::Url, base: &reqwest::Url) -> bool {
+    /// `base`: a web URL by the cast rule, or — when `same_host` is set (the
+    /// server that served the playlist is the one a cast URL already trusts) —
+    /// the base's own host. A receiver-generated playlist (ME-202) is served
+    /// locally, so its synthetic loopback base is no such server: `same_host`
+    /// is unset there and its relative references are left as written.
+    fn fetchable(url: &reqwest::Url, base: &reqwest::Url, same_host: bool) -> bool {
         if web_url(url.as_str()).is_some() {
             return true;
+        }
+        if !same_host {
+            return false;
         }
         match (url.host_str(), base.host_str()) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
@@ -1844,8 +1863,13 @@ mod imp {
             {
                 let mut session = proxy.lock();
                 let s = session.as_mut().unwrap();
-                let rewrite =
-                    PlaylistRewrite { token: &token, base: &base, definitions: &definitions, in_multivariant: false };
+                let rewrite = PlaylistRewrite {
+                    token: &token,
+                    base: &base,
+                    definitions: &definitions,
+                    in_multivariant: false,
+                    same_host: true,
+                };
                 for i in 0..=MAX_ENTRIES {
                     let path = proxy.register(s, &format!("seg{i}.ts"), usize::MAX, &rewrite).unwrap();
                     if i == 0 {
