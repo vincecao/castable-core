@@ -162,6 +162,19 @@ impl From<&UpnpError> for ErrorCode {
     }
 }
 
+impl From<&crate::PlaybackError> for ErrorCode {
+    fn from(error: &crate::PlaybackError) -> Self {
+        use crate::PlaybackError;
+        match error {
+            PlaybackError::InvalidArgs => Self::InvalidArgs,
+            PlaybackError::TransitionNotAvailable | PlaybackError::NotOwner => Self::NotNow,
+            PlaybackError::SeekUnavailable => Self::SeekNotSupported,
+            PlaybackError::SeekOutOfRange => Self::SeekOutOfRange,
+            PlaybackError::ReceiverUnavailable => Self::ActionFailed,
+        }
+    }
+}
+
 /// An error, with its source's own words if it gave any.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CastError {

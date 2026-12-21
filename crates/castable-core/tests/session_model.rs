@@ -86,7 +86,7 @@ impl World {
         Self { session: Session::new(), player: FakePlayer::default(), asked: false, casts: 0 }
     }
 
-    fn send(&mut self, input: Input) -> Result<(), UpnpError> {
+    fn send(&mut self, input: Input) -> Result<(), PlaybackError> {
         if let Input::Player(ev) = &input {
             self.player.emit(ev);
         }
@@ -253,7 +253,7 @@ fn bug_path_never_stuck_loading() {
         }),
     ]);
     assert_eq!(w.session.transport_state(), TransportState::Stopped);
-    assert_eq!(w.session.transport_status(), "ERROR_OCCURRED");
+    assert!(w.session.playback_status().error.is_some());
 }
 
 #[test]
@@ -272,12 +272,15 @@ fn play_after_a_failed_load_retries() {
 }
 
 #[test]
-fn errors_match_upnp() {
+fn unavailable_transport_and_out_of_range_seek_are_refused() {
     let mut w = World::new();
-    assert_eq!(w.send(sender(SenderCommand::Play)), Err(UpnpError::TransitionNotAvailable));
+    assert_eq!(w.send(sender(SenderCommand::Play)), Err(PlaybackError::TransitionNotAvailable));
     w.send(cast("https://media.example.com/1.mp4")).unwrap();
     w.send(loaded(1)).unwrap();
-    assert_eq!(w.send(sender(SenderCommand::Seek { to: Duration::from_secs(600) })), Err(UpnpError::IllegalSeekTarget));
+    assert_eq!(
+        w.send(sender(SenderCommand::Seek { to: Duration::from_secs(600) })),
+        Err(PlaybackError::SeekOutOfRange)
+    );
 }
 
 #[test]
@@ -301,10 +304,7 @@ fn a_seek_while_loading_a_live_stream_is_refused() {
     live.delivery = Delivery::Live;
     let mut w = World::new();
     w.send(Input::Sender(SenderCommand::SetUri(live))).unwrap();
-    assert_eq!(
-        w.send(sender(SenderCommand::Seek { to: Duration::from_secs(5) })),
-        Err(UpnpError::SeekModeNotSupported)
-    );
+    assert_eq!(w.send(sender(SenderCommand::Seek { to: Duration::from_secs(5) })), Err(PlaybackError::SeekUnavailable));
 }
 
 // ---- The three bugs found by the end-to-end model (models/system) ----
@@ -423,7 +423,7 @@ fn speed_and_tracks_are_set_on_loaded_media() {
     let out = w.session.handle(press(1, ScreenAction::SetRate { rate: 1.5 })).unwrap();
     assert_eq!(out.commands, vec![PlayerCommand::SetRate { rate: 1.5 }]);
     assert_eq!(w.session.cast().unwrap().rate, 1.5);
-    assert_eq!(w.session.handle(press(1, ScreenAction::SetRate { rate: 9.0 })), Err(UpnpError::InvalidArgs));
+    assert_eq!(w.session.handle(press(1, ScreenAction::SetRate { rate: 9.0 })), Err(PlaybackError::InvalidArgs));
 
     let track = |id: &str, selected| MediaTrack {
         id: id.into(),

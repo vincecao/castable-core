@@ -11,6 +11,7 @@ mod error;
 mod errors;
 pub mod keys;
 mod media_info;
+mod playback;
 mod renderer;
 pub mod routing;
 pub mod service;
@@ -26,7 +27,8 @@ pub use error::UpnpError;
 pub use errors::{CastError, ErrorCategory, ErrorCode};
 pub use keys::PlayerKey;
 pub use media_info::{AudioInfo, MediaInfo, VideoInfo};
-pub use renderer::{web_url, Action, ReceiverView, Renderer, Reply};
+pub use playback::{web_url, PlaybackError, PlaybackStatus, SenderId, TransportControl};
+pub use renderer::{Action, ReceiverView, Renderer, Reply};
 pub use service::Service;
 pub use session::{
     AfterLoad, BufferedRange, Cast, Gen, Input, Outcome, Phase, PhaseView, Playback, PlayerCommand, PlayerEvent,

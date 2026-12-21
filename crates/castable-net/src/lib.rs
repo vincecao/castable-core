@@ -36,8 +36,8 @@ mod ssdp;
 pub use castable_core::device::{NameError, MAX_NAME_CHARS};
 pub use castable_core::{
     AudioInfo, BufferedRange, CastError, DeviceInfo, ErrorCategory, ErrorCode, Gen, MediaDescriptor, MediaInfo,
-    MediaTrack, PlayerCommand, PlayerEvent, PlayerKey, ScreenAction, ScreenCommand, SenderCommand, TrackKind,
-    VideoInfo,
+    MediaTrack, PlaybackError, PlaybackStatus, PlayerCommand, PlayerEvent, PlayerKey, ScreenAction, ScreenCommand,
+    SenderCommand, TrackKind, TransportControl, TransportState, VideoInfo,
 };
 pub use player::{run, Control, Player};
 pub use ssdp::lan_ipv4_subnets;
@@ -164,7 +164,44 @@ pub struct Handle {
     restart: mpsc::Sender<network::Restart>,
 }
 
+/// A connection from an identified sender adapter. Dropping it releases
+/// its control of the current cast while playback continues.
+pub struct Sender {
+    actor: mpsc::UnboundedSender<actor::Msg>,
+    id: castable_core::SenderId,
+}
+
+impl Sender {
+    /// Applies a transport command and queues its player effects before replying.
+    pub async fn command(&self, command: SenderCommand) -> Result<(), PlaybackError> {
+        let (reply, result) = oneshot::channel();
+        self.actor
+            .send(actor::Msg::SenderCommand { id: self.id.clone(), command, reply })
+            .map_err(|_| PlaybackError::ReceiverUnavailable)?;
+        result.await.map_err(|_| PlaybackError::ReceiverUnavailable)?
+    }
+
+    /// Reads the shared player state. Sender discovery and wire encoding
+    /// belong to each adapter.
+    pub async fn status(&self) -> Result<PlaybackStatus, PlaybackError> {
+        let (reply, result) = oneshot::channel();
+        self.actor.send(actor::Msg::PlaybackStatus { reply }).map_err(|_| PlaybackError::ReceiverUnavailable)?;
+        result.await.map_err(|_| PlaybackError::ReceiverUnavailable)
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        let _ = self.actor.send(actor::Msg::SenderDisconnected { id: self.id.clone() });
+    }
+}
+
 impl Handle {
+    /// Gives a protocol adapter a fresh sender identity for one connection.
+    pub fn sender(&self) -> Sender {
+        Sender { actor: self.actor.clone(), id: castable_core::SenderId::default() }
+    }
+
     pub fn player_event(&self, event: PlayerEvent) {
         let _ = self.actor.send(actor::Msg::Player(event));
     }

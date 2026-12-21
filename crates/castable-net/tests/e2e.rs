@@ -137,6 +137,110 @@ async fn a_phone_casts_plays_and_gets_events() {
 }
 
 #[tokio::test]
+async fn dlna_and_an_identified_sender_share_commands_and_status() {
+    use castable_net::{MediaDescriptor, PlaybackError, SenderCommand, TransportControl, TransportState};
+
+    let mut dlna = castable_net::start(local_config()).await.unwrap();
+    let mut typed = castable_net::start(local_config()).await.unwrap();
+    let dlna_status = dlna.handle.sender();
+    let sender = typed.handle.sender();
+    let url = "https://media.example.com/episode.mp4";
+    let duration = Duration::from_secs(90);
+    let target = Duration::from_secs(25);
+
+    let mut media = MediaDescriptor::from_url_and_mime(url, Some("video/mp4".into()));
+    media.headers.insert("Authorization".into(), "example".into());
+    assert_eq!(avt(dlna.http_addr, "SetAVTransportURI", &format!("<CurrentURI>{url}</CurrentURI>")).await.status, 200);
+    sender.command(SenderCommand::SetUri(media)).await.unwrap();
+    assert_eq!(next_command(&mut dlna.commands).await, next_command(&mut typed.commands).await);
+    assert_eq!(dlna_status.status().await.unwrap(), sender.status().await.unwrap());
+
+    for receiver in [&dlna, &typed] {
+        receiver.handle.player_event(PlayerEvent::Loaded { gen: Gen(1), duration: Some(duration) });
+    }
+
+    for (action, args, command, effect, state) in [
+        ("Play", "", SenderCommand::Play, PlayerCommand::Play, TransportState::Playing),
+        ("Pause", "", SenderCommand::Pause, PlayerCommand::Pause, TransportState::PausedPlayback),
+        (
+            "Seek",
+            "<Unit>REL_TIME</Unit><Target>0:00:25</Target>",
+            SenderCommand::Seek { to: target },
+            PlayerCommand::Seek { to: target },
+            TransportState::PausedPlayback,
+        ),
+        ("Stop", "", SenderCommand::Stop, PlayerCommand::Stop, TransportState::Stopped),
+    ] {
+        assert_eq!(avt(dlna.http_addr, action, args).await.status, 200);
+        sender.command(command).await.unwrap();
+        assert_eq!(next_command(&mut dlna.commands).await, effect);
+        assert_eq!(next_command(&mut typed.commands).await, effect);
+        let status = sender.status().await.unwrap();
+        assert_eq!(status, dlna_status.status().await.unwrap());
+        assert_eq!(status.state, state);
+        assert_eq!(status.duration, Some(duration));
+        let soap_status = avt(typed.http_addr, "GetTransportInfo", "").await;
+        assert!(soap_status.body.contains(state.as_str()), "{}", soap_status.body);
+    }
+
+    for receiver in [&dlna, &typed] {
+        receiver.handle.player_event(PlayerEvent::Seekability { gen: Gen(1), seekable: false });
+    }
+    let fault = avt(dlna.http_addr, "Seek", "<Unit>REL_TIME</Unit><Target>0:00:25</Target>").await;
+    assert_eq!(fault.status, 500);
+    assert!(fault.body.contains("<errorCode>710</errorCode>"));
+    assert_eq!(sender.command(SenderCommand::Seek { to: target }).await, Err(PlaybackError::SeekUnavailable));
+    let status = sender.status().await.unwrap();
+    assert_eq!(status, dlna_status.status().await.unwrap());
+    assert!(!status.controls.contains(&TransportControl::Seek));
+
+    dlna.handle.shutdown().await;
+    typed.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn sender_takeover_and_disconnect_preserve_the_current_cast() {
+    use castable_net::{MediaDescriptor, PlaybackError, ScreenAction, ScreenCommand, SenderCommand};
+
+    let mut rx = castable_net::start(local_config()).await.unwrap();
+    let first = rx.handle.sender();
+    let second = rx.handle.sender();
+    let url = "https://media.example.com/episode.mp4";
+
+    first.command(SenderCommand::SetUri(MediaDescriptor::video(url))).await.unwrap();
+    assert!(matches!(next_command(&mut rx.commands).await, PlayerCommand::Load { gen: Gen(1), .. }));
+    let invalid = second.command(SenderCommand::SetUri(MediaDescriptor::video("file:///example.mp4"))).await;
+    assert_eq!(invalid, Err(PlaybackError::InvalidArgs));
+    first.command(SenderCommand::Play).await.unwrap();
+
+    second.command(SenderCommand::SetUri(MediaDescriptor::video(url))).await.unwrap();
+    assert!(matches!(next_command(&mut rx.commands).await, PlayerCommand::Load { gen: Gen(2), .. }));
+    assert_eq!(first.command(SenderCommand::Stop).await, Err(PlaybackError::NotOwner));
+    drop(first);
+    let fault = avt(rx.http_addr, "Play", "").await;
+    assert_eq!(fault.status, 500);
+    assert!(fault.body.contains("<errorCode>701</errorCode>"));
+
+    second.command(SenderCommand::Play).await.unwrap();
+    rx.handle.player_event(PlayerEvent::Loaded { gen: Gen(1), duration: None });
+    rx.handle.player_event(PlayerEvent::Loaded { gen: Gen(2), duration: Some(Duration::from_secs(90)) });
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Play);
+    assert_eq!(second.status().await.unwrap().duration, Some(Duration::from_secs(90)));
+    drop(second);
+
+    let reconnected = rx.handle.sender();
+    assert_eq!(reconnected.command(SenderCommand::Stop).await, Err(PlaybackError::NotOwner));
+    assert!(rx.commands.try_recv().is_err());
+    rx.handle.screen_command(ScreenCommand { gen: Gen(2), command: ScreenAction::Pause });
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Pause);
+    let set = avt(rx.http_addr, "SetAVTransportURI", &format!("<CurrentURI>{url}</CurrentURI>")).await;
+    assert_eq!(set.status, 200);
+    assert!(matches!(next_command(&mut rx.commands).await, PlayerCommand::Load { gen: Gen(3), .. }));
+    assert_eq!(avt(rx.http_addr, "Play", "").await.status, 200);
+    rx.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_series_cast_shows_the_episode_title_and_only_web_artwork() {
     let mut rx = castable_net::start(local_config()).await.unwrap();
     // The SOAP envelope escapes the DIDL, which in turn escapes the title.

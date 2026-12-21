@@ -38,3 +38,16 @@ impl UpnpError {
         }
     }
 }
+
+impl From<crate::PlaybackError> for UpnpError {
+    fn from(error: crate::PlaybackError) -> Self {
+        use crate::PlaybackError;
+        match error {
+            PlaybackError::InvalidArgs => Self::InvalidArgs,
+            PlaybackError::TransitionNotAvailable | PlaybackError::NotOwner => Self::TransitionNotAvailable,
+            PlaybackError::SeekUnavailable => Self::SeekModeNotSupported,
+            PlaybackError::SeekOutOfRange => Self::IllegalSeekTarget,
+            PlaybackError::ReceiverUnavailable => Self::ActionFailed,
+        }
+    }
+}

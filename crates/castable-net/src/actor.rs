@@ -3,8 +3,8 @@
 
 use crate::gena::{Delivery, SubscribeRequest, Subscriptions};
 use castable_core::{
-    Action, ErrorCode, PlayerCommand, PlayerEvent, PlayerKey, Renderer, Reply, ScreenAction, ScreenCommand, Service,
-    TransportState, UpnpError,
+    Action, ErrorCode, PlaybackError, PlaybackStatus, PlayerCommand, PlayerEvent, PlayerKey, Renderer, Reply,
+    ScreenAction, ScreenCommand, SenderCommand, SenderId, Service, TransportState, UpnpError,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,6 +22,17 @@ pub enum Msg {
     Act {
         action: Action,
         reply: oneshot::Sender<Result<Out, UpnpError>>,
+    },
+    SenderCommand {
+        id: SenderId,
+        command: SenderCommand,
+        reply: oneshot::Sender<Result<(), PlaybackError>>,
+    },
+    PlaybackStatus {
+        reply: oneshot::Sender<PlaybackStatus>,
+    },
+    SenderDisconnected {
+        id: SenderId,
     },
     Player(PlayerEvent),
     RetryRoute {
@@ -124,6 +135,22 @@ impl Actor {
                 }
                 let _ = reply.send(result);
             }
+            Msg::SenderCommand { id, command, reply } => {
+                let kind = command.kind();
+                tracing::info!(command = kind, "sender control");
+                let result = self.renderer.sender_command(id, command).map(|outcome| {
+                    self.apply(Renderer::transport_reply(outcome));
+                });
+                if let Err(error) = &result {
+                    let code = ErrorCode::from(error);
+                    tracing::info!(command = kind, code = %code.id(), error = code.name(), detail = %error, "sender control refused");
+                }
+                let _ = reply.send(result);
+            }
+            Msg::PlaybackStatus { reply } => {
+                let _ = reply.send(self.renderer.session().playback_status());
+            }
+            Msg::SenderDisconnected { id } => self.renderer.sender_disconnected(&id),
             Msg::Player(event) => {
                 let (kind, gen) = (event.kind(), event.gen().0);
                 if let PlayerEvent::Progress { position, duration, .. } = &event {
@@ -198,7 +225,10 @@ impl Actor {
                 Ok(reply) => {
                     self.apply(reply);
                 }
-                Err(e) => tracing::info!(upnp = e.code(), "replay refused"),
+                Err(error) => {
+                    let code = ErrorCode::from(&error);
+                    tracing::info!(code = %code.id(), error = code.name(), detail = %error, "replay refused");
+                }
             },
             Msg::Screen(press) => {
                 let (command, gen) = (press.command.kind(), press.gen.0);
@@ -207,9 +237,9 @@ impl Actor {
                     Ok(reply) => {
                         self.apply(reply);
                     }
-                    Err(e) => {
-                        let code = ErrorCode::from(&e);
-                        tracing::info!(command, code = %code.id(), error = code.name(), category = code.category().name(), summary = code.summary(), upnp = e.code(), "screen press refused")
+                    Err(error) => {
+                        let code = ErrorCode::from(&error);
+                        tracing::info!(command, code = %code.id(), error = code.name(), category = code.category().name(), summary = code.summary(), "screen press refused");
                     }
                 }
             }
