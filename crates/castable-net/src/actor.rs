@@ -3,8 +3,8 @@
 
 use crate::gena::{Delivery, SubscribeRequest, Subscriptions};
 use castable_core::{
-    Action, ErrorCode, PlaybackError, PlaybackStatus, PlayerCommand, PlayerEvent, PlayerKey, Renderer, Reply,
-    ScreenAction, ScreenCommand, SenderCommand, SenderId, Service, TransportState, UpnpError,
+    Action, ErrorCode, MediaDescriptor, PlaybackError, PlaybackStatus, PlayerCommand, PlayerEvent, PlayerKey, Renderer,
+    Reply, ScreenAction, ScreenCommand, SenderCommand, SenderId, Service, TransportState, UpnpError,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,8 +44,16 @@ pub enum Msg {
     /// sender or DLNA route reaches this, by construction.
     ActivateGenerated {
         playlist: String,
+        playlists: Vec<crate::proxy::GeneratedPlaylist>,
         sources: Vec<crate::proxy::GeneratedSource>,
         reply: oneshot::Sender<Result<String, crate::proxy::GeneratedRejection>>,
+    },
+    /// The withheld page-link load's enhancement finished (ME-203): load the
+    /// generated playlist, or the original load untouched on any failure.
+    Enhanced {
+        id: u64,
+        gen: castable_core::Gen,
+        result: Result<crate::enhance::Enhanced, crate::enhance::EnhanceError>,
     },
     Screen(ScreenCommand),
     /// A remembered cast, played again from the screen.
@@ -82,6 +90,16 @@ pub struct Actor {
     /// desktop; see `start`). The actor registers each load's sender URL
     /// with it and rewrites the load; see `apply`.
     proxy: Option<Arc<crate::proxy::Proxy>>,
+    /// Enhanced playback through a user-installed extractor (ME-203), when
+    /// the host configured one. `None` makes every page link load as sent.
+    enhance: Option<Arc<crate::enhance::EnhanceConfig>>,
+    /// The load withheld while enhancement runs, if any. Only one load is
+    /// ever pending: a newer load, Stop or Close cancels it by replacing or
+    /// clearing this slot, and the serial makes the cancelled task's late
+    /// answer unrecognisable.
+    pending: Option<PendingLoad>,
+    /// Counts enhancement attempts so a cancelled task's answer is dropped.
+    enhance_serial: u64,
     commands: mpsc::UnboundedSender<PlayerCommand>,
     notifier: mpsc::UnboundedSender<Outbound>,
     /// The current view as JSON, for an app that draws the receiver's screen.
@@ -96,9 +114,21 @@ pub struct Actor {
     sleep_timer: Option<u64>,
 }
 
+/// A load the actor is holding back while enhancement runs (ME-203). The
+/// original descriptor is kept so a failure forwards the load exactly as the
+/// session produced it; the task handle lets a replacement or reset end the
+/// work instead of only ignoring its answer.
+struct PendingLoad {
+    id: u64,
+    gen: castable_core::Gen,
+    media: MediaDescriptor,
+    task: tokio::task::JoinHandle<()>,
+}
+
 impl Actor {
     pub fn spawn(
         proxy: Option<Arc<crate::proxy::Proxy>>,
+        enhance: Option<Arc<crate::enhance::EnhanceConfig>>,
         commands: mpsc::UnboundedSender<PlayerCommand>,
         views: watch::Sender<Arc<str>>,
     ) -> mpsc::UnboundedSender<Msg> {
@@ -113,6 +143,9 @@ impl Actor {
             notifier,
             views,
             proxy,
+            enhance,
+            pending: None,
+            enhance_serial: 0,
             me: tx.downgrade(),
             timers: 0,
             sleep_timer: None,
@@ -202,15 +235,61 @@ impl Actor {
                 self.apply(reply);
                 let _ = accepted.send(queued);
             }
-            Msg::ActivateGenerated { playlist, sources, reply } => {
+            Msg::ActivateGenerated { playlist, playlists, sources, reply } => {
                 // No cast generation: generated playback is not a sender
                 // cast, and activation always replaces the live session.
                 // Sources and playlist are never logged.
                 let result = match &self.proxy {
-                    Some(proxy) => proxy.activate_generated(0, &playlist, &sources),
+                    Some(proxy) => proxy.activate_generated_playlists(0, &playlist, &playlists, &sources),
                     None => Err(crate::proxy::GeneratedRejection::Unavailable),
                 };
                 let _ = reply.send(result);
+            }
+            Msg::Enhanced { id, gen, result } => {
+                // A cancelled load's answer has no pending slot any more
+                // (Stop, Close and replacements clear/abort it): drop it
+                // without touching the player.
+                if !self.pending.as_ref().is_some_and(|pending| pending.id == id && pending.gen == gen) {
+                    return;
+                }
+                let Some(pending) = self.pending.take() else { return };
+                // Registration happens only now, inside the actor turn that
+                // proved this answer current. A stale enhancement can still
+                // waste an extraction or head fetch, but it can never replace
+                // the proxy session a replacement cast owns.
+                let media = match result {
+                    Ok(enhanced) => {
+                        let registered =
+                            self.proxy.as_ref().ok_or(crate::proxy::GeneratedRejection::Unavailable).and_then(
+                                |proxy| {
+                                    proxy.activate_generated_playlists(
+                                        gen.0,
+                                        &enhanced.playlist,
+                                        &enhanced.playlists,
+                                        &enhanced.sources,
+                                    )
+                                },
+                            );
+                        match registered {
+                            Ok(url) => {
+                                tracing::info!(gen = gen.0, "load enhanced");
+                                enhanced_media(pending.media, url, enhanced.title)
+                            }
+                            Err(error) => {
+                                tracing::info!(gen = gen.0, reason = %error, "enhancement fell back to the original load");
+                                pending.media
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::info!(gen = gen.0, reason = %error, "enhancement fell back to the original load");
+                        pending.media
+                    }
+                };
+                // Resolved already: never re-enter the enhancement gate, which
+                // would withhold the fallback load forever.
+                self.dispatch(PlayerCommand::Load { gen, media }, false);
+                self.log_transport();
             }
             Msg::Screen(ScreenCommand { command: ScreenAction::SetSleepTimer { minutes }, .. }) => {
                 tracing::info!(command = "sleep_timer", minutes, "screen press");
@@ -302,49 +381,135 @@ impl Actor {
     /// the SOAP output arguments.
     fn apply(&mut self, reply: Reply) -> Out {
         for c in reply.commands {
-            let mut c = c;
-            // The proxy is fed only here, from commands the session
-            // itself produced: a load is registered and rewritten to its
-            // loopback URL, and Close (or a load the proxy does not
-            // serve) revokes the token. Stop keeps the session, so media
-            // already loaded stays playable. One exception (ME-202): a
-            // load already carrying this proxy's own live URL is
-            // receiver-generated playback whose registration happened
-            // before the load existed; it passes through untouched, or
-            // the revoke for an ineligible URL would kill the very
-            // session the load needs.
-            match &mut c {
-                PlayerCommand::Load { gen, media } => {
-                    if let Some(proxy) = &self.proxy {
-                        if proxy.owns(&media.url) {
-                            // Already registered; nothing to rewrite.
-                        } else if proxy.eligible(media) {
-                            rewrite_media_for_proxy(media, proxy.activate(gen.0, media));
-                        } else {
-                            proxy.revoke();
-                        }
-                    }
+            self.dispatch(c, true);
+        }
+        self.log_transport();
+        for service in reply.notify {
+            self.notify(service, None);
+        }
+        reply.out
+    }
+
+    /// Sends one command to the player, applying the proxy and enhancement
+    /// rules. `enhance` is false for a load the enhancement pipeline already
+    /// resolved (its generated URL, or the original fallback), so that a
+    /// fallback is never withheld again.
+    fn dispatch(&mut self, mut c: PlayerCommand, enhance: bool) {
+        match &mut c {
+            PlayerCommand::Load { gen, media } => {
+                // A page link may be enhanced before the player sees it
+                // (ME-203). This is the actor's load gate: the session has
+                // already entered Loading for `gen`, and the player gets
+                // Stop now and a Load once extraction resolves.
+                if enhance
+                    && self.enhance.is_some()
+                    && self.proxy.is_some()
+                    && crate::enhance::is_page_link(media)
+                    && !self.proxy.as_ref().is_some_and(|proxy| proxy.owns(&media.url))
+                {
+                    self.begin_enhance(*gen, media.clone());
+                    return;
                 }
-                PlayerCommand::Close => {
-                    if let Some(proxy) = &self.proxy {
+                // The proxy is fed only here, from commands the session
+                // itself produced: a load is registered and rewritten to its
+                // loopback URL, and Close (or a load the proxy does not
+                // serve) revokes the token. Stop keeps the session, so media
+                // already loaded stays playable. One exception (ME-202): a
+                // load already carrying this proxy's own live URL is
+                // receiver-generated playback whose registration happened
+                // before the load existed; it passes through untouched, or
+                // the revoke for an ineligible URL would kill the very
+                // session the load needs.
+                if let Some(proxy) = &self.proxy {
+                    if proxy.owns(&media.url) {
+                        // Already registered; nothing to rewrite.
+                    } else if proxy.eligible(media) {
+                        rewrite_media_for_proxy(media, proxy.activate(gen.0, media));
+                    } else {
                         proxy.revoke();
                     }
                 }
-                _ => {}
+                // A replacement load ends any enhancement still in flight.
+                self.cancel_pending();
             }
-            log_command(&c);
-            let _ = self.commands.send(c);
+            PlayerCommand::Stop => {
+                self.cancel_pending();
+            }
+            PlayerCommand::Close => {
+                self.cancel_pending();
+                if let Some(proxy) = &self.proxy {
+                    proxy.revoke();
+                }
+            }
+            _ => {}
         }
+        log_command(&c);
+        let _ = self.commands.send(c);
+    }
+
+    /// Holds a page-link load while the extractor and indexing pipeline runs.
+    /// The previous media is stopped first: a replaced cast must not keep
+    /// playing while extraction works. The task answers with `Msg::Enhanced`;
+    /// a replacement or reset aborts it, making a late answer impossible to
+    /// match. Registration itself is the answer handler's job, so an aborted
+    /// or stale pipeline never mutates the proxy.
+    fn begin_enhance(&mut self, gen: castable_core::Gen, media: MediaDescriptor) {
+        let (Some(proxy), Some(config)) = (self.proxy.clone(), self.enhance.clone()) else { return };
+        // Withholding the replacement must not keep the replaced cast's token
+        // alive while extraction runs. The pipeline only borrows the client;
+        // its own registration happens after the answer is accepted.
+        proxy.revoke();
+        self.cancel_pending();
+        self.enhance_serial += 1;
+        let id = self.enhance_serial;
+        log_command(&PlayerCommand::Stop);
+        let _ = self.commands.send(PlayerCommand::Stop);
+        let me = self.me.clone();
+        let page_url = media.url.clone();
+        let task = tokio::spawn(async move {
+            let started = Instant::now();
+            // URLs are never logged: only the generation, elapsed time and
+            // whether the pipeline produced playback. The inner JoinSet turns a
+            // panic into a fallback answer instead of a load stranded forever;
+            // aborting this task drops the set, which aborts the work too.
+            let mut work = tokio::task::JoinSet::new();
+            work.spawn(async move { crate::enhance::run(&config, &proxy, &page_url).await });
+            let result = match work.join_next().await {
+                Some(Ok(result)) => result,
+                Some(Err(error)) => {
+                    tracing::warn!(gen = gen.0, panic = error.is_panic(), "enhancement task failed");
+                    Err(crate::enhance::EnhanceError::ExtractorFailed)
+                }
+                None => Err(crate::enhance::EnhanceError::ExtractorFailed),
+            };
+            tracing::info!(
+                gen = gen.0,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                ok = result.is_ok(),
+                "enhancement finished"
+            );
+            if let Some(me) = me.upgrade() {
+                let _ = me.send(Msg::Enhanced { id, gen, result });
+            }
+        });
+        self.pending = Some(PendingLoad { id, gen, media, task });
+    }
+
+    /// Drops the withheld load, if any, and ends its extraction/indexing task.
+    /// The serial/id match then makes any answer already in flight inert.
+    fn cancel_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.task.abort();
+        }
+    }
+
+    fn log_transport(&mut self) {
         let state = self.renderer.session().transport_state();
         if state != self.logged_state {
             let gen = self.renderer.session().cast().map(|c| c.gen.0);
             tracing::info!(from = self.logged_state.as_str(), to = state.as_str(), gen, "transport");
             self.logged_state = state;
         }
-        for service in reply.notify {
-            self.notify(service, None);
-        }
-        reply.out
     }
 
     /// Sends the view to watchers if it changed (a phone polling its state
@@ -427,6 +592,22 @@ fn log_info(gen: u64, i: &castable_core::MediaInfo) {
     );
 }
 
+/// Turns the sender's page-link descriptor into the generated playlist load
+/// (ME-203): the loopback URL, the HLS MIME the player needs now that the URL
+/// has no suffix, and the extractor's title when the cast arrived without one.
+/// Everything else the sender said (artwork, subtitles, duration) is kept.
+/// The replacement load: sender metadata, artwork, subtitles, timing and
+/// headers survive; only the URL/MIME become the generated playlist. The
+/// extractor's title fills an empty title rather than replacing the sender's.
+fn enhanced_media(mut media: MediaDescriptor, url: String, title: Option<String>) -> MediaDescriptor {
+    media.url = url;
+    media.mime = Some("application/vnd.apple.mpegurl".into());
+    if media.title.as_deref().map(str::trim).is_none_or(str::is_empty) {
+        media.title = title;
+    }
+    media
+}
+
 /// Rewrites a proxied load without losing the metadata the direct URL
 /// implied. The fallback display title is materialized before the opaque
 /// bearer-token path replaces the sender URL, and the container MIME survives
@@ -447,6 +628,12 @@ fn rewrite_media_for_proxy(media: &mut castable_core::MediaDescriptor, proxy_url
 /// per-cast bearer token in its path, so only its origin is logged.
 fn shown_url(url: &str) -> String {
     crate::proxy::redacted_proxy_url(url).unwrap_or_else(|| url.to_owned())
+}
+
+impl Drop for Actor {
+    fn drop(&mut self) {
+        self.cancel_pending();
+    }
 }
 
 fn log_command(c: &PlayerCommand) {
@@ -651,9 +838,10 @@ mod tests {
     async fn a_generated_load_passes_through_without_revoking_itself() {
         let (proxy, _listener) = crate::proxy::Proxy::bind(crate::StreamProxyMode::Disabled).await.unwrap();
         let url = proxy
-            .activate_generated(
+            .activate_generated_playlists(
                 0,
                 "#EXTM3U\n#EXT-X-VERSION:7\nhttps://media.example.com/media.mp4\n#EXT-X-ENDLIST\n",
+                &[],
                 &[crate::proxy::GeneratedSource { url: "https://media.example.com/media.mp4".into(), headers: vec![] }],
             )
             .unwrap();
@@ -666,6 +854,9 @@ mod tests {
             logged_state: TransportState::NoMediaPresent,
             subs: Subscriptions::default(),
             proxy: Some(proxy.clone()),
+            enhance: None,
+            pending: None,
+            enhance_serial: 0,
             commands,
             notifier,
             views,
@@ -698,6 +889,162 @@ mod tests {
         actor.apply(load("https://media.example.com/movie.mp4"));
         assert!(matches!(commands_rx.try_recv(), Ok(PlayerCommand::Load { .. })));
         assert!(!proxy.owns(&url), "replacement load revoked the generated token");
+    }
+
+    #[tokio::test]
+    async fn a_stale_enhancement_answer_cannot_replace_a_live_proxy_session() {
+        let (proxy, _listener) = crate::proxy::Proxy::bind(crate::StreamProxyMode::HlsAndMpegTs).await.unwrap();
+        let (commands, mut commands_rx) = mpsc::unbounded_channel();
+        let (notifier, _notify_rx) = mpsc::unbounded_channel();
+        let (views, _views_rx) = watch::channel(Arc::from(""));
+        let (me, _me_rx) = mpsc::unbounded_channel::<Msg>();
+        let mut actor = Actor {
+            renderer: Renderer::new(),
+            logged_state: TransportState::NoMediaPresent,
+            subs: Subscriptions::default(),
+            proxy: Some(proxy.clone()),
+            enhance: None,
+            pending: None,
+            enhance_serial: 0,
+            commands,
+            notifier,
+            views,
+            me: me.downgrade(),
+            timers: 0,
+            sleep_timer: None,
+        };
+        let page = castable_core::MediaDescriptor::video("https://media.example.com/watch/episode");
+        actor.pending =
+            Some(PendingLoad { id: 1, gen: castable_core::Gen(1), media: page, task: tokio::spawn(async {}) });
+
+        // A labelled replacement owns the proxy before the stale answer arrives.
+        actor.dispatch(
+            PlayerCommand::Load {
+                gen: castable_core::Gen(2),
+                media: castable_core::MediaDescriptor::video("https://media.example.com/index.m3u8"),
+            },
+            true,
+        );
+        let replacement = match commands_rx.try_recv().unwrap() {
+            PlayerCommand::Load { media, .. } => media,
+            other => panic!("expected replacement Load, got {other:?}"),
+        };
+        assert!(proxy.owns(&replacement.url), "replacement did not register with the proxy");
+
+        let enhanced = crate::enhance::Enhanced {
+            title: Some("Stale".into()),
+            playlist: "#EXTM3U\n#EXT-X-VERSION:7\nhttps://media.example.com/media.mp4\n#EXT-X-ENDLIST\n".into(),
+            playlists: Vec::new(),
+            sources: vec![crate::proxy::GeneratedSource {
+                url: "https://media.example.com/media.mp4".into(),
+                headers: Vec::new(),
+            }],
+        };
+        actor.handle(Msg::Enhanced { id: 1, gen: castable_core::Gen(1), result: Ok(enhanced) });
+        assert!(proxy.owns(&replacement.url), "stale enhancement replaced the live proxy session");
+        assert!(commands_rx.try_recv().is_err(), "stale enhancement reached the player");
+    }
+
+    #[tokio::test]
+    async fn beginning_enhancement_revokes_the_replaced_proxy_session() {
+        struct NeverAnswers;
+        impl crate::enhance::Extractor for NeverAnswers {
+            fn extract<'a>(&'a self, _url: &'a str) -> crate::enhance::ExtractFuture<'a> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let (proxy, _listener) = crate::proxy::Proxy::bind(crate::StreamProxyMode::Disabled).await.unwrap();
+        let live = proxy
+            .activate_generated_playlists(
+                0,
+                "#EXTM3U\n#EXT-X-VERSION:7\nhttps://media.example.com/media.mp4\n#EXT-X-ENDLIST\n",
+                &[],
+                &[crate::proxy::GeneratedSource { url: "https://media.example.com/media.mp4".into(), headers: vec![] }],
+            )
+            .unwrap();
+        let enhance = Arc::new(crate::enhance::EnhanceConfig::new(
+            Arc::new(NeverAnswers),
+            crate::enhance::PlayerCapabilities::default(),
+        ));
+        let (commands, mut commands_rx) = mpsc::unbounded_channel();
+        let (notifier, _notify_rx) = mpsc::unbounded_channel();
+        let (views, _views_rx) = watch::channel(Arc::from(""));
+        let (me, _me_rx) = mpsc::unbounded_channel::<Msg>();
+        let mut actor = Actor {
+            renderer: Renderer::new(),
+            logged_state: TransportState::NoMediaPresent,
+            subs: Subscriptions::default(),
+            proxy: Some(proxy.clone()),
+            enhance: Some(enhance),
+            pending: None,
+            enhance_serial: 0,
+            commands,
+            notifier,
+            views,
+            me: me.downgrade(),
+            timers: 0,
+            sleep_timer: None,
+        };
+
+        actor.begin_enhance(
+            castable_core::Gen(2),
+            castable_core::MediaDescriptor::video("https://media.example.com/watch/new"),
+        );
+        assert_eq!(commands_rx.try_recv(), Ok(PlayerCommand::Stop));
+        assert!(!proxy.owns(&live), "the replaced session stayed fetchable while extraction ran");
+        actor.cancel_pending();
+    }
+
+    #[tokio::test]
+    async fn a_page_link_without_a_proxy_loads_untouched_even_when_enhance_is_configured() {
+        struct NeverAnswers;
+        impl crate::enhance::Extractor for NeverAnswers {
+            fn extract<'a>(&'a self, _url: &'a str) -> crate::enhance::ExtractFuture<'a> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let enhance = Arc::new(crate::enhance::EnhanceConfig::new(
+            Arc::new(NeverAnswers),
+            crate::enhance::PlayerCapabilities::default(),
+        ));
+        let (commands, mut commands_rx) = mpsc::unbounded_channel();
+        let (notifier, _notify_rx) = mpsc::unbounded_channel();
+        let (views, _views_rx) = watch::channel(Arc::from(""));
+        let (me, _me_rx) = mpsc::unbounded_channel::<Msg>();
+        let mut actor = Actor {
+            renderer: Renderer::new(),
+            logged_state: TransportState::NoMediaPresent,
+            subs: Subscriptions::default(),
+            proxy: None,
+            enhance: Some(enhance),
+            pending: None,
+            enhance_serial: 0,
+            commands,
+            notifier,
+            views,
+            me: me.downgrade(),
+            timers: 0,
+            sleep_timer: None,
+        };
+        let page = "https://media.example.com/watch/episode";
+        let reply = Reply {
+            out: Vec::new(),
+            commands: vec![PlayerCommand::Load {
+                gen: castable_core::Gen(1),
+                media: castable_core::MediaDescriptor::video(page),
+            }],
+            notify: Vec::new(),
+        };
+        actor.apply(reply);
+        // No proxy means no generated playback to serve: the original load
+        // goes through immediately, without the old-media Stop of the gate.
+        match commands_rx.try_recv().unwrap() {
+            PlayerCommand::Load { media, .. } => assert_eq!(media.url, page),
+            other => panic!("expected the original Load, got {other:?}"),
+        }
+        assert!(commands_rx.try_recv().is_err());
     }
 
     #[test]

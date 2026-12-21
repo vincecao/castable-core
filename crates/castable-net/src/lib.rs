@@ -27,6 +27,7 @@
 
 mod actor;
 pub mod byterange;
+pub mod enhance;
 #[cfg(feature = "fcast")]
 pub mod fcast;
 mod gena;
@@ -43,8 +44,9 @@ pub use castable_core::{
     MediaTrack, PlaybackError, PlaybackStatus, PlayerCommand, PlayerEvent, PlayerKey, ScreenAction, ScreenCommand,
     SenderCommand, TrackKind, TransportControl, TransportState, VideoInfo,
 };
+pub use enhance::{EnhanceConfig, EnhanceError, ExtractedFormat, Extraction, Extractor, PlayerCapabilities, Selection};
 pub use player::{run, Control, Player};
-pub use proxy::{GeneratedRejection, GeneratedSource};
+pub use proxy::{GeneratedPlaylist, GeneratedRejection, GeneratedSource};
 pub use ssdp::lan_ipv4_subnets;
 
 /// This machine's address on the network senders use (the route to the
@@ -95,6 +97,15 @@ pub struct Config {
     /// proxy listener always binds, because receiver-generated playback
     /// (`Handle::activate_generated`) must be served for every player kind.
     pub stream_proxy: StreamProxyMode,
+    /// Enhanced-quality playback through a user-installed extractor (ME-203).
+    /// `None` (the default) makes the feature invisible: a page link plays
+    /// exactly as the sender sent it. With `Some`, a cast whose URL is a page
+    /// link (no direct media format) is first shown to the extractor; the
+    /// best format the player can decode is turned into a byte-range HLS
+    /// playlist served through the loopback proxy, and any failure falls back
+    /// to the original load untouched. Ignored on mobile builds, which have
+    /// neither the extractor process seam nor the proxy.
+    pub enhance: Option<EnhanceConfig>,
 }
 
 impl Config {
@@ -105,6 +116,7 @@ impl Config {
             http: SocketAddr::from((Ipv4Addr::UNSPECIFIED, PREFERRED_PORT)),
             ssdp_port: Some(ssdp::PORT),
             stream_proxy: StreamProxyMode::Disabled,
+            enhance: None,
         }
     }
 }
@@ -261,9 +273,29 @@ impl Handle {
         playlist: &str,
         sources: &[GeneratedSource],
     ) -> Result<String, GeneratedRejection> {
+        self.activate_generated_playlists(playlist, &[], sources).await
+    }
+
+    /// The same registration with generated sub-playlists (ME-203): a split
+    /// video+audio enhancement's main document is a multivariant playlist
+    /// naming media playlists the receiver generated too. Each entry is then
+    /// served locally at its URL; nothing is ever fetched from it. The same
+    /// host rule, bounds and replacement rules as [`Self::activate_generated`]
+    /// apply.
+    pub async fn activate_generated_playlists(
+        &self,
+        playlist: &str,
+        playlists: &[GeneratedPlaylist],
+        sources: &[GeneratedSource],
+    ) -> Result<String, GeneratedRejection> {
         let (reply, result) = oneshot::channel();
         self.actor
-            .send(actor::Msg::ActivateGenerated { playlist: playlist.to_owned(), sources: sources.to_vec(), reply })
+            .send(actor::Msg::ActivateGenerated {
+                playlist: playlist.to_owned(),
+                playlists: playlists.to_vec(),
+                sources: sources.to_vec(),
+                reply,
+            })
             .map_err(|_| GeneratedRejection::Unavailable)?;
         result.await.map_err(|_| GeneratedRejection::Unavailable)?
     }
@@ -363,7 +395,13 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     };
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (proxy, stream_proxy_addr): (Option<std::sync::Arc<proxy::Proxy>>, Option<SocketAddr>) = (None, None);
-    let actor = actor::Actor::spawn(proxy, cmd_tx, views_tx);
+    // Enhancement needs both an extractor and the proxy it registers with;
+    // mobile has neither, so the config is ignored there.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let enhance = if proxy.is_some() { config.enhance.clone().map(Arc::new) } else { None };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let enhance: Option<Arc<EnhanceConfig>> = None;
+    let actor = actor::Actor::spawn(proxy, enhance, cmd_tx, views_tx);
 
     let http_addr = bound.addr;
     let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });
