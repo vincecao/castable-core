@@ -26,6 +26,7 @@
 //! ```
 
 mod actor;
+pub mod byterange;
 #[cfg(feature = "fcast")]
 pub mod fcast;
 mod gena;
