@@ -14,9 +14,9 @@
 //!   to [`Phase::Unloaded`], which reports Stopped.
 
 use crate::descriptor::MediaDescriptor;
-use crate::error::UpnpError;
 use crate::errors::CastError;
 use crate::media_info::MediaInfo;
+use crate::playback::{admit_media, PlaybackError, PlaybackStatus, SenderId, SenderOwner, TransportControl};
 use crate::tracks::{self, MediaTrack, TrackKind};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -195,7 +195,7 @@ pub enum PhaseView<'a> {
     },
 }
 
-/// UPnP AVTransport `TransportState`.
+/// The receiver transport state. Its wire labels are shared by DLNA and the receiver view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportState {
     NoMediaPresent,
@@ -217,8 +217,7 @@ impl TransportState {
     }
 }
 
-/// Commands from a sender: parsed from SOAP, or pressed on the receiver's
-/// own screen (a TV remote, the keyboard; see [`ScreenCommand`]).
+/// Transport commands from a sender or the receiver’s own screen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SenderCommand {
@@ -513,12 +512,13 @@ pub struct Outcome {
 pub struct Session {
     phase: Phase,
     last_gen: u64,
+    owner: Option<SenderOwner>,
     route_retry_cancelled: bool,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self { phase: Phase::Idle, last_gen: 0, route_retry_cancelled: false }
+        Self { phase: Phase::Idle, last_gen: 0, owner: None, route_retry_cancelled: false }
     }
 }
 
@@ -584,11 +584,72 @@ impl Session {
         }
     }
 
-    /// UPnP `TransportStatus`: `ERROR_OCCURRED` after a failed load.
-    pub fn transport_status(&self) -> &'static str {
+    pub fn playback_status(&self) -> PlaybackStatus {
+        let cast = self.cast();
+        PlaybackStatus {
+            state: self.transport_state(),
+            media: cast.map(|cast| cast.media.clone()),
+            position: cast.map_or(Duration::ZERO, |cast| cast.position),
+            duration: cast.and_then(|cast| cast.duration),
+            rate: cast.map_or(1.0, |cast| cast.rate),
+            controls: self.available_controls().collect(),
+            error: self.playback_error().cloned(),
+        }
+    }
+
+    pub(crate) fn playback_error(&self) -> Option<&CastError> {
         match &self.phase {
-            Phase::Unloaded { why: Unloaded::LoadFailed(_), .. } => "ERROR_OCCURRED",
-            _ => "OK",
+            Phase::Unloaded { why: Unloaded::LoadFailed(error), .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn available_controls(&self) -> impl Iterator<Item = TransportControl> {
+        use TransportControl as C;
+        let controls: &[C] = match &self.phase {
+            Phase::Idle => &[],
+            Phase::Loading { .. } => &[C::Play, C::Pause, C::Stop, C::Seek],
+            Phase::Loaded { playback: Playback::Playing, .. } => &[C::Pause, C::Stop, C::Seek],
+            Phase::Loaded { .. } => &[C::Play, C::Stop, C::Seek],
+            Phase::Unloaded { .. } => &[C::Play, C::Stop],
+        };
+        let can_seek = self.cast().is_some_and(Cast::can_seek);
+        controls.iter().copied().filter(move |control| can_seek || *control != C::Seek)
+    }
+
+    pub(crate) fn sender_command(
+        &mut self,
+        sender: SenderOwner,
+        mut command: SenderCommand,
+    ) -> Result<Outcome, PlaybackError> {
+        if let SenderCommand::SetUri(media) = &mut command {
+            admit_media(media)?;
+            let outcome = self.handle(Input::Sender(command))?;
+            self.owner = Some(sender);
+            Ok(outcome)
+        } else {
+            if self.owned_by_other_than(&sender) {
+                return Err(PlaybackError::NotOwner);
+            }
+            self.handle(Input::Sender(command))
+        }
+    }
+
+    /// Whether another sender owns the current cast. An ownerless cast — the
+    /// owner disconnected, or nobody loaded one yet — accepts every sender.
+    pub(crate) fn owned_by_other_than(&self, sender: &SenderOwner) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner != sender)
+    }
+
+    /// Releases the sender's ownership if it still owns the cast. Returns
+    /// whether ownership was released: DLNA projections widen then, which
+    /// is an event subscribers should hear about.
+    pub(crate) fn sender_disconnected(&mut self, id: &SenderId) -> bool {
+        if matches!(&self.owner, Some(SenderOwner::Identified(owner)) if owner == id) {
+            self.owner = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -620,9 +681,15 @@ impl Session {
         Outcome { commands, changed }
     }
 
-    pub fn handle(&mut self, input: Input) -> Result<Outcome, UpnpError> {
+    /// Applies trusted reducer input. This is the pure transition the exhaustive
+    /// model drives: `Input::Sender` commands given here bypass media admission
+    /// and ownership, because the input carries no sender identity. Callers that
+    /// are not the model harness must uphold both themselves — network adapters
+    /// use the receiver sender API, which enforces them, instead of this entry.
+    pub fn handle(&mut self, input: Input) -> Result<Outcome, PlaybackError> {
         let before = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         let current_gen = self.cast().map(|cast| cast.gen);
+        let replaces_cast = matches!(input, Input::Sender(SenderCommand::SetUri(_)));
         let stop = match &input {
             Input::Sender(SenderCommand::Stop) => true,
             Input::Screen(ScreenCommand { gen, command: ScreenAction::Stop }) => current_gen == Some(*gen),
@@ -643,6 +710,9 @@ impl Session {
         // A refusal hands the phase back unchanged, so there is nothing to restore.
         self.phase = phase;
         let commands = result?;
+        if replaces_cast || self.cast().is_none() {
+            self.owner = None;
+        }
         if self.cast().map(|cast| cast.gen) != current_gen {
             self.route_retry_cancelled = false;
         } else if stop {
@@ -681,11 +751,11 @@ impl Phase {
         (Phase::Loading { cast, then, restore_tracks: Vec::new() }, vec![PlayerCommand::Load { gen, media }])
     }
 
-    fn on_sender(self, cmd: SenderCommand, last_gen: &mut u64) -> (Phase, Result<Vec<PlayerCommand>, UpnpError>) {
+    fn on_sender(self, cmd: SenderCommand, last_gen: &mut u64) -> (Phase, Result<Vec<PlayerCommand>, PlaybackError>) {
         use PlayerCommand as P;
         use SenderCommand as S;
         let ok = |(phase, commands): (Phase, Vec<PlayerCommand>)| (phase, Ok(commands));
-        let refuse = |phase: Phase| (phase, Err(UpnpError::TransitionNotAvailable));
+        let refuse = |phase: Phase| (phase, Err(PlaybackError::TransitionNotAvailable));
         match (self, cmd) {
             // A new cast always replaces the old one, whatever the state.
             (_, S::SetUri(media)) => ok(Phase::load(media, AfterLoad::Hold, last_gen)),
@@ -735,8 +805,10 @@ impl Phase {
             (phase @ Phase::Loaded { playback: Playback::Paused, .. }, S::Pause) => ok((phase, vec![])),
             (phase @ (Phase::Loaded { .. } | Phase::Unloaded { .. }), S::Pause) => refuse(phase),
 
-            // Stop: cancels a load; rewinds loaded media.
-            (Phase::Loading { cast, .. }, S::Stop) => {
+            // Stop: cancels a load; rewinds loaded media. A cancelled load keeps no
+            // position: a later Play reloads from the start, and so says the status.
+            (Phase::Loading { mut cast, .. }, S::Stop) => {
+                cast.position = Duration::ZERO;
                 ok((Phase::Unloaded { cast, why: Unloaded::StoppedWhileLoading }, vec![P::Stop]))
             }
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
@@ -753,12 +825,12 @@ impl Phase {
             (phase @ (Phase::Loading { .. } | Phase::Loaded { .. }), S::Seek { .. })
                 if phase.cast().is_some_and(|c| !c.can_seek()) =>
             {
-                (phase, Err(UpnpError::SeekModeNotSupported))
+                (phase, Err(PlaybackError::SeekUnavailable))
             }
             (phase @ Phase::Loaded { .. }, S::Seek { to })
                 if phase.cast().and_then(|c| c.duration).is_some_and(|d| to > d) =>
             {
-                (phase, Err(UpnpError::IllegalSeekTarget))
+                (phase, Err(PlaybackError::SeekOutOfRange))
             }
             (Phase::Loaded { mut cast, playback }, S::Seek { to }) => {
                 cast.position = to;
@@ -775,7 +847,7 @@ impl Phase {
     /// A screen press. Transport presses act as a phone's would; the rest
     /// are the screen's own. Volume and the sleep timer aren't the cast's:
     /// the renderer and the receiver handle them before they get here.
-    fn on_screen(self, action: ScreenAction, last_gen: &mut u64) -> (Phase, Result<Vec<PlayerCommand>, UpnpError>) {
+    fn on_screen(self, action: ScreenAction, last_gen: &mut u64) -> (Phase, Result<Vec<PlayerCommand>, PlaybackError>) {
         use ScreenAction as A;
         if let Some(cmd) = action.as_sender() {
             return self.on_sender(cmd, last_gen);
@@ -813,12 +885,12 @@ impl Phase {
                 cast.rate = rate;
                 (Phase::Loaded { cast, playback }, Ok(vec![PlayerCommand::SetRate { rate }]))
             }
-            (phase, A::SetRate { .. }) => (phase, Err(UpnpError::InvalidArgs)),
+            (phase, A::SetRate { .. }) => (phase, Err(PlaybackError::InvalidArgs)),
             (Phase::Loaded { mut cast, playback }, A::SelectTrack { kind, id }) => {
                 tracks::select(&mut cast.tracks, kind, id.as_deref());
                 (Phase::Loaded { cast, playback }, Ok(vec![PlayerCommand::SelectTrack { kind, id }]))
             }
-            (phase, A::SelectTrack { .. }) => (phase, Err(UpnpError::TransitionNotAvailable)),
+            (phase, A::SelectTrack { .. }) => (phase, Err(PlaybackError::TransitionNotAvailable)),
             // Not the cast's (see above): nothing for the session to do.
             (phase, A::SetVolume { .. } | A::SetMuted { .. } | A::SetSleepTimer { .. }) => (phase, Ok(vec![])),
         }
@@ -857,11 +929,15 @@ impl Phase {
                 };
                 (Phase::Loaded { cast, playback }, commands)
             }
-            (Phase::Loading { cast, .. }, PlayerEvent::LoadFailed { error, .. }) => {
+            // A failed load resumes nowhere: a later Play reloads from the start,
+            // so the kept position is rewound rather than reported as playback progress.
+            (Phase::Loading { mut cast, .. }, PlayerEvent::LoadFailed { error, .. }) => {
+                cast.position = Duration::ZERO;
                 (Phase::Unloaded { cast, why: Unloaded::LoadFailed(error) }, vec![])
             }
             // Media that fails mid-playback: make sure the player is stopped too.
-            (Phase::Loaded { cast, .. }, PlayerEvent::LoadFailed { error, .. }) => {
+            (Phase::Loaded { mut cast, .. }, PlayerEvent::LoadFailed { error, .. }) => {
+                cast.position = Duration::ZERO;
                 (Phase::Unloaded { cast, why: Unloaded::LoadFailed(error) }, vec![PlayerCommand::Stop])
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::Progress { position, duration, .. }) => {

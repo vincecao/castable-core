@@ -6,10 +6,9 @@
 use crate::descriptor::MediaDescriptor;
 use crate::didl::descriptor_from;
 use crate::error::UpnpError;
+use crate::playback::{web_url, PlaybackError, SenderId, SenderOwner};
 use crate::service::{sink_protocol_info, Service};
-use crate::session::{
-    Input, Phase, Playback, PlayerCommand, PlayerEvent, ScreenAction, ScreenCommand, SenderCommand, Session, View,
-};
+use crate::session::{Input, PlayerCommand, PlayerEvent, ScreenAction, ScreenCommand, SenderCommand, Session, View};
 use crate::soap::RawCall;
 use crate::time::{format_hms, parse_hms};
 use crate::xml::escape;
@@ -201,17 +200,13 @@ impl Renderer {
     /// Runs one control action.
     pub fn act(&mut self, action: Action) -> Result<Reply, UpnpError> {
         use Action as A;
-        let sender = |r: &mut Self, c: SenderCommand| r.drive(Input::Sender(c));
+        let sender = |r: &mut Self, command| {
+            r.session.sender_command(SenderOwner::Anonymous, command).map(Self::transport_reply)
+        };
         Ok(match action {
             A::SetUri { uri, metadata } => {
-                // Only web media: a URL is handed to a player (and `open`), so a
-                // `file://`, an app scheme, a leading `-` (an option) or this
-                // computer itself (`localhost`) is refused.
-                let Some(url) = web_url(&uri) else {
-                    return Err(UpnpError::InvalidArgs);
-                };
-                let mut media = descriptor_from(url, Some(&metadata));
-                sanitize_artwork(&mut media);
+                let url = web_url(&uri).ok_or(UpnpError::InvalidArgs)?;
+                let media = descriptor_from(url, Some(&metadata));
                 let reply = sender(self, SenderCommand::SetUri(media))?;
                 self.metadata = Some((url.to_owned(), metadata));
                 reply
@@ -230,27 +225,35 @@ impl Renderer {
         })
     }
 
-    /// Plays a cast the screen remembered: a sender's SetURI and Play in one. The same URL rules apply, and
-    /// request headers are dropped.
-    pub fn replay(&mut self, mut media: MediaDescriptor) -> Result<Reply, UpnpError> {
-        let Some(url) = web_url(&media.url).map(str::to_owned) else {
-            return Err(UpnpError::InvalidArgs);
-        };
-        media.url = url;
-        media.headers.clear();
-        media.subtitles.retain(|subtitle| web_url(&subtitle.url).is_some());
-        sanitize_artwork(&mut media);
-        let mut reply = self.drive(Input::Sender(SenderCommand::SetUri(media)))?;
+    /// Applies a command from an identified sender through the shared session.
+    pub fn sender_command(&mut self, id: SenderId, command: SenderCommand) -> Result<Reply, PlaybackError> {
+        let is_load = matches!(command, SenderCommand::SetUri(_));
+        let outcome = self.session.sender_command(SenderOwner::Identified(id), command)?;
+        if is_load {
+            self.metadata = None;
+        }
+        Ok(Self::transport_reply(outcome))
+    }
+
+    pub fn sender_disconnected(&mut self, id: &SenderId) -> Reply {
+        let released = self.session.sender_disconnected(id);
+        Reply { notify: if released { vec![Service::AvTransport] } else { vec![] }, ..Reply::default() }
+    }
+
+    /// Plays a cast the screen remembered. It remains controllable over
+    /// anonymous DLNA, matching existing replay behavior.
+    pub fn replay(&mut self, media: MediaDescriptor) -> Result<Reply, PlaybackError> {
+        let load = self.session.sender_command(SenderOwner::Anonymous, SenderCommand::SetUri(media))?;
         self.metadata = None;
-        let play = self.drive(Input::Sender(SenderCommand::Play))?;
+        let play = self.session.sender_command(SenderOwner::Anonymous, SenderCommand::Play)?;
+        let mut reply = Self::transport_reply(load);
         reply.commands.extend(play.commands);
         Ok(reply)
     }
 
-    /// Feeds a player event (load finished, progress, ended...).
     /// A press on the receiver's own screen. Dropped (no change, no error)
     /// if the cast it was made on has been replaced.
-    pub fn on_screen(&mut self, press: ScreenCommand) -> Result<Reply, UpnpError> {
+    pub fn on_screen(&mut self, press: ScreenCommand) -> Result<Reply, PlaybackError> {
         // The volume is the receiver's, not the cast's: it applies whatever is shown.
         match press.command {
             ScreenAction::SetVolume { volume } => {
@@ -272,7 +275,7 @@ impl Renderer {
         Self::transport_reply(self.session.retry_route(permit))
     }
 
-    fn drive(&mut self, input: Input) -> Result<Reply, UpnpError> {
+    fn drive(&mut self, input: Input) -> Result<Reply, PlaybackError> {
         self.session.handle(input).map(Self::transport_reply)
     }
 
@@ -320,7 +323,7 @@ impl Renderer {
         match action {
             A::GetTransportInfo => o(&[
                 ("CurrentTransportState", s.transport_state().as_str()),
-                ("CurrentTransportStatus", s.transport_status()),
+                ("CurrentTransportStatus", self.transport_status()),
                 ("CurrentSpeed", &speed),
             ]),
             A::GetPositionInfo => o(&[
@@ -366,17 +369,33 @@ impl Renderer {
         }
     }
 
-    /// The transport actions that would succeed now, derived from the phase.
+    fn transport_status(&self) -> &'static str {
+        if self.session.playback_error().is_some() {
+            "ERROR_OCCURRED"
+        } else {
+            "OK"
+        }
+    }
+
+    /// The transport actions a DLNA controller may invoke now: the shared
+    /// capabilities, or none while an identified sender owns the cast — UPnP
+    /// defines these as the actions invocable in the current state, and a
+    /// non-owner's actions fault with a 701.
     fn available_actions(&self) -> String {
-        let actions: &[&str] = match self.session.phase() {
-            Phase::Idle => &[],
-            Phase::Loading { .. } => &["Play", "Pause", "Stop", "Seek"],
-            Phase::Loaded { playback: Playback::Playing, .. } => &["Pause", "Stop", "Seek"],
-            Phase::Loaded { .. } => &["Play", "Stop", "Seek"],
-            Phase::Unloaded { .. } => &["Play", "Stop"],
-        };
-        let can_seek = self.session.cast().is_none_or(|cast| cast.can_seek());
-        actions.iter().filter(|action| can_seek || **action != "Seek").copied().collect::<Vec<_>>().join(",")
+        use crate::TransportControl;
+        if self.session.owned_by_other_than(&SenderOwner::Anonymous) {
+            return String::new();
+        }
+        self.session
+            .available_controls()
+            .map(|control| match control {
+                TransportControl::Play => "Play",
+                TransportControl::Pause => "Pause",
+                TransportControl::Stop => "Stop",
+                TransportControl::Seek => "Seek",
+            })
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     /// The LastChange event body for `service`, ready to put in a GENA NOTIFY.
@@ -387,7 +406,7 @@ impl Renderer {
                 let Track { uri, duration, .. } = self.track();
                 vec![
                     ("TransportState", s.transport_state().as_str().into()),
-                    ("TransportStatus", s.transport_status().into()),
+                    ("TransportStatus", self.transport_status().into()),
                     ("CurrentTransportActions", self.available_actions()),
                     ("AVTransportURI", uri.clone()),
                     ("CurrentTrackURI", uri),
@@ -413,7 +432,6 @@ impl Renderer {
     }
 }
 
-/// An `http://` or `https://` URL with a host: what a cast may point at.
 /// A speed as UPnP writes it: a whole number or a fraction ("1/2", "3/2").
 pub fn upnp_speed(rate: f64) -> String {
     for den in [1u32, 2, 4, 8] {
@@ -424,95 +442,6 @@ pub fn upnp_speed(rate: f64) -> String {
         }
     }
     rate.to_string()
-}
-
-fn sanitize_artwork(media: &mut MediaDescriptor) {
-    if media.artwork_url.as_deref().is_some_and(|url| web_url(url).is_none()) {
-        media.artwork_url = None;
-    }
-}
-
-/// The URL to cast, trimmed, if it's web media a phone may send: `http` or
-/// `https` (any case) with a host that isn't this computer. Loopback in any
-/// spelling a resolver takes (`localhost`, `127.1`, `2130706433`, `[::1]`,
-/// `0.0.0.0`) is refused, so a phone can't point the player at services
-/// listening only locally. (A public name that resolves to loopback isn't
-/// caught: that needs a lookup.)
-///
-/// Players read a URL two ways: browsers and WebViews by the WHATWG URL
-/// standard (which drops tabs and newlines, reads `\` as `/`, decodes `%XX`
-/// and maps full-width characters in the host), FFmpeg-based players by
-/// splitting at the last `@` before the first `/`. The host is checked both
-/// ways, and control characters (tabs and newlines among them) and `\` are refused outright, so
-/// no spelling is loopback to one player and remote to this check.
-pub fn web_url(uri: &str) -> Option<&str> {
-    let url = uri.trim();
-    if url.chars().any(|c| c.is_control() || c == '\\') {
-        return None;
-    }
-    let parsed = url::Url::parse(url).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || whatwg_host_is_this_computer(&parsed)? {
-        return None;
-    }
-    let rest = ["https://", "http://"].iter().find_map(|scheme| {
-        let n = scheme.len();
-        (url.is_char_boundary(n.min(url.len())) && url.len() >= n && url[..n].eq_ignore_ascii_case(scheme))
-            .then(|| &url[n..])
-    })?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host_port.split(':').next().unwrap_or_default(),
-    };
-    (!host.is_empty() && !is_this_computer(host)).then_some(url)
-}
-
-/// The host as a browser reads it: `None` when there is none.
-fn whatwg_host_is_this_computer(url: &url::Url) -> Option<bool> {
-    use url::Host;
-    Some(match url.host()? {
-        Host::Domain(d) => is_this_computer(d),
-        Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
-        Host::Ipv6(ip) => {
-            let ip = std::net::IpAddr::V6(ip).to_canonical();
-            ip.is_loopback() || ip.is_unspecified()
-        }
-    })
-}
-
-fn is_this_computer(host: &str) -> bool {
-    use std::net::IpAddr;
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".localhost") {
-        return true;
-    }
-    let ip = host.parse::<IpAddr>().ok().or_else(|| legacy_ipv4(&host).map(IpAddr::V4));
-    ip.map(|ip| ip.to_canonical()).is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
-}
-
-/// IPv4 as `inet_aton` reads it, which resolvers (and so players) accept:
-/// one to four parts, each decimal, `0x` hex or `0` octal (`127.1`, `0x7f.1`,
-/// `2130706433`).
-fn legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
-    let parts: Vec<u64> = host
-        .split('.')
-        .map(|p| {
-            if let Some(hex) = p.strip_prefix("0x") {
-                u64::from_str_radix(hex, 16).ok()
-            } else if p.len() > 1 && p.starts_with('0') {
-                u64::from_str_radix(&p[1..], 8).ok()
-            } else {
-                p.parse().ok()
-            }
-        })
-        .collect::<Option<_>>()?;
-    let (last, head) = parts.split_last()?;
-    if parts.len() > 4 || head.iter().any(|&p| p > 255) || *last >= 1u64 << (8 * (5 - parts.len())) {
-        return None;
-    }
-    let addr = head.iter().enumerate().fold(*last, |acc, (i, &p)| acc | (p << (8 * (3 - i))));
-    Some(std::net::Ipv4Addr::from(addr as u32))
 }
 
 #[cfg(test)]

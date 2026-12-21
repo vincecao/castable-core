@@ -43,13 +43,15 @@ roadmap; they plug in at the same seams (§4).
 flowchart TB
   subgraph core["crates/castable-core — LOGIC (pure, no I/O)"]
     session[session.rs<br/>Phase state machine]
-    renderer[renderer.rs<br/>UPnP actions → commands]
+    renderer[renderer.rs<br/>DLNA adapter + receiver view]
+    playback[playback.rs<br/>Sender status, errors and media admission]
     proto[descriptor · didl · soap · xml · time · service · device]
   end
   subgraph net["crates/castable-net — I/O"]
     ssdp[ssdp.rs<br/>discovery]
     http[http.rs<br/>SOAP control + descriptions]
     gena[gena.rs<br/>event subscriptions]
+    sender[Sender<br/>Typed input from another adapter]
     actor[actor.rs<br/>owns the Session]
     seam[player.rs<br/>Player trait]
   end
@@ -115,11 +117,41 @@ Inputs come from two sides and produce **`PlayerCommand`s** for whoever plays th
 
 | Input | Type | Comes from |
 | --- | --- | --- |
-| Sender commands | `SenderCommand` (`SetUri`, `Play`, `Pause`, `Stop`, `Seek`) | A phone, via SOAP. Volume and mute skip the session: the renderer turns them straight into `SetVolume` / `SetMuted` |
+| Sender commands | `SenderCommand` (`SetUri`, `Play`, `Pause`, `Stop`, `Seek`) | The DLNA adapter or an identified sender from `Handle::sender()`. DLNA volume and mute go through the renderer as receiver-wide mixer controls. |
 | Screen presses | `ScreenCommand { gen, command: ScreenAction }` | The receiver's screen, remote or keyboard. A press for a replaced cast is dropped. Transport presses follow the sender rules except for buffered seeks (below). The screen can also close the cast, change speed or tracks, adjust volume or mute, and set a sleep timer. |
 | Screen replay | `Handle::replay(MediaDescriptor)` | The app submits a remembered cast. The actor applies SetURI and Play together. |
 | Player events | `PlayerEvent` (`Loaded`, `LoadFailed`, `Progress`, `DownloadSpeed`, `Seekability`, `BufferedSeekRanges`, `BufferedSeekFinished`, `Ended`, `Closed`, `Info`, `Tracks`) — each tagged with a `Gen` | The player reports playback, measured input throughput, full seekability, retained ranges, buffered-seek completion, media info and tracks. `Closed` means the player went away. `Info` includes the properties used by the loaded view and its quality badge. |
 | Output | `PlayerCommand` (`Load{gen,media}`, `Play`, `Pause`, `Stop`, `Close` (after the Stop of a screen Back), `Seek`, `SeekBuffered{id,from,to}`, `SetVolume`, `SetMuted`, `SetRate`, `SelectTrack`) | → the player |
+
+### Sender adapters
+
+`Handle::sender()` gives an adapter one identity per connection. Submit transport commands with
+`Sender::command` and read `Sender::status` for the current media, position, duration, rate,
+available transport controls and player failure. The network actor orders these requests with
+DLNA, player events and local controls. A command reply confirms the actor accepted the command
+and queued its effects. The player reports load completion or failure later. SOAP and DIDL-Lite
+parsing, GENA notifications, SSDP and UPnP faults stay in the DLNA adapter. Both paths admit only
+supported web URLs, discard sender-supplied request headers and drop invalid artwork or subtitle URLs.
+
+A valid load takes over the single session in actor order. An invalid load leaves the current owner
+and playback intact. Play, pause, seek and stop require ownership. Stop retains the current media and
+its owner. Player retries can change the load generation while the sender retains ownership. Player
+events and local screen presses still use the generation to reject stale events. Local controls
+can operate on the current cast, and closing it clears ownership.
+
+DLNA control requests have no stable connection identity, so all DLNA controllers share one
+anonymous owner. A DLNA load can take over from an identified sender. A local history replay also
+allows anonymous DLNA controls, as it did before. Dropping an identified connection releases
+its ownership if it still owns the cast. Playback continues, and the ownerless cast is communal
+again: every sender controls it until any load names the next owner. A disconnect from an
+earlier owner has no effect on its replacement.
+
+Status is readable regardless of ownership. The shared session derives transport controls from
+playback phase and known player seekability. DLNA projects the controls it may invoke into
+`GetCurrentTransportActions` and GENA: the same set, or none while an identified sender owns
+the cast — UPnP defines them as the actions invocable now, and a non-owner's actions fault.
+While a non-live source is loading, it can accept a queued seek until the player reports the
+source is unseekable.
 
 For sequential playback, `Seekability` still removes full duration and DLNA
 `Seek`. Broadcast-marked live casts also omit full duration and DLNA `Seek`.
@@ -159,7 +191,7 @@ does, through `castable-receiver --control stdin` (one key name per line). Closi
 stops the receiver as Ctrl-C does (goodbye on the network, player closed): the CLI stops it that
 way on every platform, since Windows has no Ctrl-C to send.
 
-The transitions are pure functions, `Phase::on_sender(self, cmd) -> (Phase, Result<Vec<PlayerCommand>, UpnpError>)`
+The transitions are pure functions, `Phase::on_sender(self, cmd) -> (Phase, Result<Vec<PlayerCommand>, PlaybackError>)`
 and `Phase::on_player(self, ev) -> (Phase, Vec<PlayerCommand>)`. A refusal returns the phase
 unchanged, so there is no hand-written rollback.
 
@@ -246,7 +278,7 @@ rule, discards invalid artwork and subtitle URLs, and drops request headers and 
 
 **What a sender may ask** (anyone on the network can, unauthenticated):
 - `SetAVTransportURI` takes only `http://` and `https://` URLs (any case, trimmed) with a host
-  that isn't this computer (`renderer::web_url`); anything else is `InvalidArgs`, since the URL goes
+  that isn't this computer (`playback::web_url`); anything else is `InvalidArgs`, since the URL goes
   to a player and to `open`: `file://`, app schemes, a leading `-`, and loopback in every spelling a
   resolver accepts (`localhost`, `*.localhost`, `127.1`, `2130706433`, `[::1]`, `0.0.0.0`), so a
   phone can't make the player fetch services that listen only locally. A public name that
@@ -578,8 +610,9 @@ It has two screens, each a pure reducer with an Ink view:
   successful install is recorded in the ledger, as `players install` does. Saving patches
   `config.toml` (`updateSettings`), keeping keys the wizard doesn't ask about (`font`).
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
-  (`ready`, `transport`, `control`, `screen press`, `key does nothing now`, `player command`,
-  `player event`, `control refused`, `screen press refused`) into a status view. Recent lines say
+  (`ready`, `transport`, `control`, `sender control`, `screen press`, `key does nothing now`,
+  `player command`, `player event`, `control refused`, `sender control refused`, `screen press refused`)
+  into a status view. Recent lines say
   where an action came from and what changed: `phone: pause`, `you: volume`, then what the player
   was told with its value (`→ volume 55`, `→ muted`, `→ speed 1.25×`, `→ subtitles off`;
   `commandText`), and a key that did nothing says why (`you: faster: nothing is playing`).
@@ -610,6 +643,7 @@ for example `RUST_LOG=castable_net=debug`.
 | `ready` | `name`, `player`, `control` (`full`, `launch`, or `none`: no player, log only, as `--players --json`), `url` |
 | `renamed` / `rename refused` | `name` / `reason` (`Empty`, `TooLong`) and `detail` |
 | `control` / `control refused` | `action` (+ `code`, `error`, `category`, `upnp` when refused) |
+| `sender control` / `sender control refused` | `command` (+ `code`, `error`, `detail` when refused) |
 | `cast from` | `peer` (the phone's IP), `user_agent` (its app) |
 | `player command` | `command`, plus `gen`, `url`, `title` (decoded), `host`, `format` (hls, mp4…), `kind`, `mime`, `live`, `headers` on load, `to_s` on seek, `volume`, `muted` on mute, `rate`, `kind` and `id` on track |
 | `media info` | `resolution`, `width`, `height`, `video_codec`, `fps`, `video_bps`, `hdr`, `pixel_format`, `audio_codec`, `sample_rate_hz`, `channels`, `audio_bps`, `container`, `bitrate_bps`, `decoder`, and `summary` (`1080p · 1920×1080 · H.264 · 23.98 fps · 5.2 Mb/s \| AAC · 48 kHz · stereo`) |
