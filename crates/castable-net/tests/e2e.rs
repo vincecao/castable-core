@@ -920,16 +920,6 @@ mod fcast {
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Seek { to: Duration::from_secs(10) });
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Play);
 
-        for extension in ["m3u8", "mpd", "ts"] {
-            let play = json!({
-                "container": "video/mp4",
-                "url": format!("https://media.example.com/stream.{extension}"),
-            });
-            send(&mut client, PLAY, &play.to_string()).await;
-            assert!(receive(&mut client, PLAYBACK_ERROR).await["message"].is_string());
-            assert!(receiver.commands.try_recv().is_err());
-        }
-
         let status = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let status = receive(&mut client, PLAYBACK_UPDATE).await;
@@ -943,6 +933,16 @@ mod fcast {
         assert_eq!(status["time"], 10.0);
         assert_eq!(status["duration"], 90.0);
         assert_eq!(status["speed"], 1.0);
+
+        for extension in ["m3u8", "mpd", "ts"] {
+            let play = json!({
+                "container": "video/mp4",
+                "url": format!("https://media.example.com/stream.{extension}"),
+            });
+            send(&mut client, PLAY, &play.to_string()).await;
+            assert!(receive(&mut client, PLAYBACK_ERROR).await["message"].is_string());
+            assert!(receiver.commands.try_recv().is_err());
+        }
 
         send(&mut client, PAUSE, "").await;
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Pause);
