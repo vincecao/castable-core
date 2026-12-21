@@ -677,3 +677,212 @@ async fn mpegts_only_stream_proxy_leaves_hls_direct() {
     }
     rx.handle.shutdown().await;
 }
+
+#[cfg(feature = "fcast")]
+mod fcast {
+    use super::*;
+    use serde_json::json;
+
+    const PLAY: u8 = 1;
+    const PAUSE: u8 = 2;
+    const RESUME: u8 = 3;
+    const STOP: u8 = 4;
+    const SEEK: u8 = 5;
+    const PLAYBACK_UPDATE: u8 = 6;
+    const PLAYBACK_ERROR: u8 = 9;
+    const VERSION: u8 = 11;
+    const PING: u8 = 12;
+    const PONG: u8 = 13;
+
+    async fn start() -> (castable_net::Receiver, SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let receiver = castable_net::start(local_config()).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(castable_net::fcast::serve(listener, receiver.handle.clone()));
+        (receiver, addr, server)
+    }
+
+    async fn shutdown(receiver: castable_net::Receiver, server: tokio::task::JoinHandle<std::io::Result<()>>) {
+        server.abort();
+        receiver.handle.shutdown().await;
+    }
+
+    async fn send(stream: &mut TcpStream, opcode: u8, body: &str) {
+        stream.write_u32_le((body.len() + 1) as u32).await.unwrap();
+        stream.write_u8(opcode).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+    }
+
+    async fn packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let size = stream.read_u32_le().await.unwrap();
+        let opcode = stream.read_u8().await.unwrap();
+        let mut body = vec![0; size as usize - 1];
+        stream.read_exact(&mut body).await.unwrap();
+        (opcode, body)
+    }
+
+    async fn receive(stream: &mut TcpStream, expected: u8) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (opcode, body) = packet(stream).await;
+                if opcode == expected {
+                    return if body.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::from_slice(&body).unwrap()
+                    };
+                }
+            }
+        })
+        .await
+        .expect("FCast response")
+    }
+
+    async fn expect_eof(stream: &mut TcpStream) {
+        let mut body = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut body))
+            .await
+            .expect("FCast connection stayed open")
+            .unwrap();
+    }
+
+    async fn play_sample(client: &mut TcpStream, receiver: &mut castable_net::Receiver, url: &str) -> Gen {
+        let play = json!({ "container": "video/mp4", "url": url });
+        send(client, PLAY, &play.to_string()).await;
+        let PlayerCommand::Load { gen, .. } = next_command(&mut receiver.commands).await else {
+            panic!("FCast must load through the shared player");
+        };
+        receiver.handle.player_event(PlayerEvent::Loaded { gen, duration: Some(Duration::from_secs(90)) });
+        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Play);
+        gen
+    }
+
+    #[tokio::test]
+    async fn controls_the_shared_player_and_validates_input() {
+        let (mut receiver, addr, server) = start().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(receive(&mut client, VERSION).await["version"], 2);
+
+        for (opcode, body) in [
+            (PLAY, r#"{"container":"video/mp4","url":"file:///sample.mp4"}"#),
+            (PLAY, r#"{"container":"video/mp4","content":"not a URL"}"#),
+            (PLAY, r#"{"container":"video/mp4","url":"https://media.example.com/sample.mp4","speed":2}"#),
+            (
+                PLAY,
+                r#"{"container":"video/mp4","url":"https://media.example.com/sample.mp4","headers":{"Authorization":"example"}}"#,
+            ),
+            (SEEK, "malformed"),
+            (SEEK, r#"{"time":-1}"#),
+        ] {
+            send(&mut client, opcode, body).await;
+            assert!(
+                receive(&mut client, PLAYBACK_ERROR).await["message"].is_string(),
+                "{opcode} {body} must be rejected"
+            );
+        }
+        assert!(receiver.commands.try_recv().is_err());
+
+        let url = "https://media.example.com/sample.mp4";
+        let play = json!({
+            "container": "video/mp4",
+            "url": url,
+            "time": 10,
+            "speed": 1,
+        });
+        send(&mut client, PLAY, &play.to_string()).await;
+        let PlayerCommand::Load { gen, media } = next_command(&mut receiver.commands).await else {
+            panic!("FCast must load through the shared player");
+        };
+        assert_eq!(gen, Gen(1));
+        assert_eq!(media.url, url);
+        assert_eq!(media.mime.as_deref(), Some("video/mp4"));
+        receiver.handle.player_event(PlayerEvent::Loaded { gen, duration: Some(Duration::from_secs(90)) });
+        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Seek { to: Duration::from_secs(10) });
+        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Play);
+
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = receive(&mut client, PLAYBACK_UPDATE).await;
+                if status["state"] == 1 {
+                    return status;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status["time"], 10.0);
+        assert_eq!(status["duration"], 90.0);
+        assert_eq!(status["speed"], 1.0);
+
+        send(&mut client, PAUSE, "").await;
+        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Pause);
+        send(&mut client, SEEK, r#"{"time":25}"#).await;
+        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Seek { to: Duration::from_secs(25) });
+        send(&mut client, STOP, "").await;
+        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Stop);
+        shutdown(receiver, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_sender_cannot_control_the_old_cast_but_can_load_again() {
+        let (mut receiver, addr, server) = start().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(receive(&mut client, VERSION).await["version"], 2);
+        play_sample(&mut client, &mut receiver, "https://media.example.com/reconnect.mp4").await;
+        send(&mut client, PAUSE, "").await;
+        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Pause);
+        drop(client);
+
+        let mut reconnected = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(receive(&mut reconnected, VERSION).await["version"], 2);
+        send(&mut reconnected, RESUME, "").await;
+        assert!(receive(&mut reconnected, PLAYBACK_ERROR).await["message"].is_string());
+        assert!(receiver.commands.try_recv().is_err(), "a new connection must not control the disconnected cast");
+
+        let gen = play_sample(&mut reconnected, &mut receiver, "https://media.example.com/reconnected-load.mp4").await;
+        assert_eq!(gen, Gen(2));
+        shutdown(receiver, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_dlna_load_takes_over_and_locks_the_stale_fcast_sender() {
+        let (mut receiver, addr, server) = start().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(receive(&mut client, VERSION).await["version"], 2);
+        play_sample(&mut client, &mut receiver, "https://media.example.com/fcast.mp4").await;
+
+        let url = "https://media.example.com/dlna.mp4";
+        let set = avt(receiver.http_addr, "SetAVTransportURI", &format!("<CurrentURI>{url}</CurrentURI>")).await;
+        assert_eq!(set.status, 200);
+        assert!(matches!(next_command(&mut receiver.commands).await, PlayerCommand::Load { gen: Gen(2), .. }));
+
+        send(&mut client, PAUSE, "").await;
+        assert!(receive(&mut client, PLAYBACK_ERROR).await["message"].is_string());
+        assert!(receiver.commands.try_recv().is_err(), "a stale FCast connection must not control the DLNA cast");
+        shutdown(receiver, server).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_frame_sizes_close_the_connection() {
+        let (receiver, addr, server) = start().await;
+        for size in [0, 32_001, u32::MAX] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(receive(&mut client, VERSION).await["version"], 2);
+            client.write_u32_le(size).await.unwrap();
+            expect_eof(&mut client).await;
+        }
+        shutdown(receiver, server).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_connections_answer_ping_or_close() {
+        let (receiver, addr, server) = start().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(receive(&mut client, VERSION).await["version"], 2);
+        receive(&mut client, PING).await;
+        send(&mut client, PONG, "").await;
+        receive(&mut client, PING).await;
+        expect_eof(&mut client).await;
+        shutdown(receiver, server).await;
+    }
+}

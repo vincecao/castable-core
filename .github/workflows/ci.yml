@@ -28,6 +28,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
+      - run: cargo clippy -p castable-net --all-targets --features fcast -- -D warnings
+      - run: cargo test -p castable-net --features fcast
 
   mobile:
     # The network layer runs inside the iOS and Android apps: it must build for them.
