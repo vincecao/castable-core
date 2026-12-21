@@ -144,13 +144,16 @@ can operate on the current cast, and closing it clears ownership.
 DLNA control requests have no stable connection identity, so all DLNA controllers share one
 anonymous owner. A DLNA load can take over from an identified sender. A local history replay also
 allows anonymous DLNA controls, as it did before. Dropping an identified connection releases
-its ownership only if it still owns the cast. Playback continues, and a reconnected sender has
-to load media to take control. A disconnect from an earlier owner has no effect on its replacement.
+its ownership if it still owns the cast. Playback continues, and the ownerless cast is communal
+again: every sender controls it until any load names the next owner. A disconnect from an
+earlier owner has no effect on its replacement.
 
 Status is readable regardless of ownership. The shared session derives transport controls from
-playback phase and known player seekability. DLNA projects the same controls into
-`GetCurrentTransportActions` and GENA. While a non-live source is loading, it can accept a queued seek
-until the player reports the source is unseekable.
+playback phase and known player seekability. DLNA projects the controls it may invoke into
+`GetCurrentTransportActions` and GENA: the same set, or none while an identified sender owns
+the cast — UPnP defines them as the actions invocable now, and a non-owner's actions fault.
+While a non-live source is loading, it can accept a queued seek until the player reports the
+source is unseekable.
 
 #### FCast v2 (`fcast` feature)
 
@@ -298,7 +301,7 @@ rule, discards invalid artwork and subtitle URLs, and drops request headers and 
 
 **What a sender may ask** (anyone on the network can, unauthenticated):
 - `SetAVTransportURI` takes only `http://` and `https://` URLs (any case, trimmed) with a host
-  that isn't this computer (`renderer::web_url`); anything else is `InvalidArgs`, since the URL goes
+  that isn't this computer (`playback::web_url`); anything else is `InvalidArgs`, since the URL goes
   to a player and to `open`: `file://`, app schemes, a leading `-`, and loopback in every spelling a
   resolver accepts (`localhost`, `*.localhost`, `127.1`, `2130706433`, `[::1]`, `0.0.0.0`), so a
   phone can't make the player fetch services that listen only locally. A public name that
@@ -630,8 +633,9 @@ It has two screens, each a pure reducer with an Ink view:
   successful install is recorded in the ledger, as `players install` does. Saving patches
   `config.toml` (`updateSettings`), keeping keys the wizard doesn't ask about (`font`).
 - **Live status** (`status.ts`): runs the receiver with `--log json` and folds each log line
-  (`ready`, `transport`, `control`, `screen press`, `key does nothing now`, `player command`,
-  `player event`, `control refused`, `screen press refused`) into a status view. Recent lines say
+  (`ready`, `transport`, `control`, `sender control`, `screen press`, `key does nothing now`,
+  `player command`, `player event`, `control refused`, `sender control refused`, `screen press refused`)
+  into a status view. Recent lines say
   where an action came from and what changed: `phone: pause`, `you: volume`, then what the player
   was told with its value (`→ volume 55`, `→ muted`, `→ speed 1.25×`, `→ subtitles off`;
   `commandText`), and a key that did nothing says why (`you: faster: nothing is playing`).
@@ -662,6 +666,7 @@ for example `RUST_LOG=castable_net=debug`.
 | `ready` | `name`, `player`, `control` (`full`, `launch`, or `none`: no player, log only, as `--players --json`), `url` |
 | `renamed` / `rename refused` | `name` / `reason` (`Empty`, `TooLong`) and `detail` |
 | `control` / `control refused` | `action` (+ `code`, `error`, `category`, `upnp` when refused) |
+| `sender control` / `sender control refused` | `command` (+ `code`, `error`, `detail` when refused) |
 | `cast from` | `peer` (the phone's IP), `user_agent` (its app) |
 | `player command` | `command`, plus `gen`, `url`, `title` (decoded), `host`, `format` (hls, mp4…), `kind`, `mime`, `live`, `headers` on load, `to_s` on seek, `volume`, `muted` on mute, `rate`, `kind` and `id` on track |
 | `media info` | `resolution`, `width`, `height`, `video_codec`, `fps`, `video_bps`, `hdr`, `pixel_format`, `audio_codec`, `sample_rate_hz`, `channels`, `audio_bps`, `container`, `bitrate_bps`, `decoder`, and `summary` (`1080p · 1920×1080 · H.264 · 23.98 fps · 5.2 Mb/s \| AAC · 48 kHz · stereo`) |

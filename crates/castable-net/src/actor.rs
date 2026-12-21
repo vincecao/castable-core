@@ -138,8 +138,8 @@ impl Actor {
             Msg::SenderCommand { id, command, reply } => {
                 let kind = command.kind();
                 tracing::info!(command = kind, "sender control");
-                let result = self.renderer.sender_command(id, command).map(|outcome| {
-                    self.apply(Renderer::transport_reply(outcome));
+                let result = self.renderer.sender_command(id, command).map(|r| {
+                    self.apply(r);
                 });
                 if let Err(error) = &result {
                     let code = ErrorCode::from(error);
@@ -150,7 +150,10 @@ impl Actor {
             Msg::PlaybackStatus { reply } => {
                 let _ = reply.send(self.renderer.session().playback_status());
             }
-            Msg::SenderDisconnected { id } => self.renderer.sender_disconnected(&id),
+            Msg::SenderDisconnected { id } => {
+                let reply = self.renderer.sender_disconnected(&id);
+                self.apply(reply);
+            }
             Msg::Player(event) => {
                 let (kind, gen) = (event.kind(), event.gen().0);
                 if let PlayerEvent::Progress { position, duration, .. } = &event {
