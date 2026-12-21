@@ -920,6 +920,16 @@ mod fcast {
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Seek { to: Duration::from_secs(10) });
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Play);
 
+        for extension in ["m3u8", "mpd", "ts"] {
+            let play = json!({
+                "container": "video/mp4",
+                "url": format!("https://media.example.com/stream.{extension}"),
+            });
+            send(&mut client, PLAY, &play.to_string()).await;
+            assert!(receive(&mut client, PLAYBACK_ERROR).await["message"].is_string());
+            assert!(receiver.commands.try_recv().is_err());
+        }
+
         let status = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let status = receive(&mut client, PLAYBACK_UPDATE).await;
@@ -962,9 +972,23 @@ mod fcast {
         // The owner's disconnect releases ownership: the paused cast turns communal,
         // so the same foreign connection controls it now without loading again.
         drop(owner);
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        send(&mut other, RESUME, "").await;
-        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Play);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                send(&mut other, RESUME, "").await;
+                tokio::select! {
+                    command = receiver.commands.recv() => {
+                        assert_eq!(command, Some(PlayerCommand::Play));
+                        break;
+                    }
+                    error = receive_without_timeout(&mut other, PLAYBACK_ERROR) => {
+                        assert_eq!(error["message"], "sender does not own the current cast");
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("owner disconnect releases the cast");
 
         let gen = play_sample(&mut other, &mut receiver, "https://media.example.com/reconnected-load.mp4").await;
         assert_eq!(gen, Gen(2));

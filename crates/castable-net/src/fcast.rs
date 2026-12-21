@@ -169,7 +169,10 @@ async fn command(sender: &Sender, frame_opcode: u8, body: &[u8]) -> Result<(), S
                 return Err("direct MP4 playback needs a URL".into());
             };
             let start = play.time.map(position).transpose()?.filter(|time| !time.is_zero());
-            let media = MediaDescriptor::from_url_and_mime(url, Some(play.container));
+            let media = MediaDescriptor::from_url_and_mime(url.trim(), Some(play.container));
+            if media.format() != Some("mp4") {
+                return Err("only direct MP4 playback at normal speed is supported".into());
+            }
             sender.command(SenderCommand::SetUri(media)).await.map_err(|error| error.to_string())?;
             if let Some(to) = start {
                 sender.command(SenderCommand::Seek { to }).await.map_err(|error| error.to_string())?;
