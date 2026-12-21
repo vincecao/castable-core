@@ -755,6 +755,149 @@ async fn mpegts_only_stream_proxy_leaves_hls_direct() {
     rx.handle.shutdown().await;
 }
 
+/// A receiver-generated playlist is served for a native player too (ME-202):
+/// with the stream proxy `Disabled` — the native desktop path, where sender
+/// loads pass through untouched — a generated registration still binds the
+/// proxy, serves its playlist locally with references rewritten, fetches the
+/// byte source with only its registered allowlisted headers (a range seek
+/// included), and is revoked when a sender cast replaces it. The upstream
+/// test server sits on this host's LAN address because generated sources
+/// must pass the cast host rule, which loopback never does; without a
+/// routable local address the fetch half of this proof cannot run.
+#[tokio::test]
+async fn generated_playback_is_served_for_a_native_player_and_revoked_by_a_cast() {
+    use castable_net::{GeneratedRejection, GeneratedSource};
+    use std::net::IpAddr;
+    use std::sync::{Arc, Mutex};
+
+    let Some(lan) = castable_net::local_ip().filter(|ip| !ip.is_loopback() && !ip.is_unspecified()) else {
+        return;
+    };
+    let IpAddr::V4(lan) = lan else { return };
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let recorded = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = upstream.accept().await {
+            let recorded = recorded.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut request = Vec::new();
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            request.extend_from_slice(&buf[..n]);
+                            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                recorded.lock().unwrap().push(text.clone());
+                let body: &[u8] = b"0123456789ABCDEFGHIJ";
+                let range = text
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("range:").map(|v| v.trim().to_owned()));
+                let (head, slice): (String, &[u8]) = match range
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("bytes="))
+                    .and_then(|r| r.split_once('-'))
+                {
+                    Some((start, end)) => {
+                        let start: usize = start.parse().unwrap_or(0);
+                        let end: usize =
+                            if end.is_empty() { body.len() - 1 } else { end.parse().unwrap_or(body.len() - 1) };
+                        let slice = &body[start..=end.min(body.len() - 1)];
+                        (
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{}/{total}\r\nAccept-Ranges: bytes\r\n",
+                                start + slice.len() - 1,
+                                total = body.len()
+                            ),
+                            slice,
+                        )
+                    }
+                    None => ("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n".to_owned(), body),
+                };
+                let _ = stream
+                    .write_all(format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n", slice.len()).as_bytes())
+                    .await;
+                let _ = stream.write_all(slice).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    // No `stream_proxy` mode set: the native path. The listener still binds.
+    let mut rx = castable_net::start(local_config()).await.unwrap();
+    let proxy_addr = rx.stream_proxy_addr.expect("proxy binds for generated playback even when Disabled");
+    let source = format!("http://{lan}:{upstream_port}/media.mp4");
+    let playlist = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"{source}\",BYTERANGE=\"16@0\"\n#EXTINF:4.000,\n#EXT-X-BYTERANGE:4@10\n{source}\n#EXT-X-ENDLIST\n"
+    );
+    let url = rx
+        .handle
+        .activate_generated(
+            &playlist,
+            &[GeneratedSource {
+                url: source.clone(),
+                headers: vec![
+                    ("Referer".into(), "https://example.com/watch".into()),
+                    ("Cookie".into(), "secret=1".into()),
+                    ("Authorization".into(), "Bearer secret".into()),
+                ],
+            }],
+        )
+        .await
+        .unwrap();
+    let path =
+        url.strip_prefix(&format!("http://127.0.0.1:{}/", proxy_addr.port())).expect("loopback proxy URL").to_owned();
+
+    // A loopback byte source is refused at the public seam, and the failed
+    // registration leaves the live one serving.
+    let loopback = format!("http://127.0.0.1:{upstream_port}/media.mp4");
+    let rejected =
+        rx.handle.activate_generated(&playlist, &[GeneratedSource { url: loopback, headers: Vec::new() }]).await;
+    assert_eq!(rejected, Err(GeneratedRejection::UnfetchableSource));
+
+    let served = http(proxy_addr, "GET", &format!("/{path}"), &[("Cookie", "player=1")], "").await;
+    assert_eq!(served.status, 200, "{}", served.head);
+    assert!(served.body.contains("URI=\"/p/"), "{}", served.body);
+    assert!(!served.body.contains(&source), "source rewritten to a proxy path: {}", served.body);
+
+    // The token's entry serves the source's bytes, seeked by range, with the
+    // registered Referer upstream and neither registered nor player secrets.
+    let seeked =
+        http(proxy_addr, "GET", &format!("/{path}/0"), &[("Range", "bytes=10-13"), ("Cookie", "player=1")], "").await;
+    assert_eq!(seeked.status, 206, "{}", seeked.head);
+    assert_eq!(seeked.body, "ABCD");
+    let seen = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+    assert!(seen.contains("referer: https://example.com/watch"), "{seen}");
+    assert!(!seen.contains("cookie:"), "no cookie reaches upstream: {seen}");
+    assert!(!seen.contains("authorization:"), "no authorization reaches upstream: {seen}");
+
+    // A sender cast replaces the generated session and revokes its token;
+    // under Disabled the cast itself reaches the player untouched.
+    let set = avt(
+        rx.http_addr,
+        "SetAVTransportURI",
+        "<CurrentURI>http://media.example.com/movie.mp4</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { media, .. } => assert_eq!(media.url, "http://media.example.com/movie.mp4"),
+        other => panic!("expected Load, got {other:?}"),
+    }
+    let after = http(proxy_addr, "GET", &format!("/{path}"), &[], "").await;
+    assert_eq!(after.status, 404, "{}", after.head);
+    rx.handle.shutdown().await;
+}
+
 #[cfg(feature = "fcast")]
 mod fcast {
     use super::*;
