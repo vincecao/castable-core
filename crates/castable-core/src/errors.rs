@@ -162,16 +162,11 @@ impl From<&UpnpError> for ErrorCode {
     }
 }
 
+/// Playback errors map onto the control bucket through their UPnP fault, so
+/// the wire and log codes can't drift apart (`error.rs` holds that mapping).
 impl From<&crate::PlaybackError> for ErrorCode {
     fn from(error: &crate::PlaybackError) -> Self {
-        use crate::PlaybackError;
-        match error {
-            PlaybackError::InvalidArgs => Self::InvalidArgs,
-            PlaybackError::TransitionNotAvailable | PlaybackError::NotOwner => Self::NotNow,
-            PlaybackError::SeekUnavailable => Self::SeekNotSupported,
-            PlaybackError::SeekOutOfRange => Self::SeekOutOfRange,
-            PlaybackError::ReceiverUnavailable => Self::ActionFailed,
-        }
+        Self::from(&crate::UpnpError::from(*error))
     }
 }
 

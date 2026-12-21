@@ -628,16 +628,28 @@ impl Session {
             self.owner = Some(sender);
             Ok(outcome)
         } else {
-            if self.cast().is_some() && self.owner.as_ref() != Some(&sender) {
+            if self.owned_by_other_than(&sender) {
                 return Err(PlaybackError::NotOwner);
             }
             self.handle(Input::Sender(command))
         }
     }
 
-    pub(crate) fn sender_disconnected(&mut self, id: &SenderId) {
+    /// Whether another sender owns the current cast. An ownerless cast — the
+    /// owner disconnected, or nobody loaded one yet — accepts every sender.
+    pub(crate) fn owned_by_other_than(&self, sender: &SenderOwner) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner != sender)
+    }
+
+    /// Releases the sender's ownership if it still owns the cast. Returns
+    /// whether ownership was released: DLNA projections widen then, which
+    /// is an event subscribers should hear about.
+    pub(crate) fn sender_disconnected(&mut self, id: &SenderId) -> bool {
         if matches!(&self.owner, Some(SenderOwner::Identified(owner)) if owner == id) {
             self.owner = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -669,7 +681,11 @@ impl Session {
         Outcome { commands, changed }
     }
 
-    /// Applies trusted reducer input. Network adapters use the receiver sender API.
+    /// Applies trusted reducer input. This is the pure transition the exhaustive
+    /// model drives: `Input::Sender` commands given here bypass media admission
+    /// and ownership, because the input carries no sender identity. Callers that
+    /// are not the model harness must uphold both themselves — network adapters
+    /// use the receiver sender API, which enforces them, instead of this entry.
     pub fn handle(&mut self, input: Input) -> Result<Outcome, PlaybackError> {
         let before = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         let current_gen = self.cast().map(|cast| cast.gen);
@@ -789,8 +805,10 @@ impl Phase {
             (phase @ Phase::Loaded { playback: Playback::Paused, .. }, S::Pause) => ok((phase, vec![])),
             (phase @ (Phase::Loaded { .. } | Phase::Unloaded { .. }), S::Pause) => refuse(phase),
 
-            // Stop: cancels a load; rewinds loaded media.
-            (Phase::Loading { cast, .. }, S::Stop) => {
+            // Stop: cancels a load; rewinds loaded media. A cancelled load keeps no
+            // position: a later Play reloads from the start, and so says the status.
+            (Phase::Loading { mut cast, .. }, S::Stop) => {
+                cast.position = Duration::ZERO;
                 ok((Phase::Unloaded { cast, why: Unloaded::StoppedWhileLoading }, vec![P::Stop]))
             }
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
@@ -911,11 +929,15 @@ impl Phase {
                 };
                 (Phase::Loaded { cast, playback }, commands)
             }
-            (Phase::Loading { cast, .. }, PlayerEvent::LoadFailed { error, .. }) => {
+            // A failed load resumes nowhere: a later Play reloads from the start,
+            // so the kept position is rewound rather than reported as playback progress.
+            (Phase::Loading { mut cast, .. }, PlayerEvent::LoadFailed { error, .. }) => {
+                cast.position = Duration::ZERO;
                 (Phase::Unloaded { cast, why: Unloaded::LoadFailed(error) }, vec![])
             }
             // Media that fails mid-playback: make sure the player is stopped too.
-            (Phase::Loaded { cast, .. }, PlayerEvent::LoadFailed { error, .. }) => {
+            (Phase::Loaded { mut cast, .. }, PlayerEvent::LoadFailed { error, .. }) => {
+                cast.position = Duration::ZERO;
                 (Phase::Unloaded { cast, why: Unloaded::LoadFailed(error) }, vec![PlayerCommand::Stop])
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::Progress { position, duration, .. }) => {

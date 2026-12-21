@@ -164,6 +164,18 @@ pub struct Handle {
     restart: mpsc::Sender<network::Restart>,
 }
 
+/// A failure of the sender connection itself, or the playback refusal the
+/// shared session returned. `ReceiverUnavailable` means the receiver's actor
+/// is gone (shutdown); it can never come back from a session transition, so
+/// it is not part of [`PlaybackError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SenderError {
+    #[error(transparent)]
+    Playback(#[from] PlaybackError),
+    #[error("receiver playback is unavailable")]
+    ReceiverUnavailable,
+}
+
 /// A connection from an identified sender adapter. Dropping it releases
 /// its control of the current cast while playback continues.
 pub struct Sender {
@@ -173,20 +185,21 @@ pub struct Sender {
 
 impl Sender {
     /// Applies a transport command and queues its player effects before replying.
-    pub async fn command(&self, command: SenderCommand) -> Result<(), PlaybackError> {
+    /// Dropping the returned future does not retract a command already queued.
+    pub async fn command(&self, command: SenderCommand) -> Result<(), SenderError> {
         let (reply, result) = oneshot::channel();
         self.actor
             .send(actor::Msg::SenderCommand { id: self.id.clone(), command, reply })
-            .map_err(|_| PlaybackError::ReceiverUnavailable)?;
-        result.await.map_err(|_| PlaybackError::ReceiverUnavailable)?
+            .map_err(|_| SenderError::ReceiverUnavailable)?;
+        Ok(result.await.map_err(|_| SenderError::ReceiverUnavailable)??)
     }
 
     /// Reads the shared player state. Sender discovery and wire encoding
     /// belong to each adapter.
-    pub async fn status(&self) -> Result<PlaybackStatus, PlaybackError> {
+    pub async fn status(&self) -> Result<PlaybackStatus, SenderError> {
         let (reply, result) = oneshot::channel();
-        self.actor.send(actor::Msg::PlaybackStatus { reply }).map_err(|_| PlaybackError::ReceiverUnavailable)?;
-        result.await.map_err(|_| PlaybackError::ReceiverUnavailable)
+        self.actor.send(actor::Msg::PlaybackStatus { reply }).map_err(|_| SenderError::ReceiverUnavailable)?;
+        result.await.map_err(|_| SenderError::ReceiverUnavailable)
     }
 }
 

@@ -174,6 +174,7 @@ const HANDLERS: Record<string, Handler> = {
   },
   // Where an action came from (the phone, your keys) and what the player was told, with its value.
   control: (_s, l, say) => say(`phone: ${PHONE_ACTIONS[str(l.action)] ?? words(str(l.action))}`),
+  "sender control": (_s, l, say) => say(`sender: ${str(l.command) === "set_uri" ? "cast" : words(str(l.command))}`),
   "screen press": (_s, l, say) => {
     const minutes = num(l.minutes);
     return say(`you: ${words(str(l.command))}${minutes !== null ? ` ${minutes} min` : ""}`);
@@ -213,6 +214,7 @@ const HANDLERS: Record<string, Handler> = {
     }
   },
   "control refused": (_s, l, say) => say(`refused ${str(l.action)}: ${errorText(l) ?? str(l.code)}`, {}, "warn"),
+  "sender control refused": (_s, l, say) => say(`refused ${str(l.command)}: ${errorText(l) ?? str(l.code)}`, {}, "warn"),
 };
 
 /** One log line in; the next status out. Lines that aren't JSON or don't matter change nothing. */

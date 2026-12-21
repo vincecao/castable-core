@@ -16,9 +16,12 @@ impl PartialEq for SenderId {
 
 impl Eq for SenderId {}
 
+/// Who the current cast belongs to. `Anonymous` is the shared owner every
+/// sender without a connection identity uses: DLNA controllers, which have no
+/// stable identity, and local history replays, which aren't protocol senders at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SenderOwner {
-    Dlna,
+    Anonymous,
     Identified(SenderId),
 }
 
@@ -34,8 +37,6 @@ pub enum PlaybackError {
     SeekOutOfRange,
     #[error("sender does not own the current cast")]
     NotOwner,
-    #[error("receiver playback is unavailable")]
-    ReceiverUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,13 +60,21 @@ pub struct PlaybackStatus {
     pub error: Option<CastError>,
 }
 
+/// Validates media a sender asks to load, in place: the main URL must be a web
+/// URL and is canonicalized to its accepted spelling, sender-supplied headers
+/// are discarded, and nested URLs (subtitles, artwork) are canonicalized the
+/// same way or dropped when invalid.
 pub(crate) fn admit_media(media: &mut MediaDescriptor) -> Result<(), PlaybackError> {
     media.url = web_url(&media.url).ok_or(PlaybackError::InvalidArgs)?.to_owned();
     media.headers.clear();
-    media.subtitles.retain(|subtitle| web_url(&subtitle.url).is_some());
-    if media.artwork_url.as_deref().is_some_and(|url| web_url(url).is_none()) {
-        media.artwork_url = None;
-    }
+    media.subtitles.retain_mut(|subtitle| match web_url(&subtitle.url).map(str::to_owned) {
+        Some(url) => {
+            subtitle.url = url;
+            true
+        }
+        None => false,
+    });
+    media.artwork_url = media.artwork_url.take().and_then(|url| web_url(&url).map(str::to_owned));
     Ok(())
 }
 

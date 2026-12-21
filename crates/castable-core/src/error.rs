@@ -47,7 +47,6 @@ impl From<crate::PlaybackError> for UpnpError {
             PlaybackError::TransitionNotAvailable | PlaybackError::NotOwner => Self::TransitionNotAvailable,
             PlaybackError::SeekUnavailable => Self::SeekModeNotSupported,
             PlaybackError::SeekOutOfRange => Self::IllegalSeekTarget,
-            PlaybackError::ReceiverUnavailable => Self::ActionFailed,
         }
     }
 }

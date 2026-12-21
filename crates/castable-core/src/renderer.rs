@@ -200,8 +200,9 @@ impl Renderer {
     /// Runs one control action.
     pub fn act(&mut self, action: Action) -> Result<Reply, UpnpError> {
         use Action as A;
-        let sender =
-            |r: &mut Self, command| r.session.sender_command(SenderOwner::Dlna, command).map(Self::transport_reply);
+        let sender = |r: &mut Self, command| {
+            r.session.sender_command(SenderOwner::Anonymous, command).map(Self::transport_reply)
+        };
         Ok(match action {
             A::SetUri { uri, metadata } => {
                 let url = web_url(&uri).ok_or(UpnpError::InvalidArgs)?;
@@ -225,25 +226,26 @@ impl Renderer {
     }
 
     /// Applies a command from an identified sender through the shared session.
-    pub fn sender_command(&mut self, id: SenderId, command: SenderCommand) -> Result<crate::Outcome, PlaybackError> {
+    pub fn sender_command(&mut self, id: SenderId, command: SenderCommand) -> Result<Reply, PlaybackError> {
         let is_load = matches!(command, SenderCommand::SetUri(_));
         let outcome = self.session.sender_command(SenderOwner::Identified(id), command)?;
         if is_load {
             self.metadata = None;
         }
-        Ok(outcome)
+        Ok(Self::transport_reply(outcome))
     }
 
-    pub fn sender_disconnected(&mut self, id: &SenderId) {
-        self.session.sender_disconnected(id);
+    pub fn sender_disconnected(&mut self, id: &SenderId) -> Reply {
+        let released = self.session.sender_disconnected(id);
+        Reply { notify: if released { vec![Service::AvTransport] } else { vec![] }, ..Reply::default() }
     }
 
     /// Plays a cast the screen remembered. It remains controllable over
     /// anonymous DLNA, matching existing replay behavior.
     pub fn replay(&mut self, media: MediaDescriptor) -> Result<Reply, PlaybackError> {
-        let load = self.session.sender_command(SenderOwner::Dlna, SenderCommand::SetUri(media))?;
+        let load = self.session.sender_command(SenderOwner::Anonymous, SenderCommand::SetUri(media))?;
         self.metadata = None;
-        let play = self.session.sender_command(SenderOwner::Dlna, SenderCommand::Play)?;
+        let play = self.session.sender_command(SenderOwner::Anonymous, SenderCommand::Play)?;
         let mut reply = Self::transport_reply(load);
         reply.commands.extend(play.commands);
         Ok(reply)
@@ -277,7 +279,7 @@ impl Renderer {
         self.session.handle(input).map(Self::transport_reply)
     }
 
-    pub fn transport_reply(outcome: crate::Outcome) -> Reply {
+    fn transport_reply(outcome: crate::Outcome) -> Reply {
         Reply {
             out: vec![],
             commands: outcome.commands,
@@ -375,9 +377,15 @@ impl Renderer {
         }
     }
 
-    /// The transport actions that would succeed now, derived from the phase.
+    /// The transport actions a DLNA controller may invoke now: the shared
+    /// capabilities, or none while an identified sender owns the cast — UPnP
+    /// defines these as the actions invocable in the current state, and a
+    /// non-owner's actions fault with a 701.
     fn available_actions(&self) -> String {
         use crate::TransportControl;
+        if self.session.owned_by_other_than(&SenderOwner::Anonymous) {
+            return String::new();
+        }
         self.session
             .available_controls()
             .map(|control| match control {
