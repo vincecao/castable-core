@@ -435,6 +435,21 @@ MPEG-TS MIME type is the same MPEG-TS label. `MpegTsOnly` serves the same MPEG-T
 leaving HLS direct, for a host whose native player owns HLS but whose WebView handles
 standalone TS.
 
+### Byte-range playlist generation (ME-201)
+
+`byterange` in `castable-net` is a small pure building block, not yet wired to any session.
+Some streaming sources serve one long fragmented-MP4 file per stream, indexed by the file's
+own `sidx` box — the byte length and duration of every fragment, in the file head.
+`parse_stream_index` reads that layout out of a fetched head (bytes in, structure out; no
+network), and `media_playlist` / `multivariant_playlist` emit complete HLS version-7
+playlists that reference the source bytes directly: `EXT-X-MAP` for the initialization
+section, one `EXT-X-BYTERANGE` entry per fragment, always `EXT-X-ENDLIST` — a playlist that
+grows while playing is treated as live, and a live join rejects seeks. Nothing is remuxed
+or copied. The intended consumer is enhanced-quality playback through user-installed
+extractors (research: castable-universal `docs/research/2026-12-high-res-casting-report.md`),
+where the playlists are served through the loopback proxy; the module itself is generic
+MP4-box arithmetic and knows nothing about where media came from.
+
 ## 5. Players
 
 Desktop players are **data, not code**. `crates/castable-players/players.toml` lists each one:
