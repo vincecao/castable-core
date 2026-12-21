@@ -944,22 +944,29 @@ mod fcast {
     }
 
     #[tokio::test]
-    async fn a_reconnected_sender_cannot_control_the_old_cast_but_can_load_again() {
+    async fn ownership_releases_to_communal_control_on_disconnect() {
         let (mut receiver, addr, server) = start().await;
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        assert_eq!(receive(&mut client, VERSION).await["version"], 2);
-        play_sample(&mut client, &mut receiver, "https://media.example.com/reconnect.mp4").await;
-        send(&mut client, PAUSE, "").await;
+        let mut owner = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(receive(&mut owner, VERSION).await["version"], 2);
+        play_sample(&mut owner, &mut receiver, "https://media.example.com/reconnect.mp4").await;
+        send(&mut owner, PAUSE, "").await;
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Pause);
-        drop(client);
 
-        let mut reconnected = TcpStream::connect(addr).await.unwrap();
-        assert_eq!(receive(&mut reconnected, VERSION).await["version"], 2);
-        send(&mut reconnected, RESUME, "").await;
-        assert!(receive(&mut reconnected, PLAYBACK_ERROR).await["message"].is_string());
-        assert!(receiver.commands.try_recv().is_err(), "a new connection must not control the disconnected cast");
+        // A concurrent second connection does not own the cast: control is refused.
+        let mut other = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(receive(&mut other, VERSION).await["version"], 2);
+        send(&mut other, RESUME, "").await;
+        assert!(receive(&mut other, PLAYBACK_ERROR).await["message"].is_string());
+        assert!(receiver.commands.try_recv().is_err(), "a concurrent connection must not control the owned cast");
 
-        let gen = play_sample(&mut reconnected, &mut receiver, "https://media.example.com/reconnected-load.mp4").await;
+        // The owner's disconnect releases ownership: the paused cast turns communal,
+        // so the same foreign connection controls it now without loading again.
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        send(&mut other, RESUME, "").await;
+        assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Play);
+
+        let gen = play_sample(&mut other, &mut receiver, "https://media.example.com/reconnected-load.mp4").await;
         assert_eq!(gen, Gen(2));
         shutdown(receiver, server).await;
     }
