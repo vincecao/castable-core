@@ -44,6 +44,7 @@ pub use castable_core::{
     SenderCommand, TrackKind, TransportControl, TransportState, VideoInfo,
 };
 pub use player::{run, Control, Player};
+pub use proxy::{GeneratedRejection, GeneratedSource};
 pub use ssdp::lan_ipv4_subnets;
 
 /// This machine's address on the network senders use (the route to the
@@ -88,8 +89,11 @@ pub struct Config {
     pub http: SocketAddr,
     /// SSDP port; `None` turns discovery off (tests, or IP-only use).
     pub ssdp_port: Option<u16>,
-    /// Which labelled loads are rewritten to loopback proxy URLs instead of
-    /// the sender URL. Disabled by default: native players fetch sender URLs directly.
+    /// Which labelled sender loads are rewritten to loopback proxy URLs
+    /// instead of the sender URL. Disabled by default: native players fetch
+    /// sender URLs directly. This governs sender loads only — on desktop the
+    /// proxy listener always binds, because receiver-generated playback
+    /// (`Handle::activate_generated`) must be served for every player kind.
     pub stream_proxy: StreamProxyMode,
 }
 
@@ -152,8 +156,11 @@ pub struct Receiver {
     pub handle: Handle,
     /// Initial listener address. Hosts that restart should read `discovery` for the current port.
     pub http_addr: SocketAddr,
-    /// The loopback stream proxy's address, when `Config::stream_proxy`
-    /// bound one.
+    /// The loopback stream proxy's address. On desktop the listener binds
+    /// whether or not `Config::stream_proxy` rewrites sender loads, because
+    /// receiver-generated playback (see `Handle::activate_generated`) is
+    /// served for every kind of player; `None` only when the bind failed or
+    /// on mobile, where the proxy is a stub.
     pub stream_proxy_addr: Option<SocketAddr>,
     pub device: DeviceInfo,
 }
@@ -232,6 +239,35 @@ impl Handle {
         self.actor.send(actor::Msg::RetryRoute { permit, accepted }).is_ok() && result.await.unwrap_or(false)
     }
 
+    /// Registers a playlist the receiver generated itself (ME-202) as the
+    /// live stream-proxy session and returns the loopback URL that serves
+    /// it, for the caller to load into the player. The playlist text is the
+    /// main document — nothing upstream exists for it — and each byte source
+    /// is fetched by the proxy with its own registered headers: only
+    /// Referer, User-Agent, Origin, Accept and Accept-Language survive
+    /// (extractor metadata is per-format; cookies and authorization never
+    /// enter a session). Every source must pass the cast host rule, or the
+    /// whole registration is rejected and the live session is untouched.
+    ///
+    /// This replaces whatever session the proxy was serving, exactly like a
+    /// new cast, and works whatever `Config::stream_proxy` is set to: the
+    /// mode governs sender loads, while generated playback must reach every
+    /// kind of player, native ones included. Turning the returned URL into
+    /// a load in the shared session is the enhancement pipeline's job
+    /// (ME-203); the actor passes a load carrying this proxy's own URL
+    /// through untouched, so it cannot revoke the registration it needs.
+    pub async fn activate_generated(
+        &self,
+        playlist: &str,
+        sources: &[GeneratedSource],
+    ) -> Result<String, GeneratedRejection> {
+        let (reply, result) = oneshot::channel();
+        self.actor
+            .send(actor::Msg::ActivateGenerated { playlist: playlist.to_owned(), sources: sources.to_vec(), reply })
+            .map_err(|_| GeneratedRejection::Unavailable)?;
+        result.await.map_err(|_| GeneratedRejection::Unavailable)?
+    }
+
     /// A press on the receiver's own screen (a button, a TV remote, a key).
     pub fn screen_command(&self, press: ScreenCommand) {
         let _ = self.actor.send(actor::Msg::Screen(press));
@@ -302,24 +338,33 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let (cmd_tx, commands) = mpsc::unbounded_channel();
     let (views_tx, views) = watch::channel(Arc::from(""));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (proxy, stream_proxy_addr) = if config.stream_proxy != StreamProxyMode::Disabled {
-        match proxy::Proxy::bind(config.stream_proxy).await {
-            Ok((proxy, listener)) => {
-                let addr = proxy.addr();
-                tokio::spawn(proxy::serve_listener(listener, proxy.clone(), shutdown_rx.clone()));
-                (Some(proxy), Some(addr))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "stream proxy unavailable; players get sender URLs directly");
-                (None, None)
-            }
+    // Bind the HTTP/DLNA listener before the proxy (ME-202): the proxy takes a
+    // free loopback port next, and the OS must not be able to give it the
+    // configured DLNA port — senders using the saved address would silently
+    // stop connecting. Keeping `bound` open reserves that port.
+    let bound = network::bind_http(config.http, true)?;
+    // The proxy listener binds regardless of the rewrite mode (ME-202):
+    // `stream_proxy` governs only which sender-cast loads are rewritten, while
+    // receiver-generated playback must be served for every kind of player.
+    // An idle listener serves nothing — every path 404s until a cast or a
+    // generated registration activates a token. Mobile keeps the stub
+    // behaviour: no listener, no TLS client, loads pass through.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let (proxy, stream_proxy_addr) = match proxy::Proxy::bind(config.stream_proxy).await {
+        Ok((proxy, listener)) => {
+            let addr = proxy.addr();
+            tokio::spawn(proxy::serve_listener(listener, proxy.clone(), shutdown_rx.clone()));
+            (Some(proxy), Some(addr))
         }
-    } else {
-        (None, None)
+        Err(e) => {
+            tracing::warn!(error = %e, "stream proxy unavailable; players get sender URLs directly");
+            (None, None)
+        }
     };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (proxy, stream_proxy_addr): (Option<std::sync::Arc<proxy::Proxy>>, Option<SocketAddr>) = (None, None);
     let actor = actor::Actor::spawn(proxy, cmd_tx, views_tx);
 
-    let bound = network::bind_http(config.http, true)?;
     let http_addr = bound.addr;
     let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });
     let status = if config.ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };

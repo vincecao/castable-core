@@ -39,6 +39,14 @@ pub enum Msg {
         permit: castable_core::routing::RouteRetry,
         accepted: oneshot::Sender<bool>,
     },
+    /// Registers a receiver-generated playlist with the stream proxy
+    /// (ME-202) and answers with its loopback URL. In-process only: no
+    /// sender or DLNA route reaches this, by construction.
+    ActivateGenerated {
+        playlist: String,
+        sources: Vec<crate::proxy::GeneratedSource>,
+        reply: oneshot::Sender<Result<String, crate::proxy::GeneratedRejection>>,
+    },
     Screen(ScreenCommand),
     /// A remembered cast, played again from the screen.
     Replay(Box<castable_core::MediaDescriptor>),
@@ -70,9 +78,9 @@ pub struct Actor {
     /// The last transport state logged, so each change is logged once.
     logged_state: TransportState,
     subs: Subscriptions,
-    /// The loopback stream proxy, when the host enabled it. The actor
-    /// registers each load's sender URL with it and rewrites the load;
-    /// see `apply`.
+    /// The loopback stream proxy, when its listener bound (always on
+    /// desktop; see `start`). The actor registers each load's sender URL
+    /// with it and rewrites the load; see `apply`.
     proxy: Option<Arc<crate::proxy::Proxy>>,
     commands: mpsc::UnboundedSender<PlayerCommand>,
     notifier: mpsc::UnboundedSender<Outbound>,
@@ -194,6 +202,16 @@ impl Actor {
                 self.apply(reply);
                 let _ = accepted.send(queued);
             }
+            Msg::ActivateGenerated { playlist, sources, reply } => {
+                // No cast generation: generated playback is not a sender
+                // cast, and activation always replaces the live session.
+                // Sources and playlist are never logged.
+                let result = match &self.proxy {
+                    Some(proxy) => proxy.activate_generated(0, &playlist, &sources),
+                    None => Err(crate::proxy::GeneratedRejection::Unavailable),
+                };
+                let _ = reply.send(result);
+            }
             Msg::Screen(ScreenCommand { command: ScreenAction::SetSleepTimer { minutes }, .. }) => {
                 tracing::info!(command = "sleep_timer", minutes, "screen press");
                 self.set_sleep_timer(minutes);
@@ -289,11 +307,18 @@ impl Actor {
             // itself produced: a load is registered and rewritten to its
             // loopback URL, and Close (or a load the proxy does not
             // serve) revokes the token. Stop keeps the session, so media
-            // already loaded stays playable.
+            // already loaded stays playable. One exception (ME-202): a
+            // load already carrying this proxy's own live URL is
+            // receiver-generated playback whose registration happened
+            // before the load existed; it passes through untouched, or
+            // the revoke for an ineligible URL would kill the very
+            // session the load needs.
             match &mut c {
                 PlayerCommand::Load { gen, media } => {
                     if let Some(proxy) = &self.proxy {
-                        if proxy.eligible(media) {
+                        if proxy.owns(&media.url) {
+                            // Already registered; nothing to rewrite.
+                        } else if proxy.eligible(media) {
                             rewrite_media_for_proxy(media, proxy.activate(gen.0, media));
                         } else {
                             proxy.revoke();
@@ -620,6 +645,59 @@ mod tests {
         titled.title = Some("Sender Title".into());
         rewrite_media_for_proxy(&mut titled, "http://127.0.0.1:49152/p/fedcba9876543210fedcba9876543210".into());
         assert_eq!(titled.title.as_deref(), Some("Sender Title"));
+    }
+
+    #[tokio::test]
+    async fn a_generated_load_passes_through_without_revoking_itself() {
+        let (proxy, _listener) = crate::proxy::Proxy::bind(crate::StreamProxyMode::Disabled).await.unwrap();
+        let url = proxy
+            .activate_generated(
+                0,
+                "#EXTM3U\n#EXT-X-VERSION:7\nhttps://media.example.com/media.mp4\n#EXT-X-ENDLIST\n",
+                &[crate::proxy::GeneratedSource { url: "https://media.example.com/media.mp4".into(), headers: vec![] }],
+            )
+            .unwrap();
+        let (commands, mut commands_rx) = mpsc::unbounded_channel();
+        let (notifier, _notify_rx) = mpsc::unbounded_channel();
+        let (views, _views_rx) = watch::channel(Arc::from(""));
+        let (me, _me_rx) = mpsc::unbounded_channel::<Msg>();
+        let mut actor = Actor {
+            renderer: Renderer::new(),
+            logged_state: TransportState::NoMediaPresent,
+            subs: Subscriptions::default(),
+            proxy: Some(proxy.clone()),
+            commands,
+            notifier,
+            views,
+            me: me.downgrade(),
+            timers: 0,
+            sleep_timer: None,
+        };
+        let load = |url: &str| Reply {
+            out: Vec::new(),
+            commands: vec![PlayerCommand::Load {
+                gen: castable_core::Gen(1),
+                media: castable_core::MediaDescriptor::video(url.to_owned()),
+            }],
+            notify: Vec::new(),
+        };
+
+        // The generated load carries the proxy's own URL: forwarding it must
+        // not revoke the registration it depends on, and must not rewrite it.
+        actor.apply(load(&url));
+        match commands_rx.try_recv().unwrap() {
+            PlayerCommand::Load { media, .. } => assert_eq!(media.url, url),
+            other => panic!("expected the generated Load, got {other:?}"),
+        }
+        assert!(proxy.owns(&url), "generated session survives its own load");
+
+        // A stale loopback path is not owned, and an ordinary ineligible
+        // load still revokes a generated session a replacement cast ends.
+        let stale = format!("{}/p/deadbeef", url.rsplit_once("/p/").unwrap().0);
+        assert!(!proxy.owns(&stale));
+        actor.apply(load("https://media.example.com/movie.mp4"));
+        assert!(matches!(commands_rx.try_recv(), Ok(PlayerCommand::Load { .. })));
+        assert!(!proxy.owns(&url), "replacement load revoked the generated token");
     }
 
     #[test]

@@ -392,7 +392,12 @@ through), the actor rewrites each load the session produces for a labelled
 HLS or MPEG-TS web URL to a loopback URL, and `proxy.rs` in `castable-net` serves those
 bytes with CORS headers: byte-for-byte forwarding for media (ranges pass through, nothing
 is buffered whole or stored), and playlist rewriting for HLS, where segment, variant,
-key, map, low-latency part and subtitle URIs become proxy paths. HLS `EXT-X-DEFINE`
+key, map, low-latency part and subtitle URIs become proxy paths. On desktop the listener now
+binds regardless of that mode (ME-202): the mode governs which sender loads are rewritten,
+while receiver-generated playback (`Handle::activate_generated`) must be served for every
+player kind, native ones included. An idle listener serves nothing — every path 404s until a
+cast or a generated registration activates a token — and mobile keeps the stub (no listener,
+no TLS client, loads pass through). HLS `EXT-X-DEFINE`
 variables are resolved per playlist load, including valid `QUERYPARAM` and multivariant
 `IMPORT` forms, then re-emitted as concrete `NAME`/`VALUE` definitions the player can parse;
 they do not persist across playlist reloads. The session itself is unchanged: the same
@@ -402,8 +407,12 @@ signed sender URLs out of player-side logs and diagnostics.
 Security review (recorded with ME-117):
 
 - Only URLs the actor registers from session-produced loads are fetchable: the cast URL,
-  plus URLs referenced by a playlist served from it. A request names a per-cast token and
-  an index, never a URL, so the proxy is not an arbitrary fetcher.
+  plus URLs referenced by a playlist served from it. Since ME-202 the actor also registers,
+  directly and in-process only, the byte sources of a playlist the receiver generated
+  itself (`Handle::activate_generated` — no sender, DLNA or screen route reaches it, and a
+  load carrying the proxy's own live URL passes through `apply` untouched, since the
+  ineligible-load revoke would otherwise kill the registration it needs). A request names a
+  per-cast token and an index, never a URL, so the proxy is not an arbitrary fetcher.
 - Playlist-referenced URLs and redirect hops must pass `web_url` (http/https, host not
   this computer in any spelling) or stay on the referencing host, so a public playlist
   cannot make the receiver fetch its own loopback services. The upstream HTTP client uses
@@ -412,8 +421,9 @@ Security review (recorded with ME-117):
   Validation and connection therefore use the same DNS answer, with no lookup/connect rebind
   gap. LAN and public addresses pass.
 - The listener binds 127.0.0.1 only, peers must be loopback, and the token is an
-  unguessable per-cast value revoked on replacement, on a load the proxy does not serve,
-  and on Close. Stop keeps it, because loaded media stays playable after Stop.
+  unguessable per-cast value revoked on replacement (a new cast or a generated
+  registration), on a load the proxy does not serve, and on Close. Stop keeps it, because
+  loaded media stays playable after Stop.
 - Bounds: 64 client connections, 16 concurrent upstream fetches, 10 s connect, 15 s to
   upstream headers, 30 s between streamed chunks, 5 redirects, playlists buffered to at
   most 2 MiB, and a least-recently-used registry bounded to 16384 referenced URLs and
@@ -427,6 +437,19 @@ Security review (recorded with ME-117):
   User-Agent is forwarded instead of a Castable-specific one. URLs are never logged. CORS
   echoes the request Origin only alongside a valid token, and exposes the range and length
   headers MSE players need.
+- Receiver-generated sources (ME-202) carry their own registered headers per registry
+  entry, because extractor metadata is per-format. The injection boundary is an allowlist
+  applied at registration — registration input descends from extractor output — keeping
+  only Referer, User-Agent, Origin, Accept and Accept-Language with values a header line
+  can carry, first occurrence winning. Everything else (Cookie, Authorization, Host,
+  hop-by-hop names) never enters a session, and the player's own headers never join the
+  registered set: the same upstream request carries the registered headers, the range
+  family a seek needs, and at most a player User-Agent fallback. A generated source must
+  pass the same `web_url` cast rule as a cast URL or the whole registration is rejected
+  with the live session untouched, and the registry bounds are checked up front so
+  registration cannot evict its own sources. Turning the returned loopback URL into a load
+  in the shared session is the enhancement pipeline's job (ME-203); ME-202 provides the
+  registration and serving primitives.
 
 Unlabelled URLs (no `.ts`, `.m2ts`, `.mts` or `.m3u8` suffix and no MPEG-TS/HLS MIME hint)
 are not proxied: core cannot label them without spending a one-shot sender URL on a probe,
