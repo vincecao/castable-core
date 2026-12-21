@@ -746,6 +746,49 @@ mod fcast {
             .unwrap();
     }
 
+    async fn receive_without_timeout(stream: &mut TcpStream, expected: u8) -> serde_json::Value {
+        loop {
+            let (opcode, body) = packet(stream).await;
+            if opcode == expected {
+                return if body.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&body).unwrap() };
+            }
+        }
+    }
+
+    async fn receive_on_clock(stream: &mut TcpStream, expected: u8) -> serde_json::Value {
+        let mut waiting = Box::pin(receive_without_timeout(stream, expected));
+        for _ in 0..120 {
+            let ready = tokio::select! {
+                biased;
+                value = &mut waiting => Some(value),
+                _ = tokio::task::yield_now() => None,
+            };
+            if let Some(value) = ready {
+                return value;
+            }
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        panic!("FCast response did not arrive while the clock advanced");
+    }
+
+    async fn eof_on_clock(stream: &mut TcpStream) {
+        let mut body = Vec::new();
+        let mut waiting = Box::pin(stream.read_to_end(&mut body));
+        for _ in 0..120 {
+            let ready = tokio::select! {
+                biased;
+                result = &mut waiting => Some(result),
+                _ = tokio::task::yield_now() => None,
+            };
+            if let Some(result) = ready {
+                result.expect("FCast connection failed before EOF");
+                return;
+            }
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        panic!("FCast connection stayed open while the clock advanced");
+    }
+
     async fn play_sample(client: &mut TcpStream, receiver: &mut castable_net::Receiver, url: &str) -> Gen {
         let play = json!({ "container": "video/mp4", "url": url });
         send(client, PLAY, &play.to_string()).await;
@@ -879,10 +922,10 @@ mod fcast {
         let (receiver, addr, server) = start().await;
         let mut client = TcpStream::connect(addr).await.unwrap();
         assert_eq!(receive(&mut client, VERSION).await["version"], 2);
-        receive(&mut client, PING).await;
+        receive_on_clock(&mut client, PING).await;
         send(&mut client, PONG, "").await;
-        receive(&mut client, PING).await;
-        expect_eof(&mut client).await;
+        receive_on_clock(&mut client, PING).await;
+        eof_on_clock(&mut client).await;
         shutdown(receiver, server).await;
     }
 }
