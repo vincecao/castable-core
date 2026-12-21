@@ -34,8 +34,9 @@ flowchart LR
 | **castable-core** (this repo) | Everything a receiver *decides*: the session, the DLNA/UPnP protocol, discovery and control over the network, desktop players, the setup CLI, and the wire types for TypeScript. No UI. |
 | **The apps** (closed source) | Everything a receiver *shows*: shared React screens, the web video player, and one folder per platform. It includes this repo as the `core/` submodule. |
 
-Today the core implements the **DLNA receiver**. The other cast protocols and the sources are
-roadmap; they plug in at the same seams (§4).
+Today the core implements the **DLNA receiver** and an optional **FCast v2** sender adapter for
+direct MP4 playback. The other cast protocols and the sources are roadmap; they plug in at the same
+seams (§4).
 
 ## 2. Layers
 
@@ -52,6 +53,7 @@ flowchart TB
     http[http.rs<br/>SOAP control + descriptions]
     gena[gena.rs<br/>event subscriptions]
     sender[Sender<br/>Typed input from another adapter]
+    fcast[fcast.rs<br/>optional FCast v2 adapter]
     actor[actor.rs<br/>owns the Session]
     seam[player.rs<br/>Player trait]
   end
@@ -152,6 +154,27 @@ playback phase and known player seekability. DLNA projects the controls it may i
 the cast — UPnP defines them as the actions invocable now, and a non-owner's actions fault.
 While a non-live source is loading, it can accept a queued seek until the player reports the
 source is unseekable.
+
+#### FCast v2 (`fcast` feature)
+
+`fcast.rs` is a second sender adapter at the same `Handle::sender()` seam. It adds no session input,
+player behavior or ownership exception: it only translates FCast frames into `SenderCommand` and
+`PlaybackStatus` into FCast updates. A host binds the listener, chooses the network interfaces and
+owns service discovery and the adapter lifetime; the module exposes the standard port `46899` and
+service name `_fcast._tcp` as constants. TCP control is unauthenticated, like DLNA, so a host that
+enables it must use a trusted LAN.
+
+The adapter speaks the FCast v2 JSON subset: little-endian size, opcode and UTF-8 JSON body, with
+the spec's 32,000-byte total frame cap and at most eight connections. It announces version 2 on
+connect, answers Ping, drops a connection that stops answering, reports PlaybackUpdate and
+PlaybackError, and closes on an invalid frame size. Malformed JSON, negative or non-finite positions,
+inline `content`, volume or speed control, non-MP4 containers, non-1× speed and sender-provided
+request headers are rejected with a PlaybackError rather than reaching the player; this prototype
+does not silently drop credentials or other fetch-changing headers. Play accepts only a direct
+`video/mp4` URL at normal speed; the shared admission rule still allows only non-loopback HTTP(S)
+and trims the URL. A nonzero start time becomes the session's ordinary loading seek, then Play. A
+sender that accepts the receiver's version-2 announcement can use the connection; v3 playlists,
+events and track control and the v4 transport are outside this subset.
 
 For sequential playback, `Seekability` still removes full duration and DLNA
 `Seek`. Broadcast-marked live casts also omit full duration and DLNA `Seek`.
@@ -717,6 +740,7 @@ player programs), `shell-words` (player command lines; on Windows put paths in s
 | Check | Covers |
 | --- | --- |
 | `cargo test` | Unit tests, the session model test, loopback end-to-end (`castable-net/tests/e2e.rs`), fixtures |
+| `cargo test -p castable-net --features fcast` | The optional FCast adapter's framing, validation, shared-player, reconnect and DLNA-handoff cases |
 | TLC on `fixed.cfg` / `naive.cfg` | `fixed` must pass, `naive` must fail (proves the model can catch the bugs) |
 | TLC on `models/system/*.cfg` | The whole system end to end (phone, core, screen, player, queues): `current-*` must pass, `before-fixes-*` must fail |
 | `pnpm typecheck && pnpm test` | Wire types against fixtures, CLI reducers |

@@ -89,6 +89,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "reqwest",
+ "serde",
  "serde_json",
  "socket2 0.5.10",
  "thiserror",

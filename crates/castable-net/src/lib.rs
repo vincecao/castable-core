@@ -10,7 +10,8 @@
 //! DLNA HTTP control is unauthenticated. Run it only on a trusted network;
 //! never forward its ports to the internet. The default HTTP bind accepts
 //! connections on all IPv4 interfaces; disabling SSDP does not restrict HTTP.
-//! For local-only embedding, bind `Config::http` to loopback and set
+//! The optional `fcast` adapter is likewise unauthenticated when a host opts
+//! into it. For local-only embedding, bind `Config::http` to loopback and set
 //! `Config::ssdp_port` to `None`. Start, refresh and restart do not change the
 //! firewall, network profile or router. Only give the player media sources
 //! from senders you trust: URL admission is not an outbound network sandbox.
@@ -25,6 +26,8 @@
 //! ```
 
 mod actor;
+#[cfg(feature = "fcast")]
+pub mod fcast;
 mod gena;
 mod http;
 mod network;
