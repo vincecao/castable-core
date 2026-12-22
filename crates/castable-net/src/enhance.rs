@@ -1,0 +1,1169 @@
+//! Enhanced-quality playback through a user-installed extractor (ME-203).
+//!
+//! The receiver never ships, installs or updates extraction logic: the legal
+//! constraint in the research report is the design constraint. A host may
+//! point the receiver at an extractor program the person installed themselves
+//! (yt-dlp), and this module turns a *page link* into the best stream the
+//! player can decode:
+//!
+//! 1. ask the extractor what formats the page offers (one process, bounded
+//!    time, no shell);
+//! 2. select a format by player capability, never by site (H.264+AAC first,
+//!    HEVC/AV1 only where the player says it decodes them);
+//! 3. fetch the stream head, parse its `sidx` index (ME-201) and emit a
+//!    complete byte-range HLS playlist;
+//! 4. hand the actor that generated playlist; only the still-current actor
+//!    registers it with the loopback stream proxy (ME-202) and loads its URL.
+//!
+//! Any failure — no extractor, a timeout, unparsable output, no supported
+//! format, an unindexed stream or a rejected registration — makes the actor
+//! play the sender's original load untouched. Nothing here
+//! knows a site's name, API, signing or cookies; cookies reach the extractor
+//! only as user-supplied arguments, which this module passes through.
+//!
+//! Mobile builds keep the pure parsing and selection (they are portable) but
+//! have no extractor process seam or TLS client, so `run` always returns
+//! `ExtractorUnavailable` there.
+
+use castable_core::MediaDescriptor;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The default budget for extraction and indexing together. The process
+/// runner uses the same default so the two timeouts do not drift apart.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A future returned by [`Extractor::extract`]; boxed so the seam stays
+/// dyn-safe for hosts that inject their own implementation.
+pub type ExtractFuture<'a> = Pin<Box<dyn Future<Output = Result<Extraction, EnhanceError>> + Send + 'a>>;
+
+/// The extractor-process seam. The only implementation shipped here runs a
+/// program on this machine; a test or a host may inject its own.
+pub trait Extractor: Send + Sync {
+    /// Asks the extractor what `url` offers. `url` is a page link the
+    /// receiver was explicitly given. The future may be dropped at any
+    /// `.await` when the cast is replaced or stopped; implementations must
+    /// release the resources they own on drop, as `ProcessExtractor` does
+    /// with `kill_on_drop`.
+    fn extract<'a>(&'a self, url: &'a str) -> ExtractFuture<'a>;
+}
+
+/// What the receiver's player can decode. Selection expresses these facts,
+/// never a site: a format is eligible only when its codec family is enabled
+/// and its height fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerCapabilities {
+    /// Highest height to select; `u32::MAX` means no limit.
+    pub max_height: u32,
+    pub h264: bool,
+    pub hevc: bool,
+    pub av1: bool,
+}
+
+impl Default for PlayerCapabilities {
+    fn default() -> Self {
+        Self { max_height: 1080, h264: true, hevc: false, av1: false }
+    }
+}
+
+impl PlayerCapabilities {
+    fn supports(&self, family: CodecFamily) -> bool {
+        match family {
+            CodecFamily::H264 => self.h264,
+            CodecFamily::Hevc => self.hevc,
+            CodecFamily::Av1 => self.av1,
+            CodecFamily::Unsupported => false,
+        }
+    }
+}
+
+/// How enhanced playback is enabled. `None` on a [`crate::Config`] makes the
+/// whole feature invisible: every load plays exactly as the sender sent it.
+#[derive(Clone)]
+pub struct EnhanceConfig {
+    /// The user-installed extractor.
+    pub extractor: Arc<dyn Extractor>,
+    /// What the player can decode.
+    pub capabilities: PlayerCapabilities,
+    /// How long the whole enhancement may take before the original link plays.
+    pub timeout: Duration,
+}
+
+impl EnhanceConfig {
+    pub fn new(extractor: Arc<dyn Extractor>, capabilities: PlayerCapabilities) -> Self {
+        Self { extractor, capabilities, timeout: DEFAULT_TIMEOUT }
+    }
+}
+
+impl std::fmt::Debug for EnhanceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnhanceConfig")
+            .field("capabilities", &self.capabilities)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why enhanced playback was not possible. Every variant means the same
+/// thing to the actor: play the original load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EnhanceError {
+    /// No extractor program was found or it could not be started.
+    #[error("extractor is unavailable")]
+    ExtractorUnavailable,
+    /// The extractor or enhancement pipeline failed (for a process extractor:
+    /// it exited unsuccessfully or wrote too much).
+    #[error("extractor failed")]
+    ExtractorFailed,
+    /// The extractor did not finish in time.
+    #[error("extractor timed out")]
+    Timeout,
+    /// The extractor's output is not the JSON this module understands.
+    #[error("extractor output is not usable")]
+    Unparsable,
+    /// No offered format fits the player's capabilities.
+    #[error("no supported format")]
+    NoFormat,
+    /// A stream head could not be fetched.
+    #[error("stream head could not be fetched")]
+    Fetch,
+    /// The stream does not carry a usable `sidx` index.
+    #[error("stream is not byte-range indexed")]
+    NotIndexed,
+}
+
+/// One stream the extractor reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFormat {
+    /// Absolute http(s) URL of the stream bytes.
+    pub url: String,
+    /// Request headers the extractor says this URL needs. The proxy filters
+    /// them through its injectable allowlist at registration.
+    pub headers: Vec<(String, String)>,
+    /// The video codec string (`avc1.640032`, `hev1.1.6.L93.B0`, ...), or
+    /// `None` when the format carries no video.
+    pub video_codec: Option<String>,
+    /// The audio codec string (`mp4a.40.2`, `opus`, ...), or `None` when the
+    /// format carries no audio.
+    pub audio_codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Total bitrate in bits per second, when the extractor reports one.
+    pub bandwidth: Option<u64>,
+    /// The container extension (`mp4`, `m4v`, `webm`, ...), when known.
+    pub extension: Option<String>,
+}
+
+impl ExtractedFormat {
+    fn has_video(&self) -> bool {
+        self.video_codec.as_deref().is_some_and(|codec| !codec.eq_ignore_ascii_case("none"))
+    }
+
+    fn has_audio(&self) -> bool {
+        self.audio_codec.as_deref().is_some_and(|codec| !codec.eq_ignore_ascii_case("none"))
+    }
+
+    /// AAC is the one audio codec every player here decodes in fMP4; without
+    /// per-player audio capabilities, anything else is not a safe enhancement.
+    fn has_aac(&self) -> bool {
+        self.audio_codec.as_deref().is_some_and(|codec| codec.to_ascii_lowercase().starts_with("mp4a"))
+    }
+
+    fn video_family(&self) -> CodecFamily {
+        self.video_codec.as_deref().map_or(CodecFamily::Unsupported, codec_family)
+    }
+
+    /// Whether this URL passes the same http(s) host rule a cast URL passes.
+    /// Playlists (`m3u8`, `dash`) are excluded at parse time: byte-range
+    /// generation needs the stream bytes themselves, not another manifest.
+    fn is_direct(&self) -> bool {
+        castable_core::web_url(&self.url).is_some()
+    }
+
+    /// Byte-range generation needs fragmented MP4; a format that says it is
+    /// another container would only fail later, after a wasted fetch.
+    fn is_mp4(&self) -> bool {
+        self.extension.as_deref().is_none_or(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
+    }
+}
+
+/// What one extractor run reported.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Extraction {
+    /// The page's title, when the extractor found one.
+    pub title: Option<String>,
+    /// The streams it offered, in its own order.
+    pub formats: Vec<ExtractedFormat>,
+}
+
+impl Extraction {
+    /// Parses the extractor's JSON. Only the fields this pipeline uses are
+    /// read; unknown fields are ignored, so a newer extractor keeps working.
+    pub fn parse(bytes: &[u8]) -> Result<Self, EnhanceError> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| EnhanceError::Unparsable)?;
+        let object = value.as_object().ok_or(EnhanceError::Unparsable)?;
+        let title = object
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned);
+        let mut formats: Vec<ExtractedFormat> = object
+            .get("formats")
+            .and_then(serde_json::Value::as_array)
+            .map(|formats| formats.iter().filter_map(format_from).collect())
+            .unwrap_or_default();
+        // Single-format extractors put the stream at the top level instead.
+        if formats.is_empty() {
+            formats.extend(format_from(&value));
+        }
+        Ok(Self { title, formats })
+    }
+}
+
+/// The best stream for the player: one combined file, or a split pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    Combined(ExtractedFormat),
+    Split { video: ExtractedFormat, audio: ExtractedFormat },
+}
+
+/// Picks the best playable shape: highest resolution within
+/// `capabilities.max_height` whose video codec family is supported (an unknown
+/// height qualifies only when there is no height limit), bandwidth
+/// breaking resolution ties and H.264 breaking codec ties because it is the
+/// safest decode. Combined formats must carry AAC; a video-only format can
+/// pair with the best AAC-only format. A higher resolution that cannot make a
+/// playable shape never sinks a lower playable one; with no playable shape the
+/// original link plays.
+pub fn select(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Option<Selection> {
+    let eligible = |format: &ExtractedFormat| format.is_direct() && format.is_mp4();
+    let video_eligible = |format: &ExtractedFormat| {
+        eligible(format)
+            && format.has_video()
+            && format.height.map_or(capabilities.max_height == u32::MAX, |height| height <= capabilities.max_height)
+            && capabilities.supports(format.video_family())
+    };
+    let combined = extraction
+        .formats
+        .iter()
+        .filter(|format| video_eligible(format) && format.has_aac())
+        .max_by(|a, b| video_order(a, b));
+    let split_video = extraction
+        .formats
+        .iter()
+        .filter(|format| video_eligible(format) && !format.has_audio())
+        .max_by(|a, b| video_order(a, b));
+    let split_audio = extraction
+        .formats
+        .iter()
+        .filter(|format| eligible(format) && !format.has_video() && format.has_aac())
+        .max_by(|a, b| a.bandwidth.cmp(&b.bandwidth));
+    let split = split_video.zip(split_audio);
+    match (combined, split) {
+        (Some(combined), Some((video, audio))) if video_order(combined, video) == std::cmp::Ordering::Less => {
+            Some(Selection::Split { video: video.clone(), audio: audio.clone() })
+        }
+        // Equal quality uses the single-file shape: fewer moving parts.
+        (Some(combined), Some(_)) => Some(Selection::Combined(combined.clone())),
+        (Some(combined), None) => Some(Selection::Combined(combined.clone())),
+        (None, Some((video, audio))) => Some(Selection::Split { video: video.clone(), audio: audio.clone() }),
+        (None, None) => None,
+    }
+}
+
+/// Quality order shared by combined and split video candidates. `max_by`
+/// receives the better format for `Ordering::Greater`.
+fn video_order(a: &ExtractedFormat, b: &ExtractedFormat) -> std::cmp::Ordering {
+    let rank = |format: &ExtractedFormat| (format.height.unwrap_or(0), format.bandwidth.unwrap_or(0));
+    rank(a).cmp(&rank(b)).then_with(|| codec_rank(a.video_family()).cmp(&codec_rank(b.video_family())))
+}
+
+/// Decode-safety rank used only to break otherwise equal quality ties.
+fn codec_rank(family: CodecFamily) -> u8 {
+    match family {
+        CodecFamily::H264 => 3,
+        CodecFamily::Hevc => 2,
+        CodecFamily::Av1 => 1,
+        CodecFamily::Unsupported => 0,
+    }
+}
+
+/// Whether a load is a page link enhancement may look at. A direct media
+/// file (a known container suffix or MIME) is never touched: the research
+/// report's identity constraint says a bare file URL carries no usable video
+/// identity, and the enhancement applies only to links explicitly given as
+/// pages.
+pub fn is_page_link(media: &MediaDescriptor) -> bool {
+    media.kind == castable_core::MediaKind::Video && !media.is_live() && media.format().is_none()
+}
+
+/// What a successful enhancement hands the actor. Registration is deliberately
+/// not done here: the pipeline runs concurrently with the session, so only the
+/// actor may commit these documents after it has checked the load is still current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Enhanced {
+    /// The page's title, for a cast that arrived without one.
+    pub(crate) title: Option<String>,
+    /// The main generated playlist.
+    pub(crate) playlist: String,
+    /// Generated media playlists a split selection's main document names.
+    pub(crate) playlists: Vec<crate::proxy::GeneratedPlaylist>,
+    /// Byte sources the generated documents reference.
+    pub(crate) sources: Vec<crate::proxy::GeneratedSource>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodecFamily {
+    H264,
+    Hevc,
+    Av1,
+    Unsupported,
+}
+
+fn codec_family(codec: &str) -> CodecFamily {
+    let codec = codec.to_ascii_lowercase();
+    if codec.starts_with("avc1") || codec.starts_with("avc3") || codec.starts_with("h264") {
+        CodecFamily::H264
+    } else if codec.starts_with("hev1") || codec.starts_with("hvc1") || codec.starts_with("hevc") {
+        CodecFamily::Hevc
+    } else if codec.starts_with("av01") || codec.starts_with("av1") {
+        CodecFamily::Av1
+    } else {
+        CodecFamily::Unsupported
+    }
+}
+
+/// Reads one `formats[]` entry (or a single-format top-level object). A
+/// manifest URL (`m3u8`/`dash` protocol) is dropped here: this pipeline only
+/// indexes direct stream bytes.
+fn format_from(value: &serde_json::Value) -> Option<ExtractedFormat> {
+    let object = value.as_object()?;
+    let url = object.get("url")?.as_str()?.trim().to_owned();
+    if url.is_empty() {
+        return None;
+    }
+    if let Some(protocol) = object.get("protocol").and_then(serde_json::Value::as_str) {
+        let protocol = protocol.to_ascii_lowercase();
+        if !matches!(protocol.as_str(), "http" | "https") {
+            return None;
+        }
+    }
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case("none"))
+            .map(str::to_owned)
+    };
+    let headers = object
+        .get("http_headers")
+        .and_then(serde_json::Value::as_object)
+        .map(|headers| {
+            headers.iter().filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned()))).collect()
+        })
+        .unwrap_or_default();
+    let number = |key: &str| object.get(key).and_then(serde_json::Value::as_u64);
+    Some(ExtractedFormat {
+        url,
+        headers,
+        video_codec: text("vcodec"),
+        audio_codec: text("acodec"),
+        width: number("width").and_then(|width| u32::try_from(width).ok()),
+        height: number("height").and_then(|height| u32::try_from(height).ok()),
+        // `tbr` is kilobits per second.
+        bandwidth: object.get("tbr").and_then(serde_json::Value::as_f64).map(|tbr| (tbr * 1000.0) as u64),
+        extension: text("ext"),
+    })
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) use imp::run;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use imp::ProcessExtractor;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) async fn run(
+    _config: &EnhanceConfig,
+    _proxy: &crate::proxy::Proxy,
+    _page_url: &str,
+) -> Result<Enhanced, EnhanceError> {
+    Err(EnhanceError::ExtractorUnavailable)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod imp {
+    use super::*;
+    use crate::byterange::{self, IndexError, StreamIndex};
+    use crate::proxy::{GeneratedPlaylist, GeneratedSource, Proxy};
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    /// The first head fetch; the index sits in the first tens of kilobytes.
+    const HEAD_START: u64 = 64 * 1024;
+    /// The largest head prefix worth fetching before giving up.
+    const HEAD_MAX: u64 = 4 * 1024 * 1024;
+    const HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+    const BODY_IDLE: Duration = Duration::from_secs(10);
+    /// Extractor JSON larger than this is refused rather than buffered.
+    const STDOUT_LIMIT: usize = 8 * 1024 * 1024;
+    /// Synthetic URLs the generated multivariant playlist names. They never
+    /// resolve; the proxy serves their text from the registration.
+    const VIDEO_PLAYLIST_URL: &str = "https://generated.invalid/video.m3u8";
+    const AUDIO_PLAYLIST_URL: &str = "https://generated.invalid/audio.m3u8";
+
+    /// Runs a user-installed extractor program (in practice yt-dlp).
+    ///
+    /// The program and its extra arguments come from the host, never from a
+    /// sender. A bare program name uses the operating system's `PATH` search;
+    /// a path pins a configured location. The page URL is the only per-cast
+    /// argument and is passed after
+    /// `--` as one argv entry, never through a shell. Cookies and other login
+    /// state travel as user-supplied arguments: this module never reads or
+    /// writes them.
+    #[derive(Clone)]
+    pub struct ProcessExtractor {
+        program: PathBuf,
+        args: Vec<String>,
+        timeout: Duration,
+    }
+
+    impl std::fmt::Debug for ProcessExtractor {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // Extractor arguments are the cookie/login hook: never print them.
+            f.debug_struct("ProcessExtractor").field("program", &self.program).field("args", &self.args.len()).finish()
+        }
+    }
+
+    impl ProcessExtractor {
+        pub fn new(program: impl Into<PathBuf>, args: Vec<String>) -> Self {
+            Self { program: program.into(), args, timeout: DEFAULT_TIMEOUT }
+        }
+
+        /// How long one run may take before it is killed and the load falls
+        /// back. The pipeline's own budget is usually the same or shorter;
+        /// this inner guard still ends a hung child when the host chooses a
+        /// longer overall budget.
+        pub fn with_timeout(mut self, timeout: Duration) -> Self {
+            self.timeout = timeout;
+            self
+        }
+    }
+
+    impl Extractor for ProcessExtractor {
+        fn extract<'a>(&'a self, url: &'a str) -> ExtractFuture<'a> {
+            Box::pin(async move {
+                let run = async {
+                    let mut child = tokio::process::Command::new(&self.program)
+                        .args(&self.args)
+                        .args(["-j", "--no-playlist", "--no-warnings", "--"])
+                        .arg(url)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|_| EnhanceError::ExtractorUnavailable)?;
+                    let mut stdout = child.stdout.take().ok_or(EnhanceError::ExtractorFailed)?;
+                    let mut out = Vec::new();
+                    // One byte past the limit tells "exactly at the limit" from
+                    // "truncated at it".
+                    (&mut stdout)
+                        .take(STDOUT_LIMIT as u64 + 1)
+                        .read_to_end(&mut out)
+                        .await
+                        .map_err(|_| EnhanceError::ExtractorFailed)?;
+                    if out.len() > STDOUT_LIMIT {
+                        let _ = child.kill().await;
+                        return Err(EnhanceError::ExtractorFailed);
+                    }
+                    let status = child.wait().await.map_err(|_| EnhanceError::ExtractorFailed)?;
+                    if !status.success() {
+                        return Err(EnhanceError::ExtractorFailed);
+                    }
+                    Extraction::parse(&out)
+                };
+                // Dropping the future drops the child, and `kill_on_drop`
+                // ends it: a slow extractor never outlives its cast.
+                tokio::time::timeout(self.timeout, run).await.unwrap_or(Err(EnhanceError::Timeout))
+            })
+        }
+    }
+
+    /// One run of the whole pipeline: extract, select and index. Registration
+    /// is the actor's commit step once it knows this run is still current.
+    pub(crate) async fn run(config: &EnhanceConfig, proxy: &Proxy, page_url: &str) -> Result<Enhanced, EnhanceError> {
+        let work = async {
+            let extraction = config.extractor.extract(page_url).await?;
+            let selection = select(&extraction, &config.capabilities).ok_or(EnhanceError::NoFormat)?;
+            let prepared = prepare(proxy.client(), &selection).await?;
+            Ok(Enhanced {
+                title: extraction.title,
+                playlist: prepared.playlist,
+                playlists: prepared.playlists,
+                sources: prepared.sources,
+            })
+        };
+        // The host's budget covers indexing too: an extractor that answers but
+        // points at a stalls-forever CDN must still return the original load.
+        // Dropping the work future cancels its fetch, and the process runner's
+        // own timeout/kill_on_drop covers its child.
+        tokio::time::timeout(config.timeout, work).await.unwrap_or(Err(EnhanceError::Timeout))
+    }
+
+    #[derive(Debug)]
+    struct Prepared {
+        playlist: String,
+        playlists: Vec<GeneratedPlaylist>,
+        sources: Vec<GeneratedSource>,
+    }
+
+    async fn prepare(client: &reqwest::Client, selection: &Selection) -> Result<Prepared, EnhanceError> {
+        match selection {
+            Selection::Combined(format) => {
+                let format = with_canonical_url(format)?;
+                let index = fetch_index(client, &format).await?;
+                Ok(Prepared {
+                    playlist: byterange::media_playlist(&index, &format.url),
+                    playlists: Vec::new(),
+                    sources: vec![source(&format)],
+                })
+            }
+            Selection::Split { video, audio } => {
+                let video = with_canonical_url(video)?;
+                let audio = with_canonical_url(audio)?;
+                // The synthetic playlist names are registry keys; a byte source
+                // colliding with one would be served as the wrong document.
+                if [video.url.as_str(), audio.url.as_str()]
+                    .into_iter()
+                    .any(|url| url == VIDEO_PLAYLIST_URL || url == AUDIO_PLAYLIST_URL)
+                {
+                    return Err(EnhanceError::NoFormat);
+                }
+                // Both halves must index: half a playlist is not playable, and
+                // the original link still is.
+                let (video_index, audio_index) =
+                    tokio::try_join!(fetch_index(client, &video), fetch_index(client, &audio))?;
+                let codecs = codecs(&video, &audio);
+                let playlist = byterange::multivariant_playlist(
+                    &byterange::VideoVariant {
+                        uri: VIDEO_PLAYLIST_URL,
+                        bandwidth: bandwidth(&video, &audio),
+                        codecs: &codecs,
+                        resolution: video.width.zip(video.height),
+                    },
+                    &byterange::AudioRendition { uri: AUDIO_PLAYLIST_URL, name: "Audio" },
+                );
+                Ok(Prepared {
+                    playlist,
+                    playlists: vec![
+                        GeneratedPlaylist {
+                            url: VIDEO_PLAYLIST_URL.to_owned(),
+                            text: byterange::media_playlist(&video_index, &video.url),
+                        },
+                        GeneratedPlaylist {
+                            url: AUDIO_PLAYLIST_URL.to_owned(),
+                            text: byterange::media_playlist(&audio_index, &audio.url),
+                        },
+                    ],
+                    sources: vec![source(&video), source(&audio)],
+                })
+            }
+        }
+    }
+
+    /// The spelling the URL parser canonically fetches and the proxy registry
+    /// keys. Generated playlists must carry this encoded form, not the raw
+    /// extractor spelling: `media_playlist` performs no escaping, and the
+    /// synthetic-document collision check must compare the same key the proxy
+    /// will register.
+    fn with_canonical_url(format: &ExtractedFormat) -> Result<ExtractedFormat, EnhanceError> {
+        let mut format = format.clone();
+        let url = reqwest::Url::parse(&format.url).map_err(|_| EnhanceError::NoFormat)?;
+        format.url = url.into();
+        Ok(format)
+    }
+
+    fn source(format: &ExtractedFormat) -> GeneratedSource {
+        GeneratedSource { url: format.url.clone(), headers: format.headers.clone() }
+    }
+
+    fn bandwidth(video: &ExtractedFormat, audio: &ExtractedFormat) -> u32 {
+        let total = video.bandwidth.unwrap_or(0).saturating_add(audio.bandwidth.unwrap_or(0));
+        u32::try_from(total).unwrap_or(u32::MAX).max(1)
+    }
+
+    /// `CODECS` for the variant: the extractor's own strings when they are
+    /// safe playlist values, else the family's conventional default so a
+    /// player never receives a malformed attribute.
+    fn codecs(video: &ExtractedFormat, audio: &ExtractedFormat) -> String {
+        let video = video.video_codec.as_deref().filter(|codec| playlist_safe(codec)).unwrap_or_else(|| {
+            match video.video_family() {
+                CodecFamily::Hevc => "hvc1.1.6.L93.B0",
+                CodecFamily::Av1 => "av01.0.05M.08",
+                _ => "avc1.4d401f",
+            }
+        });
+        let audio = audio.audio_codec.as_deref().filter(|codec| playlist_safe(codec)).unwrap_or("mp4a.40.2");
+        format!("{video},{audio}")
+    }
+
+    /// A codec string is an HLS attribute value: letters, digits and the few
+    /// separators RFC 6381 uses. Anything else would end the attribute early.
+    fn playlist_safe(codec: &str) -> bool {
+        !codec.is_empty() && codec.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    }
+
+    /// Fetches the head prefix until it holds the complete `sidx` box. Only a
+    /// partial-content answer can back the generated fragment offsets: a server
+    /// ignoring `Range` would return the whole file for every nonzero fragment.
+    async fn fetch_index(client: &reqwest::Client, format: &ExtractedFormat) -> Result<StreamIndex, EnhanceError> {
+        let mut len = HEAD_START;
+        loop {
+            let head = fetch_head(client, format, len).await?;
+            match byterange::parse_stream_index(&head) {
+                Ok(index) => return Ok(index),
+                // Only a full prefix can justify asking for more: a short
+                // response means the stream ended, not that the index moved.
+                Err(IndexError::Truncated) if len < HEAD_MAX && head.len() as u64 >= len => {
+                    len = (len * 2).min(HEAD_MAX);
+                }
+                Err(_) => return Err(EnhanceError::NotIndexed),
+            }
+        }
+    }
+
+    async fn fetch_head(client: &reqwest::Client, format: &ExtractedFormat, len: u64) -> Result<Vec<u8>, EnhanceError> {
+        let mut url = reqwest::Url::parse(&format.url).map_err(|_| EnhanceError::NoFormat)?;
+        // Redirects are followed by hand here for the same reason the proxy's
+        // client disables automatic redirects: every hop gets the host rule a
+        // cast URL gets, validated against the originally extracted URL.
+        let anchor = url.clone();
+        let mut redirects = 0;
+        loop {
+            // Byte offsets are positions in the encoded representation. Asking
+            // for gzip would let transparent decompression shift every indexed byte.
+            let mut request = client
+                .get(url.clone())
+                .header(reqwest::header::RANGE, format!("bytes=0-{}", len.saturating_sub(1)))
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            for (name, value) in crate::proxy::injection_headers(&format.headers) {
+                request = request.header(name, value);
+            }
+            let mut response = tokio::time::timeout(HEAD_TIMEOUT, request.send())
+                .await
+                .map_err(|_| EnhanceError::Fetch)?
+                .map_err(|_| EnhanceError::Fetch)?;
+            match crate::proxy::redirect_location(&response, &url, &anchor) {
+                crate::proxy::RedirectLocation::NotRedirect => {}
+                crate::proxy::RedirectLocation::Target(next) => {
+                    if redirects == crate::proxy::MAX_REDIRECTS {
+                        return Err(EnhanceError::Fetch);
+                    }
+                    redirects += 1;
+                    url = next;
+                    continue;
+                }
+                crate::proxy::RedirectLocation::Invalid => return Err(EnhanceError::Fetch),
+            }
+            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(EnhanceError::Fetch);
+            }
+            let mut out = Vec::with_capacity(len as usize);
+            while (out.len() as u64) < len {
+                let chunk = tokio::time::timeout(BODY_IDLE, response.chunk())
+                    .await
+                    .map_err(|_| EnhanceError::Fetch)?
+                    .map_err(|_| EnhanceError::Fetch)?;
+                let Some(chunk) = chunk else { break };
+                let room = (len - out.len() as u64) as usize;
+                out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            if out.is_empty() {
+                return Err(EnhanceError::Fetch);
+            }
+            return Ok(out);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        /// One minimal fragmented-MP4 head: ftyp, a 64-byte moov, then a
+        /// version-1 sidx describing one fragment.
+        fn head() -> Vec<u8> {
+            let bx = |typ: &[u8; 4], payload: &[u8]| {
+                let mut out = (payload.len() as u32 + 8).to_be_bytes().to_vec();
+                out.extend_from_slice(typ);
+                out.extend_from_slice(payload);
+                out
+            };
+            let mut sidx = vec![1, 0, 0, 0];
+            sidx.extend_from_slice(&1u32.to_be_bytes());
+            sidx.extend_from_slice(&16000u32.to_be_bytes());
+            sidx.extend_from_slice(&0u64.to_be_bytes());
+            sidx.extend_from_slice(&0u64.to_be_bytes());
+            sidx.extend_from_slice(&[0, 0]);
+            sidx.extend_from_slice(&1u16.to_be_bytes());
+            sidx.extend_from_slice(&1000u32.to_be_bytes());
+            sidx.extend_from_slice(&80000u32.to_be_bytes());
+            sidx.extend_from_slice(&0u32.to_be_bytes());
+            let mut head = bx(b"ftyp", b"isom\0\0\0\0isom");
+            head.extend_from_slice(&bx(b"moov", &[7u8; 64]));
+            head.extend_from_slice(&bx(b"sidx", &sidx));
+            head
+        }
+
+        /// Serves `body` for any request, answering `206` and honouring a
+        /// `Range` prefix, so the head fetch is exercised like a real CDN.
+        fn serve(body: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let start = request
+                        .split("range: bytes=")
+                        .nth(1)
+                        .and_then(|rest| rest.split('-').next())
+                        .and_then(|start| start.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let slice = body.get(start..).unwrap_or_default();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(slice);
+                }
+            });
+            format!("http://{addr}/stream.mp4")
+        }
+
+        /// Serves `body` as one complete `200` response even when the request
+        /// asks for a range: the upstream cannot honestly back a byte-range
+        /// playlist, however well its head happens to parse.
+        fn serve_unranged(body: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                }
+            });
+            format!("http://{addr}/stream.mp4")
+        }
+
+        fn format(url: &str) -> ExtractedFormat {
+            ExtractedFormat {
+                url: url.into(),
+                headers: vec![("Referer".into(), "https://media.example.com/".into())],
+                video_codec: Some("avc1.640028".into()),
+                audio_codec: Some("none".into()),
+                width: Some(1920),
+                height: Some(1080),
+                bandwidth: Some(2_000_000),
+                extension: Some("mp4".into()),
+            }
+        }
+
+        #[tokio::test]
+        async fn fetches_the_head_and_generates_a_byte_range_playlist() {
+            let url = serve(head());
+            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url))).await.unwrap();
+            assert!(prepared.playlist.contains("#EXT-X-BYTERANGE:1000@"));
+            assert!(prepared.playlist.contains("#EXT-X-ENDLIST"));
+            assert_eq!(prepared.sources.len(), 1);
+            assert_eq!(prepared.sources[0].url, url);
+            assert!(prepared.playlists.is_empty());
+        }
+
+        #[tokio::test]
+        async fn split_streams_become_a_multivariant_playlist_with_two_documents() {
+            let video_url = serve(head());
+            let audio_url = serve(head());
+            let mut audio = format(&audio_url);
+            audio.video_codec = Some("none".into());
+            audio.audio_codec = Some("mp4a.40.2".into());
+            let selection = Selection::Split { video: format(&video_url), audio };
+            let prepared = prepare(&reqwest::Client::new(), &selection).await.unwrap();
+            assert!(prepared.playlist.contains("#EXT-X-STREAM-INF:"));
+            assert!(prepared.playlist.contains(VIDEO_PLAYLIST_URL));
+            assert!(prepared.playlist.contains(AUDIO_PLAYLIST_URL));
+            assert_eq!(prepared.playlists.len(), 2);
+            assert!(prepared.playlists.iter().all(|document| document.text.contains("#EXT-X-ENDLIST")));
+            assert_eq!(prepared.sources.len(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_stream_without_an_index_falls_back() {
+            let url = serve(b"not an mp4".to_vec());
+            let result = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url))).await;
+            assert_eq!(result.unwrap_err(), EnhanceError::NotIndexed);
+        }
+
+        #[tokio::test]
+        async fn a_head_answered_without_byte_ranges_falls_back() {
+            let url = serve_unranged(head());
+            let result = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url))).await;
+            assert_eq!(result.unwrap_err(), EnhanceError::Fetch);
+        }
+
+        #[tokio::test]
+        async fn a_split_source_colliding_with_a_generated_playlist_is_rejected() {
+            let mut video = format(VIDEO_PLAYLIST_URL);
+            video.audio_codec = None;
+            let mut audio = format("https://cdn.example.com/audio.mp4");
+            audio.video_codec = None;
+            audio.audio_codec = Some("mp4a.40.2".into());
+            let result = prepare(&reqwest::Client::new(), &Selection::Split { video, audio }).await;
+            assert_eq!(result.unwrap_err(), EnhanceError::NoFormat);
+        }
+
+        #[tokio::test]
+        async fn a_canonically_equivalent_split_source_colliding_with_a_generated_playlist_is_rejected() {
+            let mut video = format("https://GENERATED.INVALID:443/video.m3u8");
+            video.audio_codec = None;
+            let mut audio = format("https://cdn.example.com/audio.mp4");
+            audio.video_codec = None;
+            audio.audio_codec = Some("mp4a.40.2".into());
+            let result = prepare(&reqwest::Client::new(), &Selection::Split { video, audio }).await;
+            assert_eq!(result.unwrap_err(), EnhanceError::NoFormat);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_process_extractor_runs_the_program_with_the_url_as_one_argument() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let script = std::env::temp_dir().join(format!("castable-fake-extractor-{}", uuid::Uuid::new_v4()));
+            std::fs::write(
+                &script,
+                r#"#!/bin/sh
+out=""
+for arg do
+  out="$out<$arg>"
+done
+printf '{"title":"%s","formats":[]}\n' "$out"
+"#,
+            )
+            .unwrap();
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(&script, permissions).unwrap();
+
+            let extractor = ProcessExtractor::new(&script, vec!["--cookies".into(), "secret".into()]);
+            let extraction = extractor.extract("https://media.example.com/watch/one two").await.unwrap();
+            let _ = std::fs::remove_file(&script);
+            assert_eq!(
+                extraction.title.as_deref(),
+                Some("<--cookies><secret><-j><--no-playlist><--no-warnings><--><https://media.example.com/watch/one two>")
+            );
+            assert!(!format!("{extractor:?}").contains("secret"), "extractor arguments must not leak through Debug");
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_missing_program_is_unavailable() {
+            let extractor = ProcessExtractor::new("/nonexistent/castable-extractor", Vec::new());
+            assert_eq!(
+                extractor.extract("https://media.example.com/watch/1").await,
+                Err(EnhanceError::ExtractorUnavailable)
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_slow_extractor_times_out() {
+            let extractor = ProcessExtractor::new("/bin/sh", vec!["-c".into(), "sleep 5".into()])
+                .with_timeout(Duration::from_millis(50));
+            assert_eq!(extractor.extract("https://media.example.com/watch/1").await, Err(EnhanceError::Timeout));
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_failing_program_is_extractor_failed_and_bad_json_is_unparsable() {
+            let failing = ProcessExtractor::new("/bin/sh", vec!["-c".into(), "exit 3".into()]);
+            assert_eq!(failing.extract("https://media.example.com/watch/1").await, Err(EnhanceError::ExtractorFailed));
+            let garbage = ProcessExtractor::new("/bin/sh", vec!["-c".into(), "printf 'not json'".into()]);
+            assert_eq!(garbage.extract("https://media.example.com/watch/1").await, Err(EnhanceError::Unparsable));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(value: serde_json::Value) -> Result<Extraction, EnhanceError> {
+        Extraction::parse(&serde_json::to_vec(&value).unwrap())
+    }
+
+    fn format(url: &str, video: &str, audio: &str, height: u32, tbr: f64, ext: &str) -> serde_json::Value {
+        json!({
+            "url": url,
+            "vcodec": video,
+            "acodec": audio,
+            "width": height * 16 / 9,
+            "height": height,
+            "tbr": tbr,
+            "ext": ext
+        })
+    }
+
+    #[test]
+    fn parse_reads_the_fields_the_pipeline_uses_and_ignores_the_rest() {
+        let parsed = parse(json!({
+            "title": "  Sample Title  ",
+            "webpage_url": "https://media.example.com/watch/1",
+            "formats": [
+                {
+                    "url": "https://cdn.example.com/a.mp4",
+                    "vcodec": "avc1.640028",
+                    "acodec": "mp4a.40.2",
+                    "width": 1920,
+                    "height": 1080,
+                    "tbr": 2500.5,
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "http_headers": {"Referer": "https://media.example.com/watch/1", "Cookie": "secret=1"}
+                },
+                // An HLS manifest is not a direct stream and is dropped.
+                {
+                    "url": "https://cdn.example.com/master.m3u8",
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1.640028",
+                    "height": 1080
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Sample Title"));
+        assert_eq!(parsed.formats.len(), 1);
+        let format = &parsed.formats[0];
+        assert_eq!(format.url, "https://cdn.example.com/a.mp4");
+        assert_eq!(format.height, Some(1080));
+        assert_eq!(format.bandwidth, Some(2_500_500));
+        assert_eq!(format.headers.len(), 2);
+    }
+
+    #[test]
+    fn parse_rejects_malformed_output_and_accepts_a_top_level_single_format() {
+        assert_eq!(Extraction::parse(b"not json"), Err(EnhanceError::Unparsable));
+        assert_eq!(Extraction::parse(b"[]"), Err(EnhanceError::Unparsable));
+        let single = parse(json!({
+            "title": "Single",
+            "url": "https://cdn.example.com/single.mp4",
+            "vcodec": "avc1.4d401f",
+            "acodec": "mp4a.40.2",
+            "height": 720,
+            "ext": "mp4"
+        }))
+        .unwrap();
+        assert_eq!(single.formats.len(), 1);
+        assert_eq!(single.formats[0].url, "https://cdn.example.com/single.mp4");
+
+        let silent = parse(json!({
+            "url": "https://cdn.example.com/silent.mp4",
+            "vcodec": "avc1.4d401f",
+            "acodec": "none",
+            "height": 720,
+            "ext": "mp4"
+        }))
+        .unwrap();
+        assert_eq!(silent.formats[0].audio_codec, None, "extractor 'none' becomes no audio");
+    }
+
+    #[test]
+    fn selection_prefers_highest_supported_resolution_and_h264_on_ties() {
+        let extraction = parse(json!({
+            "formats": [
+                format("https://cdn.example.com/av1.mp4", "av01.0.08M.08", "mp4a.40.2", 2160, 9000.0, "mp4"),
+                format("https://cdn.example.com/hevc.mp4", "hev1.1.6.L93.B0", "mp4a.40.2", 2160, 8000.0, "mp4"),
+                format("https://cdn.example.com/h264-1080.mp4", "avc1.640028", "mp4a.40.2", 1080, 4000.0, "mp4"),
+                format("https://cdn.example.com/h264-720.mp4", "avc1.4d401f", "mp4a.40.2", 720, 5000.0, "mp4")
+            ]
+        }))
+        .unwrap();
+        // Default capabilities: H.264 up to 1080p.
+        let Some(Selection::Combined(chosen)) = select(&extraction, &PlayerCapabilities::default()) else {
+            panic!("expected a combined selection");
+        };
+        assert_eq!(chosen.height, Some(1080));
+        assert!(chosen.video_codec.as_deref().unwrap().starts_with("avc1"));
+
+        // With HEVC supported and a higher ceiling, the 2160p HEVC stream
+        // wins over the higher-bandwidth AV1 stream the player cannot decode;
+        // on an equal height/bandwidth tie H.264 is preferred over HEVC and AV1.
+        let caps = PlayerCapabilities { max_height: 2160, h264: true, hevc: true, av1: false };
+        let Some(Selection::Combined(chosen)) = select(&extraction, &caps) else {
+            panic!("expected a combined selection");
+        };
+        assert_eq!(chosen.height, Some(2160));
+        assert!(chosen.video_codec.as_deref().unwrap().starts_with("hev1"));
+
+        let tied = parse(json!({
+            "formats": [
+                format("https://cdn.example.com/av1.mp4", "av01.0.08M.08", "mp4a.40.2", 1080, 4000.0, "mp4"),
+                format("https://cdn.example.com/hevc.mp4", "hev1.1.6.L93.B0", "mp4a.40.2", 1080, 4000.0, "mp4"),
+                format("https://cdn.example.com/h264.mp4", "avc1.640028", "mp4a.40.2", 1080, 4000.0, "mp4")
+            ]
+        }))
+        .unwrap();
+        let caps = PlayerCapabilities { max_height: 1080, h264: true, hevc: true, av1: true };
+        let Some(Selection::Combined(chosen)) = select(&tied, &caps) else {
+            panic!("expected a combined selection");
+        };
+        assert!(chosen.video_codec.as_deref().unwrap().starts_with("avc1"));
+    }
+
+    #[test]
+    fn selection_pairs_video_only_with_aac_and_rejects_unsupported_or_wrong_containers() {
+        let split = parse(json!({
+            "formats": [
+                format("https://cdn.example.com/v.mp4", "avc1.640028", "none", 1080, 4000.0, "mp4"),
+                format("https://cdn.example.com/a.webm", "none", "opus", 0, 160.0, "webm"),
+                format("https://cdn.example.com/a.mp4", "none", "mp4a.40.2", 0, 128.0, "mp4"),
+                format("https://cdn.example.com/v.webm", "vp9", "none", 1080, 4000.0, "webm")
+            ]
+        }))
+        .unwrap();
+        let Some(Selection::Split { video, audio }) = select(&split, &PlayerCapabilities::default()) else {
+            panic!("expected a split selection");
+        };
+        assert!(video.url.ends_with("/v.mp4"));
+        assert!(audio.url.ends_with("/a.mp4"), "AAC MP4 beats opus WebM");
+
+        // A video-only winner with no usable audio cannot be played as split.
+        let no_audio = parse(json!({
+            "formats": [format("https://cdn.example.com/v.mp4", "avc1.640028", "none", 1080, 4000.0, "mp4")]
+        }))
+        .unwrap();
+        assert_eq!(select(&no_audio, &PlayerCapabilities::default()), None);
+
+        // No H.264/HEVC/AV1 support means no video format is eligible.
+        let none = parse(json!({
+            "formats": [format("https://cdn.example.com/v.mp4", "avc1.640028", "mp4a.40.2", 1080, 4000.0, "mp4")]
+        }))
+        .unwrap();
+        let caps = PlayerCapabilities { max_height: 1080, h264: false, hevc: false, av1: false };
+        assert_eq!(select(&none, &caps), None);
+    }
+
+    #[test]
+    fn selection_uses_the_best_playable_format_not_the_best_unusable_video() {
+        let extraction = parse(json!({
+            "formats": [
+                format("https://cdn.example.com/1080-video-only.mp4", "avc1.640028", "none", 1080, 5000.0, "mp4"),
+                format("https://cdn.example.com/720-aac.mp4", "avc1.4d401f", "mp4a.40.2", 720, 2500.0, "mp4")
+            ]
+        }))
+        .unwrap();
+        let Some(Selection::Combined(chosen)) = select(&extraction, &PlayerCapabilities::default()) else {
+            panic!("expected the playable combined format");
+        };
+        assert_eq!(chosen.height, Some(720), "an unusable video-only winner must not sink the load");
+    }
+
+    #[test]
+    fn a_higher_quality_playable_split_beats_a_lower_combined_file() {
+        let extraction = parse(json!({
+            "formats": [
+                format("https://cdn.example.com/1080-video.mp4", "avc1.640028", "none", 1080, 5000.0, "mp4"),
+                format("https://cdn.example.com/audio.mp4", "none", "mp4a.40.2", 0, 128.0, "mp4"),
+                format("https://cdn.example.com/720-combined.mp4", "avc1.4d401f", "mp4a.40.2", 720, 2500.0, "mp4")
+            ]
+        }))
+        .unwrap();
+        let Some(Selection::Split { video, audio }) = select(&extraction, &PlayerCapabilities::default()) else {
+            panic!("expected the playable split pair");
+        };
+        assert_eq!(video.height, Some(1080));
+        assert!(audio.audio_codec.as_deref().is_some_and(|codec| codec.starts_with("mp4a")));
+    }
+
+    #[test]
+    fn selection_requires_aac_audio() {
+        let extraction = parse(json!({
+            "formats": [
+                format("https://cdn.example.com/1080-opus.mp4", "avc1.640028", "opus", 1080, 5000.0, "mp4"),
+                format("https://cdn.example.com/1080-video-only.mp4", "avc1.640028", "none", 1080, 5000.0, "mp4"),
+                format("https://cdn.example.com/opus-audio.mp4", "none", "opus", 0, 256.0, "mp4"),
+                format("https://cdn.example.com/720-aac.mp4", "avc1.4d401f", "mp4a.40.2", 720, 2500.0, "mp4")
+            ]
+        }))
+        .unwrap();
+        let Some(Selection::Combined(chosen)) = select(&extraction, &PlayerCapabilities::default()) else {
+            panic!("expected the AAC combined format");
+        };
+        assert_eq!(chosen.height, Some(720));
+
+        let opus_only = parse(json!({
+            "formats": [
+                format("https://cdn.example.com/video-only.mp4", "avc1.640028", "none", 1080, 5000.0, "mp4"),
+                format("https://cdn.example.com/opus-audio.mp4", "none", "opus", 0, 256.0, "mp4")
+            ]
+        }))
+        .unwrap();
+        assert_eq!(select(&opus_only, &PlayerCapabilities::default()), None);
+    }
+
+    #[test]
+    fn selection_rejects_streams_the_cast_host_rule_refuses() {
+        let extraction = parse(json!({
+            "formats": [format("http://127.0.0.1:9/v.mp4", "avc1.640028", "mp4a.40.2", 1080, 4000.0, "mp4")]
+        }))
+        .unwrap();
+        assert_eq!(select(&extraction, &PlayerCapabilities::default()), None);
+    }
+
+    #[test]
+    fn a_bounded_player_rejects_a_video_whose_height_is_unknown() {
+        let mut unknown =
+            format("https://cdn.example.com/unknown.mp4", "avc1.640028", "mp4a.40.2", 1080, 4000.0, "mp4");
+        unknown.as_object_mut().unwrap().remove("height");
+        let extraction = parse(json!({ "formats": [unknown] })).unwrap();
+        assert_eq!(select(&extraction, &PlayerCapabilities::default()), None);
+
+        let uncapped = PlayerCapabilities { max_height: u32::MAX, ..PlayerCapabilities::default() };
+        assert!(matches!(select(&extraction, &uncapped), Some(Selection::Combined(_))));
+    }
+
+    #[test]
+    fn page_links_exclude_direct_files_live_streams_and_non_video_media() {
+        use castable_core::{Delivery, MediaDescriptor, MediaKind};
+
+        assert!(is_page_link(&MediaDescriptor::video("https://media.example.com/watch/episode")));
+        assert!(!is_page_link(&MediaDescriptor::video("https://media.example.com/movie.mp4")));
+        assert!(!is_page_link(&MediaDescriptor::video("https://media.example.com/index.m3u8")));
+        assert!(!is_page_link(&MediaDescriptor::from_url_and_mime(
+            "https://media.example.com/watch/episode",
+            Some("video/mp4".into())
+        )));
+        let mut live = MediaDescriptor::video("https://media.example.com/watch/live");
+        live.delivery = Delivery::Live;
+        assert!(!is_page_link(&live));
+        let mut audio = MediaDescriptor::video("https://media.example.com/watch/track");
+        audio.kind = MediaKind::Audio;
+        assert!(!is_page_link(&audio));
+    }
+}

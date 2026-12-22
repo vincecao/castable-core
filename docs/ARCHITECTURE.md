@@ -55,6 +55,8 @@ flowchart TB
     sender[Sender<br/>Typed input from another adapter]
     fcast[fcast.rs<br/>optional FCast v2 adapter]
     actor[actor.rs<br/>owns the Session]
+    proxy[proxy.rs · byterange.rs<br/>loopback proxy, byte-range playlists]
+    enhance[enhance.rs<br/>user-installed extractor pipeline]
     seam[player.rs<br/>Player trait]
   end
   subgraph players["crates/castable-players — PLAYERS"]
@@ -411,8 +413,12 @@ Security review (recorded with ME-117):
   directly and in-process only, the byte sources of a playlist the receiver generated
   itself (`Handle::activate_generated` — no sender, DLNA or screen route reaches it, and a
   load carrying the proxy's own live URL passes through `apply` untouched, since the
-  ineligible-load revoke would otherwise kill the registration it needs). A request names a
-  per-cast token and an index, never a URL, so the proxy is not an arbitrary fetcher.
+  ineligible-load revoke would otherwise kill the registration it needs). `Handle::activate_generated_playlists`
+  adds generated sub-playlists (ME-203 split video+audio): their URLs are served locally as
+  `GeneratedEntry` documents and never fetched, and generated documents are rewritten with
+  `same_host = false` so a relative reference joins to nothing fetchable rather than the
+  proxy's loopback base. A request names a per-cast token and an index, never a URL, so the
+  proxy is not an arbitrary fetcher.
 - Playlist-referenced URLs and redirect hops must pass `web_url` (http/https, host not
   this computer in any spelling) or stay on the referencing host, so a public playlist
   cannot make the receiver fetch its own loopback services. The upstream HTTP client uses
@@ -444,12 +450,15 @@ Security review (recorded with ME-117):
   can carry, first occurrence winning. Everything else (Cookie, Authorization, Host,
   hop-by-hop names) never enters a session, and the player's own headers never join the
   registered set: the same upstream request carries the registered headers, the range
-  family a seek needs, and at most a player User-Agent fallback. A generated source must
+  family a seek needs, and at most a player User-Agent fallback. A ranged upstream
+  request asks for identity content coding, since transparent decompression would
+  invalidate the range positions while playlist responses may still arrive
+  gzip-compressed. A generated source must
   pass the same `web_url` cast rule as a cast URL or the whole registration is rejected
   with the live session untouched, and the registry bounds are checked up front so
-  registration cannot evict its own sources. Turning the returned loopback URL into a load
-  in the shared session is the enhancement pipeline's job (ME-203); ME-202 provides the
-  registration and serving primitives.
+  registration cannot evict its own sources. The enhancement pipeline (ME-203) uses these
+  primitives only at the actor's commit point, after the answer has been proved current;
+  ME-202 provides the registration and serving primitives.
 
 Unlabelled URLs (no `.ts`, `.m2ts`, `.mts` or `.m3u8` suffix and no MPEG-TS/HLS MIME hint)
 are not proxied: core cannot label them without spending a one-shot sender URL on a probe,
@@ -460,7 +469,7 @@ standalone TS.
 
 ### Byte-range playlist generation (ME-201)
 
-`byterange` in `castable-net` is a small pure building block, not yet wired to any session.
+`byterange` in `castable-net` is a small pure building block.
 Some streaming sources serve one long fragmented-MP4 file per stream, indexed by the file's
 own `sidx` box — the byte length and duration of every fragment, in the file head.
 `parse_stream_index` reads that layout out of a fetched head (bytes in, structure out; no
@@ -468,10 +477,99 @@ network), and `media_playlist` / `multivariant_playlist` emit complete HLS versi
 playlists that reference the source bytes directly: `EXT-X-MAP` for the initialization
 section, one `EXT-X-BYTERANGE` entry per fragment, always `EXT-X-ENDLIST` — a playlist that
 grows while playing is treated as live, and a live join rejects seeks. Nothing is remuxed
-or copied. The intended consumer is enhanced-quality playback through user-installed
-extractors (research: castable-universal `docs/research/2026-12-high-res-casting-report.md`),
+or copied. The consumer is enhanced-quality playback through user-installed extractors
+(ME-203, below, and research: castable-universal `docs/research/2026-12-high-res-casting-report.md`),
 where the playlists are served through the loopback proxy; the module itself is generic
 MP4-box arithmetic and knows nothing about where media came from.
+
+### Enhanced page-link playback (ME-203)
+
+The legal boundary is the design boundary: the receiver never ships, installs or updates
+extraction logic, and `enhance.rs` contains no site-specific code. A host may inject an
+`Extractor` (`EnhanceConfig { extractor, capabilities, timeout }` on `Config::enhance`;
+default `None` makes the feature invisible). The desktop implementation `ProcessExtractor`
+runs a user-installed program (in practice yt-dlp, either a bare name the OS finds on
+`PATH` or a host-configured path) with `-j --no-playlist --no-warnings -- <url>`,
+no shell, one argv entry for the page URL, an 8 MiB stdout cap and `kill_on_drop`; the
+configured timeout covers the whole extract/index pipeline, so a stalled CDN cannot hold
+the original load hostage either. Cookies and login state reach the extractor only as
+user-supplied arguments; this module never reads or writes them. A missing binary is
+just a failed run; absent config means the gate never runs. Mobile ignores `enhance`
+(no process seam or TLS client) and `run` returns `ExtractorUnavailable`.
+
+Only an explicitly given page link is a candidate: `is_page_link` requires a non-live video
+whose descriptor has no known format/MIME and is not already proxy-owned. Sender direct-file
+loads are never rewritten (the identity constraint), and a load needs both `enhance` and the
+proxy to enter the gate.
+
+The pipeline is one direction shared by every input venue (local extractor now; the
+phone-extracted bundle of ME-204 later): extractor JSON (`Extraction::parse`) →
+capability selection (`select`: only direct http(s) MP4/MOV/M4V format URLs passing the
+cast host rule, with an enabled video codec family and height inside `PlayerCapabilities`
+(an unknown height qualifies only when the host sets no limit); highest `(height,
+bandwidth)`, H.264 winning ties. Combined audio must be AAC, and a video-only
+candidate may pair with the best AAC-only audio as a split stream; a higher quality
+candidate that cannot make a playable shape never sinks a lower playable one) →
+canonicalize the selected format URLs with the same `reqwest::Url` spelling the proxy
+registry keys (so generated playlist URIs are encoded and synthetic-document collision
+checks compare the keys registration will really use) →
+fetch the stream head through the proxy's loopback-shielded client with only the
+allowlisted extractor headers and `Range: bytes=0-{len-1}`, asking for identity content
+coding because byte offsets belong to the encoded representation and requiring `206
+Partial Content` because a range-ignoring upstream cannot serve nonzero fragment offsets,
+following at most five redirects by hand with the same per-hop host rule the proxy applies
+(64 KiB doubling to 4 MiB on truncation) → parse the `sidx` index → emit `byterange::media_playlist` (combined) or a
+`byterange::multivariant_playlist` naming two receiver-generated sub-playlists at
+`https://generated.invalid/video.m3u8` / `audio.m3u8`. The pipeline stops there: it is
+concurrent with the session and must not commit side effects. Only the actor, after
+accepting the answer as still current, registers the documents through
+`activate_generated_playlists` and loads the returned loopback URL with the HLS MIME.
+
+**The actor's load gate.** The session is not changed: it enters `Loading` and produces
+`Load { gen, media }` exactly as before. Only in `actor.rs::dispatch` does a candidate page
+link get withheld:
+
+```mermaid
+sequenceDiagram
+  participant Phone
+  participant Actor as actor.rs
+  participant Core as Session (core)
+  participant Player
+  participant Pipeline as enhance::run
+  Phone->>Actor: SetAVTransportURI(page link)
+  Actor->>Core: handle(SetUri)
+  Core-->>Actor: Loading + Load{gen, media}
+  Actor->>Actor: gate: page link, enhance set, proxy present?
+  alt candidate, withheld
+    Actor->>Player: Stop (silence replaced media)
+    Actor->>Actor: revoke the replaced proxy session
+    Actor->>Pipeline: spawn extract → select → head → sidx (no registration)
+    Pipeline-->>Actor: Msg::Enhanced{id, gen, result}
+    alt Ok
+      Actor->>Actor: register generated playlist, still inside the accepted turn
+      Actor->>Player: Load loopback playlist (HLS MIME, extractor title or the original display title if empty)
+    else any error
+      Actor->>Player: Load original descriptor, untouched
+    end
+  else direct file, no proxy, or no enhance config
+    Actor->>Player: Load as produced by the session
+  end
+```
+
+Every failure — unavailable/failed/timed-out extractor, unparsable JSON, no supported
+format, head fetch failure, missing/unusable `sidx`, registration rejection, or proxy
+unavailable — forwards the sender's original load unchanged and never re-enters the gate
+(the resolved dispatch passes `enhance = false`). Reset is total: only one load is ever
+pending, and a newer load, `Stop`, `Close` or receiver shutdown aborts its
+extraction/indexing task; the monotonically increasing attempt id also makes an answer
+already in flight unrecognisable and dropped. A successful in-process generated
+activation is a replacement commit too and retires a pending enhancement, while a
+rejected activation leaves it untouched. Because the unregistered generated documents
+are only data until that check, a stale answer cannot replace the proxy session a newer cast owns. On success the
+generated URL is already proxy-owned, so `apply` passes it through without revoking the
+registration it needs. There is no session state or transition change; the statechart and
+`models/system` traces stay as they were, with the gate living entirely on the actor's
+command output boundary.
 
 ## 5. Players
 
@@ -713,6 +811,10 @@ for example `RUST_LOG=castable_net=debug`.
 | `screen press` / `screen press refused` | `command`, `gen` (+ `code`, `error` when refused) |
 | `key does nothing now` | `key` (its control-line name), `reason` (`Renderer::key_refusal`: "nothing is playing", "already the fastest speed"…) |
 | `transport` | `from`, `to`, `gen` |
+| `enhancement task failed` | `gen`, `panic` |
+| `enhancement finished` | `gen`, `elapsed_ms`, `ok` (page URLs are never logged) |
+| `load enhanced` | `gen` |
+| `enhancement fell back to the original load` | `gen`, `reason` |
 | `subscribed` / `unsubscribed` | `service`, `sid`, `renew`, `timeout_s` |
 | HTTP request (debug) | `peer`, `method`, `path`, `status`, `elapsed_us` |
 
@@ -777,7 +879,7 @@ player programs), `shell-words` (player command lines; on Windows put paths in s
 
 | Check | Covers |
 | --- | --- |
-| `cargo test` | Unit tests, the session model test, loopback end-to-end (`castable-net/tests/e2e.rs`), fixtures |
+| `cargo test` | Unit tests, the session model test, loopback end-to-end (`castable-net/tests/e2e.rs`), the enhanced page-link acceptance suite (`castable-net/tests/enhance.rs`), fixtures |
 | `cargo test -p castable-net --features fcast` | The optional FCast adapter's framing, validation, shared-player, reconnect and DLNA-handoff cases |
 | TLC on `fixed.cfg` / `naive.cfg` | `fixed` must pass, `naive` must fail (proves the model can catch the bugs) |
 | TLC on `models/system/*.cfg` | The whole system end to end (phone, core, screen, player, queues): `current-*` must pass, `before-fixes-*` must fail |
