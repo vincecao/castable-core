@@ -444,10 +444,11 @@ pub struct ScreenCommand {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
-    /// A trusted sender transition for the reducer. Because the input carries no
-    /// sender identity, callers outside the session must use [`Session::sender_command`]
-    /// instead of constructing this variant themselves.
-    Sender(SenderCommand),
+    /// From a sender, carrying the ownership identity it speaks as.
+    Sender {
+        sender: SenderOwner,
+        command: SenderCommand,
+    },
     /// From the receiver's screen; dropped if its cast has been replaced.
     Screen(ScreenCommand),
     Player(PlayerEvent),
@@ -626,25 +627,12 @@ impl Session {
     }
 
     /// Applies a transport command as `sender`, enforcing media admission and
-    /// current-cast ownership. A valid load always takes over and names its
-    /// sender as the new owner; every other transport command requires that
-    /// sender to own the cast, unless the cast is ownerless and communal.
-    pub fn sender_command(
-        &mut self,
-        sender: SenderOwner,
-        mut command: SenderCommand,
-    ) -> Result<Outcome, PlaybackError> {
-        if let SenderCommand::SetUri(media) = &mut command {
-            admit_media(media)?;
-            let outcome = self.handle(Input::Sender(command))?;
-            self.owner = Some(sender);
-            Ok(outcome)
-        } else {
-            if self.owned_by_other_than(&sender) {
-                return Err(PlaybackError::NotOwner);
-            }
-            self.handle(Input::Sender(command))
-        }
+    /// current-cast ownership. This is the narrow sender entry point over
+    /// [`Session::handle`]. A valid load always takes over and names its sender
+    /// as the new owner; every other transport command requires that sender to
+    /// own the cast, unless the cast is ownerless and communal.
+    pub fn sender_command(&mut self, sender: SenderOwner, command: SenderCommand) -> Result<Outcome, PlaybackError> {
+        self.handle(Input::Sender { sender, command })
     }
 
     /// Whether another sender owns the current cast. An ownerless cast — the
@@ -694,22 +682,32 @@ impl Session {
         Outcome { commands, changed }
     }
 
-    /// Applies trusted reducer input. `Input::Sender` commands given here
-    /// bypass media admission and ownership, because the input carries no
-    /// sender identity; use [`Session::sender_command`] for them instead.
-    /// Screen and player inputs carry enough context to remain safe here.
-    pub fn handle(&mut self, input: Input) -> Result<Outcome, PlaybackError> {
+    /// Applies reducer input. Sender input carries its ownership identity, so
+    /// media admission and ownership are enforced here as well as through
+    /// [`Session::sender_command`].
+    pub fn handle(&mut self, mut input: Input) -> Result<Outcome, PlaybackError> {
+        if let Input::Sender { sender, command } = &mut input {
+            if let SenderCommand::SetUri(media) = command {
+                admit_media(media)?;
+            } else if self.owned_by_other_than(sender) {
+                return Err(PlaybackError::NotOwner);
+            }
+        }
+
         let before = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         let current_gen = self.cast().map(|cast| cast.gen);
-        let replaces_cast = matches!(input, Input::Sender(SenderCommand::SetUri(_)));
+        let takes_over = match &input {
+            Input::Sender { sender, command: SenderCommand::SetUri(_) } => Some(sender.clone()),
+            _ => None,
+        };
         let stop = match &input {
-            Input::Sender(SenderCommand::Stop) => true,
+            Input::Sender { command: SenderCommand::Stop, .. } => true,
             Input::Screen(ScreenCommand { gen, command: ScreenAction::Stop }) => current_gen == Some(*gen),
             _ => false,
         };
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
         let (phase, result) = match input {
-            Input::Sender(cmd) => phase.on_sender(cmd, &mut self.last_gen),
+            Input::Sender { command, .. } => phase.on_sender(command, &mut self.last_gen),
             // A press made on a cast that has since been replaced is dropped:
             // it was meant for a video that is no longer there.
             Input::Screen(press) if phase.cast().map(|c| c.gen) != Some(press.gen) => (phase, Ok(vec![])),
@@ -722,8 +720,11 @@ impl Session {
         // A refusal hands the phase back unchanged, so there is nothing to restore.
         self.phase = phase;
         let commands = result?;
-        if replaces_cast || self.cast().is_none() {
+        if takes_over.is_some() || self.cast().is_none() {
             self.owner = None;
+        }
+        if let Some(sender) = takes_over {
+            self.owner = Some(sender);
         }
         if self.cast().map(|cast| cast.gen) != current_gen {
             self.route_retry_cancelled = false;

@@ -136,9 +136,9 @@ DLNA, player events and local controls. A command reply confirms the actor accep
 and queued its effects. The player reports load completion or failure later. SOAP and DIDL-Lite
 parsing, GENA notifications, SSDP and UPnP faults stay in the DLNA adapter. Both paths admit only
 supported web URLs, discard sender-supplied request headers and drop invalid artwork or subtitle URLs.
-Inside the core, `Session::sender_command` is that enforcing boundary; `Session::handle` is for
-screen and player inputs and trusted reducer tests, because an `Input::Sender` value carries no
-sender identity.
+Inside the core, sender identity is part of `Input::Sender`, so `Session::handle` enforces the
+same boundary for every reducer input. `Session::sender_command` is the narrow convenience entry
+point sender adapters use for transport commands.
 
 A valid load takes over the single session in actor order. An invalid load leaves the current owner
 and playback intact. Play, pause, seek and stop require ownership. Stop retains the current media and

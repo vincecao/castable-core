@@ -13,6 +13,10 @@ fn screen(s: &Session, volume: u8, muted: bool, sleep_ends_at_ms: Option<u64>) -
     serde_json::to_value(ReceiverView { session: s.view(), volume, muted, sleep_ends_at_ms }).unwrap()
 }
 
+fn anonymous_sender(command: SenderCommand) -> Input {
+    Input::Sender { sender: SenderOwner::Anonymous, command }
+}
+
 fn views() -> String {
     let mut s = Session::new();
     let mut out = vec![screen(&s, 50, false, None)];
@@ -24,8 +28,8 @@ fn views() -> String {
         s.handle(input).unwrap();
         out.push(screen(s, 50, false, None));
     };
-    step(&mut s, &mut out, Input::Sender(SenderCommand::SetUri(media)));
-    step(&mut s, &mut out, Input::Sender(SenderCommand::Play));
+    step(&mut s, &mut out, anonymous_sender(SenderCommand::SetUri(media)));
+    step(&mut s, &mut out, anonymous_sender(SenderCommand::Play));
     step(
         &mut s,
         &mut out,
@@ -45,7 +49,7 @@ fn views() -> String {
         }),
     );
     step(&mut s, &mut out, Input::Screen(ScreenCommand { gen: Gen(1), command: ScreenAction::SetRate { rate: 1.5 } }));
-    step(&mut s, &mut out, Input::Sender(SenderCommand::Pause));
+    step(&mut s, &mut out, anonymous_sender(SenderCommand::Pause));
     // Paused at night: the volume turned down and a sleep timer on (2026-01-01 00:30 UTC).
     s.handle(Input::Screen(ScreenCommand {
         gen: Gen(1),
@@ -53,7 +57,7 @@ fn views() -> String {
     }))
     .unwrap();
     out.push(screen(&s, 20, false, Some(1_767_227_400_000)));
-    step(&mut s, &mut out, Input::Sender(SenderCommand::Stop));
+    step(&mut s, &mut out, anonymous_sender(SenderCommand::Stop));
     step(
         &mut s,
         &mut out,
@@ -66,16 +70,16 @@ fn views() -> String {
     let mut live = MediaDescriptor::video("http://192.0.2.10/news.m3u8");
     live.title = Some("Evening news".into());
     live.delivery = Delivery::Live;
-    step(&mut s, &mut out, Input::Sender(SenderCommand::SetUri(live)));
-    step(&mut s, &mut out, Input::Sender(SenderCommand::Play));
+    step(&mut s, &mut out, anonymous_sender(SenderCommand::SetUri(live)));
+    step(&mut s, &mut out, anonymous_sender(SenderCommand::Play));
     step(&mut s, &mut out, Input::Player(PlayerEvent::Loaded { gen: Gen(2), duration: None }));
     // TS remux with a growing end estimate; the preview shows elapsed time plus the sender's declared total.
     let mut sequential = MediaDescriptor::video("http://192.0.2.10/converted.ts");
     sequential.title = Some("Converted stream".into());
     sequential.duration = Some(Duration::from_secs(1500));
     for input in [
-        Input::Sender(SenderCommand::SetUri(sequential)),
-        Input::Sender(SenderCommand::Play),
+        anonymous_sender(SenderCommand::SetUri(sequential)),
+        anonymous_sender(SenderCommand::Play),
         Input::Player(PlayerEvent::Loaded { gen: Gen(3), duration: Some(Duration::from_secs(40)) }),
         Input::Player(PlayerEvent::Seekability { gen: Gen(3), seekable: false }),
         Input::Player(PlayerEvent::BufferedSeekRanges {

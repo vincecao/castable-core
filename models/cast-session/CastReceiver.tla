@@ -96,10 +96,12 @@ SenderStops(s) ==
 
 \* Dropping an identified connection releases only its current ownership claim.
 \* Playback continues; with owner = NoOwner the cast is communal again. A disconnect
-\* from a sender already replaced by a takeover changes nothing. DLNA's shared
-\* anonymous owner has no connection identity and so has no Disconnect action.
+\* from a sender already replaced by a takeover has no transition, which is the
+\* model's no-op. DLNA's shared anonymous owner has no connection identity and so
+\* has no Disconnect action.
 Disconnect(s) ==
-  /\ owner' = IF owner = s THEN NoOwner ELSE owner
+  /\ owner = s
+  /\ owner' = NoOwner
   /\ UNCHANGED <<uri, state, inflight, shown, playing, asked, sent>>
 
 LoadDone(c) ==

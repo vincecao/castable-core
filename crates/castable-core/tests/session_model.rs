@@ -39,7 +39,11 @@ impl FakePlayer {
                 self.playing = true;
             }
             PlayerCommand::Pause => self.playing = false,
-            PlayerCommand::Close => {}
+            PlayerCommand::Close => {
+                self.loading = None;
+                self.shown = None;
+                self.playing = false;
+            }
             PlayerCommand::Stop => {
                 self.playing = false;
                 self.loading = None;
@@ -118,8 +122,8 @@ impl Senders {
     }
 }
 
-/// Harness inputs differ from the session's trusted `Input` in one way: sender
-/// commands carry the identity the enforcing entry point needs.
+/// Harness inputs mirror the session's `Input`, with senders given as keys the
+/// harness maps to stable `SenderOwner` values, plus sender disconnects.
 #[derive(Debug, Clone)]
 enum TestInput {
     Sender { sender: SenderKey, command: SenderCommand },
@@ -153,12 +157,12 @@ impl World {
         }
     }
 
-    fn send(&mut self, input: TestInput) -> Result<(), PlaybackError> {
+    fn send(&mut self, input: TestInput) -> Result<Outcome, PlaybackError> {
         if let TestInput::Player(ev) = &input {
             self.player.emit(ev);
         }
         if let TestInput::Disconnect(sender) = input {
-            return self.disconnect(sender);
+            return self.disconnect(sender).map(|_| Outcome::default());
         }
 
         let before = self.session.phase().clone();
@@ -190,13 +194,14 @@ impl World {
             TestInput::Player(event) => self.session.handle(Input::Player(event)),
             TestInput::Disconnect(_) => unreachable!("disconnects return before the reducer"),
         };
-        match result {
+        let out = match result {
             Ok(out) => {
                 assert!(!not_owner, "a non-owner command was accepted");
                 assert!(!invalid_load, "an invalid load was admitted");
                 for c in &out.commands {
                     self.player.apply(c);
                 }
+                out
             }
             Err(e) => {
                 assert_eq!(self.session.phase(), &before, "an error must leave the session unchanged");
@@ -217,7 +222,7 @@ impl World {
                 }
                 return Err(e);
             }
-        }
+        };
 
         if let TestInput::Sender { sender, command: SenderCommand::SetUri(_) } = &input {
             self.expected_owner = Some(*sender);
@@ -226,7 +231,7 @@ impl World {
             self.expected_owner = None;
         }
         self.track_intent(&input, screen_intent);
-        Ok(())
+        Ok(out)
     }
 
     fn disconnect(&mut self, sender: SenderKey) -> Result<(), PlaybackError> {
@@ -348,6 +353,7 @@ impl World {
             // (stale ones are made on a cast that has since been replaced).
             v.push(TestInput::Screen(ScreenCommand { gen, command: ScreenAction::Play }));
             v.push(TestInput::Screen(ScreenCommand { gen, command: ScreenAction::Pause }));
+            v.push(TestInput::Screen(ScreenCommand { gen, command: ScreenAction::Close }));
         }
         v
     }
@@ -544,6 +550,34 @@ fn sender_takeover_disconnect_and_communal_control_follow_the_ownership_matrix()
 }
 
 #[test]
+fn direct_sender_input_enforces_the_same_boundary() {
+    let mut w = World::new();
+    w.send(cast_as(SenderKey::First, "https://media.example.com/first.mp4")).unwrap();
+    let second = w.senders.owner(SenderKey::Second);
+
+    assert_eq!(
+        w.session.handle(Input::Sender { sender: second.clone(), command: SenderCommand::Pause }),
+        Err(PlaybackError::NotOwner)
+    );
+    assert_eq!(
+        w.session.handle(Input::Sender {
+            sender: second.clone(),
+            command: SenderCommand::SetUri(MediaDescriptor::video("http://127.0.0.1/private.mp4")),
+        }),
+        Err(PlaybackError::InvalidArgs)
+    );
+    assert_eq!(w.session.owner().cloned(), Some(w.senders.owner(SenderKey::First)));
+
+    w.session
+        .handle(Input::Sender {
+            sender: second,
+            command: SenderCommand::SetUri(MediaDescriptor::video("https://media.example.com/second.mp4")),
+        })
+        .unwrap();
+    assert_eq!(w.session.owner().cloned(), Some(w.senders.owner(SenderKey::Second)));
+}
+
+#[test]
 fn admission_canonicalizes_media_before_it_reaches_the_player() {
     let mut w = World::new();
     let mut media = MediaDescriptor::video("  https://media.example.com/admitted.mp4  ");
@@ -646,20 +680,21 @@ fn every_input_sequence_keeps_the_rules() {
     assert!(seen.len() > 20, "the search should reach many states");
 }
 
-fn press(gen: u64, command: ScreenAction) -> Input {
-    Input::Screen(ScreenCommand { gen: Gen(gen), command })
+fn press(gen: u64, command: ScreenAction) -> TestInput {
+    TestInput::Screen(ScreenCommand { gen: Gen(gen), command })
 }
 
 #[test]
 fn the_back_button_returns_to_waiting_and_stops_the_player() {
     let mut w = replay(vec![cast_as(SenderKey::First, "https://media.example.com/1.mp4"), loaded(1)]);
-    let out = w.session.handle(press(1, ScreenAction::Close)).unwrap();
+    let out = w.send(press(1, ScreenAction::Close)).unwrap();
     assert_eq!(out.commands, vec![PlayerCommand::Stop, PlayerCommand::Close]);
     assert!(out.changed, "phones see the media go away");
     assert_eq!(w.session.phase(), &Phase::Idle);
     assert_eq!(w.session.owner(), None, "closing the cast clears ownership");
+    assert_eq!(w.broken_rule(), None);
     // Nothing to stop the second time.
-    assert!(w.session.handle(press(1, ScreenAction::Close)).unwrap().commands.is_empty());
+    assert!(w.send(press(1, ScreenAction::Close)).unwrap().commands.is_empty());
 }
 
 #[test]
@@ -682,10 +717,10 @@ fn download_speed_follows_the_cast_and_clears_when_unavailable() {
 #[test]
 fn speed_and_tracks_are_set_on_loaded_media() {
     let mut w = replay(vec![cast("https://media.example.com/1.mp4"), loaded(1)]);
-    let out = w.session.handle(press(1, ScreenAction::SetRate { rate: 1.5 })).unwrap();
+    let out = w.send(press(1, ScreenAction::SetRate { rate: 1.5 })).unwrap();
     assert_eq!(out.commands, vec![PlayerCommand::SetRate { rate: 1.5 }]);
     assert_eq!(w.session.cast().unwrap().rate, 1.5);
-    assert_eq!(w.session.handle(press(1, ScreenAction::SetRate { rate: 9.0 })), Err(PlaybackError::InvalidArgs));
+    assert_eq!(w.send(press(1, ScreenAction::SetRate { rate: 9.0 })), Err(PlaybackError::InvalidArgs));
 
     let track = |id: &str, selected| MediaTrack {
         id: id.into(),
@@ -703,7 +738,7 @@ fn speed_and_tracks_are_set_on_loaded_media() {
         .handle(Input::Player(PlayerEvent::Tracks { gen: Gen(1), tracks: vec![track("1", true), track("2", false)] }))
         .unwrap();
     let pick = ScreenAction::SelectTrack { kind: TrackKind::Audio, id: Some("2".into()) };
-    let out = w.session.handle(press(1, pick)).unwrap();
+    let out = w.send(press(1, pick)).unwrap();
     assert_eq!(out.commands, vec![PlayerCommand::SelectTrack { kind: TrackKind::Audio, id: Some("2".into()) }]);
     let selected: Vec<_> = w.session.cast().unwrap().tracks.iter().map(|t| t.selected).collect();
     assert_eq!(selected, [false, true]);
@@ -712,7 +747,7 @@ fn speed_and_tracks_are_set_on_loaded_media() {
 #[test]
 fn a_new_cast_plays_at_normal_speed() {
     let mut w = replay(vec![cast("https://media.example.com/1.mp4"), loaded(1)]);
-    w.session.handle(press(1, ScreenAction::SetRate { rate: 2.0 })).unwrap();
+    w.send(press(1, ScreenAction::SetRate { rate: 2.0 })).unwrap();
     w.send(cast("https://media.example.com/2.mp4")).unwrap();
     assert_eq!(w.session.cast().unwrap().rate, 1.0);
 }

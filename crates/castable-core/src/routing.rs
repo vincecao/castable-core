@@ -145,11 +145,11 @@ mod tests {
 
     #[test]
     fn the_existing_session_seam_keeps_a_ready_cast_waiting_for_play() {
-        use crate::{Input, MediaDescriptor, PlayerCommand, PlayerEvent, SenderCommand, Session};
+        use crate::{Input, MediaDescriptor, PlayerCommand, PlayerEvent, SenderCommand, SenderOwner, Session};
 
         let mut session = Session::new();
         let media = MediaDescriptor::video("https://media.example.com/movie.mp4");
-        let load = session.handle(Input::Sender(SenderCommand::SetUri(media))).unwrap();
+        let load = session.sender_command(SenderOwner::Anonymous, SenderCommand::SetUri(media)).unwrap();
         let [PlayerCommand::Load { gen, .. }] = load.commands.as_slice() else {
             panic!("expected one Load");
         };
@@ -160,7 +160,7 @@ mod tests {
         session.handle(Input::Player(PlayerEvent::Seekability { gen: first.cast, seekable: false })).unwrap();
         assert!(session.handle(Input::Player(ready)).unwrap().commands.is_empty());
 
-        let play = session.handle(Input::Sender(SenderCommand::Play)).unwrap();
+        let play = session.sender_command(SenderOwner::Anonymous, SenderCommand::Play).unwrap();
         assert!(matches!(play.commands.as_slice(), [PlayerCommand::Play]));
         // A Play command requests start. Until the provider confirms that it
         // actually started, an eligible failure can still select the next route.
@@ -185,12 +185,14 @@ mod tests {
 
     #[test]
     fn stop_invalidates_a_queued_retry_even_when_the_ready_cast_keeps_its_generation() {
-        use crate::{Input, MediaDescriptor, PlayerEvent, ScreenAction, ScreenCommand, SenderCommand, Session};
+        use crate::{
+            Input, MediaDescriptor, PlayerEvent, ScreenAction, ScreenCommand, SenderCommand, SenderOwner, Session,
+        };
 
         for via_screen in [false, true] {
             let mut session = Session::new();
             let media = MediaDescriptor::video("https://media.example.com/waiting.mp4");
-            session.handle(Input::Sender(SenderCommand::SetUri(media))).unwrap();
+            session.sender_command(SenderOwner::Anonymous, SenderCommand::SetUri(media)).unwrap();
             let gen = session.cast().unwrap().gen;
             session.handle(Input::Player(PlayerEvent::Loaded { gen, duration: None })).unwrap();
             let mut routes = RouteAttempts::begin(gen, Replayability::Replayable, [1, 2]).unwrap();
@@ -200,12 +202,11 @@ mod tests {
             else {
                 panic!("expected one retry");
             };
-            let stop = if via_screen {
-                Input::Screen(ScreenCommand { gen, command: ScreenAction::Stop })
+            if via_screen {
+                session.handle(Input::Screen(ScreenCommand { gen, command: ScreenAction::Stop })).unwrap();
             } else {
-                Input::Sender(SenderCommand::Stop)
-            };
-            session.handle(stop).unwrap();
+                session.sender_command(SenderOwner::Anonymous, SenderCommand::Stop).unwrap();
+            }
             assert_eq!(session.cast().unwrap().gen, gen);
             assert!(session.retry_route(permit).commands.is_empty());
         }

@@ -28,8 +28,9 @@ Ownership is in the transition relation rather than a separate state invariant:
 - a valid load takes over from any owner and names its sender as the next owner;
 - a transport control is enabled only for the owner, or for every sender while
   `owner = NoOwner` (the ownerless communal state);
-- disconnecting an identified sender releases only its current claim, so a stale
-  owner's disconnect is a no-op and playback continues after release;
+- disconnecting an identified sender releases only its current claim; a stale
+  owner's disconnect has no transition, which is the model's no-op, and playback
+  continues after release;
 - the anonymous owner has no connection identity and therefore no disconnect action.
 
 Media value 3 is outside `Casts` and has no load transition, modelling admission
