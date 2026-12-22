@@ -1,9 +1,14 @@
-//! Checks the session against the four rules of the TLA+ model
+//! Checks the session against the rules of the TLA+ model
 //! (`models/cast-session/CastReceiver.tla`):
 //!
 //! 1. the four bug paths the model found in a naive receiver, replayed step by step;
 //! 2. an exhaustive search over every sequence of inputs up to a depth, with a
 //!    fake player that also delivers late events from older loads.
+//!
+//! Sender inputs go through `Session::sender_command`, the same enforcing entry
+//! point the network adapters use. The search uses three sender identities —
+//! anonymous plus two connections — and checks ownership and media admission
+//! together with the transport rules.
 
 use castable_core::*;
 use std::collections::HashMap;
@@ -34,7 +39,11 @@ impl FakePlayer {
                 self.playing = true;
             }
             PlayerCommand::Pause => self.playing = false,
-            PlayerCommand::Close => {}
+            PlayerCommand::Close => {
+                self.loading = None;
+                self.shown = None;
+                self.playing = false;
+            }
             PlayerCommand::Stop => {
                 self.playing = false;
                 self.loading = None;
@@ -71,61 +80,187 @@ impl FakePlayer {
     }
 }
 
-/// The harness state: the session, the player, and whether the sender's last
-/// intent was "play" (the model's `asked`).
+/// The small finite sender set the exhaustive search needs. `Anonymous` is the
+/// shared DLNA/replay owner; the other two are independent connection identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SenderKey {
+    Anonymous,
+    First,
+    Second,
+}
+
+impl SenderKey {
+    const ALL: [Self; 3] = [Self::Anonymous, Self::First, Self::Second];
+    const IDENTIFIED: [Self; 2] = [Self::First, Self::Second];
+}
+
+#[derive(Debug, Clone)]
+struct Senders {
+    first: SenderId,
+    second: SenderId,
+}
+
+impl Senders {
+    fn new() -> Self {
+        Self { first: SenderId::default(), second: SenderId::default() }
+    }
+
+    fn owner(&self, key: SenderKey) -> SenderOwner {
+        match key {
+            SenderKey::Anonymous => SenderOwner::Anonymous,
+            SenderKey::First => SenderOwner::Identified(self.first.clone()),
+            SenderKey::Second => SenderOwner::Identified(self.second.clone()),
+        }
+    }
+
+    fn id(&self, key: SenderKey) -> Option<&SenderId> {
+        match key {
+            SenderKey::Anonymous => None,
+            SenderKey::First => Some(&self.first),
+            SenderKey::Second => Some(&self.second),
+        }
+    }
+}
+
+/// Harness inputs mirror the session's `Input`, with senders given as keys the
+/// harness maps to stable `SenderOwner` values, plus sender disconnects.
+#[derive(Debug, Clone)]
+enum TestInput {
+    Sender { sender: SenderKey, command: SenderCommand },
+    Disconnect(SenderKey),
+    Screen(ScreenCommand),
+    Player(PlayerEvent),
+}
+
+/// The harness state: the session, the player, whether the sender's last
+/// intent was "play" (the model's `asked`), and the ownership the transition
+/// contract requires. `expected_owner = None` is the ownerless communal state.
 #[derive(Debug, Clone)]
 struct World {
     session: Session,
     player: FakePlayer,
+    senders: Senders,
+    expected_owner: Option<SenderKey>,
     asked: bool,
     casts: usize,
 }
 
 impl World {
     fn new() -> Self {
-        Self { session: Session::new(), player: FakePlayer::default(), asked: false, casts: 0 }
+        Self {
+            session: Session::new(),
+            player: FakePlayer::default(),
+            senders: Senders::new(),
+            expected_owner: None,
+            asked: false,
+            casts: 0,
+        }
     }
 
-    fn send(&mut self, input: Input) -> Result<(), PlaybackError> {
-        if let Input::Player(ev) = &input {
+    fn send(&mut self, input: TestInput) -> Result<Outcome, PlaybackError> {
+        if let TestInput::Player(ev) = &input {
             self.player.emit(ev);
         }
-        // A screen press counts as the user's intent only if it reaches its cast.
-        let intent = match &input {
-            Input::Screen(p) if Some(p.gen) == self.current_gen() => p.command.as_sender().map(Input::Sender),
-            Input::Screen(_) => None,
-            other => Some(other.clone()),
-        };
+        if let TestInput::Disconnect(sender) = input {
+            return self.disconnect(sender).map(|_| Outcome::default());
+        }
+
         let before = self.session.phase().clone();
-        match self.session.handle(input.clone()) {
+        let before_owner = self.session.owner().cloned();
+        // A screen press counts as the user's intent only if it was made on the
+        // cast that was current when it arrived. Compute that before the
+        // transition: a resume can start a new generation.
+        let screen_intent = match &input {
+            TestInput::Screen(press) if Some(press.gen) == self.current_gen() => press.command.as_sender(),
+            TestInput::Screen(_) => None,
+            _ => None,
+        };
+        let not_owner = match &input {
+            TestInput::Sender { sender, command } => {
+                !matches!(command, SenderCommand::SetUri(_))
+                    && self.expected_owner.is_some_and(|owner| owner != *sender)
+            }
+            _ => false,
+        };
+        let is_load = matches!(&input, TestInput::Sender { command: SenderCommand::SetUri(_), .. });
+        let invalid_load = match &input {
+            TestInput::Sender { command: SenderCommand::SetUri(media), .. } => web_url(&media.url).is_none(),
+            _ => false,
+        };
+
+        let result = match input.clone() {
+            TestInput::Sender { sender, command } => self.session.sender_command(self.senders.owner(sender), command),
+            TestInput::Screen(press) => self.session.handle(Input::Screen(press)),
+            TestInput::Player(event) => self.session.handle(Input::Player(event)),
+            TestInput::Disconnect(_) => unreachable!("disconnects return before the reducer"),
+        };
+        let out = match result {
             Ok(out) => {
+                assert!(!not_owner, "a non-owner command was accepted");
+                assert!(!invalid_load, "an invalid load was admitted");
                 for c in &out.commands {
                     self.player.apply(c);
                 }
+                out
             }
             Err(e) => {
                 assert_eq!(self.session.phase(), &before, "an error must leave the session unchanged");
+                assert_eq!(self.session.owner(), before_owner.as_ref(), "an error must leave ownership unchanged");
+                if not_owner {
+                    assert_eq!(
+                        e,
+                        PlaybackError::NotOwner,
+                        "a non-owner command must fail before transition validation"
+                    );
+                } else {
+                    assert_ne!(e, PlaybackError::NotOwner, "an owner or communal command was refused as a non-owner");
+                    if invalid_load {
+                        assert_eq!(e, PlaybackError::InvalidArgs, "an invalid load must fail admission");
+                    } else if is_load {
+                        panic!("a valid load must be admitted and take over: {e}");
+                    }
+                }
                 return Err(e);
             }
+        };
+
+        if let TestInput::Sender { sender, command: SenderCommand::SetUri(_) } = &input {
+            self.expected_owner = Some(*sender);
         }
-        if let Some(intent) = intent {
-            self.track_intent(&intent);
+        if self.session.cast().is_none() {
+            self.expected_owner = None;
+        }
+        self.track_intent(&input, screen_intent);
+        Ok(out)
+    }
+
+    fn disconnect(&mut self, sender: SenderKey) -> Result<(), PlaybackError> {
+        let id = self.senders.id(sender).expect("only identified senders disconnect");
+        let released = self.session.sender_disconnected(id);
+        let expected = self.expected_owner == Some(sender);
+        assert_eq!(released, expected, "disconnect must release exactly the current owner's claim");
+        if released {
+            self.expected_owner = None;
         }
         Ok(())
     }
 
-    fn track_intent(&mut self, input: &Input) {
+    fn track_intent(&mut self, input: &TestInput, screen_intent: Option<SenderCommand>) {
+        if let Some(command) = screen_intent {
+            self.track_command(&command);
+            return;
+        }
         match input {
-            Input::Sender(SenderCommand::SetUri(_)) => {
-                self.asked = false;
-                self.casts += 1;
-            }
-            Input::Sender(SenderCommand::Play) => self.asked = true,
-            Input::Sender(SenderCommand::Pause | SenderCommand::Stop) => self.asked = false,
-            // The video ended or failed: the old Play request is used up,
-            // unless the session is still honouring it.
-            Input::Player(PlayerEvent::Ended { .. } | PlayerEvent::LoadFailed { .. } | PlayerEvent::Closed { .. })
-                if !matches!(self.session.phase(), Phase::Loading { then: AfterLoad::Play, .. })
+            TestInput::Sender { command, .. } => self.track_command(command),
+            // The current video ended or failed: the old Play request is used up,
+            // unless the session is still honouring it. A late event from a
+            // replaced cast is ignored by the session and must not erase that intent.
+            TestInput::Player(event)
+                if matches!(
+                    event,
+                    PlayerEvent::Ended { .. } | PlayerEvent::LoadFailed { .. } | PlayerEvent::Closed { .. }
+                ) && Some(event.gen()) == self.current_gen()
+                    && !matches!(self.session.phase(), Phase::Loading { then: AfterLoad::Play, .. })
                     && self.session.transport_state() != TransportState::Playing =>
             {
                 self.asked = false
@@ -134,11 +269,27 @@ impl World {
         }
     }
 
+    fn track_command(&mut self, command: &SenderCommand) {
+        match command {
+            SenderCommand::SetUri(_) => {
+                self.asked = false;
+                self.casts += 1;
+            }
+            SenderCommand::Play => self.asked = true,
+            SenderCommand::Pause | SenderCommand::Stop => self.asked = false,
+            SenderCommand::Seek { .. } => {}
+        }
+    }
+
     fn current_gen(&self) -> Option<Gen> {
         self.session.cast().map(|c| c.gen)
     }
 
-    /// The four rules of the model. Returns the name of the first broken rule.
+    fn expected_session_owner(&self) -> Option<SenderOwner> {
+        self.expected_owner.map(|sender| self.senders.owner(sender))
+    }
+
+    /// The rules of the model. Returns the name of the first broken rule.
     fn broken_rule(&self) -> Option<&'static str> {
         let state = self.session.transport_state();
         let p = &self.player;
@@ -154,55 +305,112 @@ impl World {
         if state == TransportState::Transitioning && p.loading != self.current_gen() {
             return Some("NeverStuckLoading");
         }
+        let expected_owner = self.expected_session_owner();
+        if self.session.owner() != expected_owner.as_ref() {
+            return Some("OwnershipMatchesModel");
+        }
+        if self.session.cast().is_some_and(|cast| !media_was_admitted(&cast.media)) {
+            return Some("OnlyAdmittedMedia");
+        }
         None
     }
 
-    fn inputs(&self) -> Vec<Input> {
-        let mut v = vec![
-            Input::Sender(SenderCommand::Play),
-            Input::Sender(SenderCommand::Pause),
-            Input::Sender(SenderCommand::Stop),
-            Input::Sender(SenderCommand::Seek { to: Duration::from_secs(5) }),
-        ];
-        if self.casts < 2 {
-            let url =
-                if self.casts == 0 { "https://media.example.com/1.mp4" } else { "https://media.example.com/2.mp4" };
-            v.push(Input::Sender(SenderCommand::SetUri(MediaDescriptor::video(url))));
+    fn inputs(&self) -> Vec<TestInput> {
+        let mut v = Vec::new();
+        for sender in SenderKey::ALL {
+            for command in [
+                SenderCommand::Play,
+                SenderCommand::Pause,
+                SenderCommand::Stop,
+                SenderCommand::Seek { to: Duration::from_secs(5) },
+            ] {
+                v.push(TestInput::Sender { sender, command });
+            }
+            if self.casts < 2 {
+                v.push(TestInput::Sender { sender, command: SenderCommand::SetUri(media_for_cast(self.casts)) });
+            }
+        }
+        // Admission is independent of playback state, so one invalid load in
+        // every state is enough; it must always be a refusal, never a successor.
+        v.push(TestInput::Sender {
+            sender: SenderKey::First,
+            command: SenderCommand::SetUri(MediaDescriptor::video("http://127.0.0.1/private.mp4")),
+        });
+        for sender in SenderKey::IDENTIFIED {
+            v.push(TestInput::Disconnect(sender));
         }
         for &gen in &self.player.issued {
-            v.push(Input::Player(PlayerEvent::Loaded { gen, duration: Some(Duration::from_secs(60)) }));
-            v.push(Input::Player(PlayerEvent::Seekability { gen, seekable: false }));
-            v.push(Input::Player(PlayerEvent::Seekability { gen, seekable: true }));
-            v.push(Input::Player(PlayerEvent::LoadFailed {
+            v.push(TestInput::Player(PlayerEvent::Loaded { gen, duration: Some(Duration::from_secs(60)) }));
+            v.push(TestInput::Player(PlayerEvent::Seekability { gen, seekable: false }));
+            v.push(TestInput::Player(PlayerEvent::Seekability { gen, seekable: true }));
+            v.push(TestInput::Player(PlayerEvent::LoadFailed {
                 gen,
                 error: CastError::with_detail(ErrorCode::NotFound, "404"),
             }));
-            v.push(Input::Player(PlayerEvent::Ended { gen }));
-            v.push(Input::Player(PlayerEvent::Closed { gen }));
+            v.push(TestInput::Player(PlayerEvent::Ended { gen }));
+            v.push(TestInput::Player(PlayerEvent::Closed { gen }));
             // Presses on the receiver's screen, made while it showed `gen`
             // (stale ones are made on a cast that has since been replaced).
-            v.push(Input::Screen(ScreenCommand { gen, command: ScreenAction::Play }));
-            v.push(Input::Screen(ScreenCommand { gen, command: ScreenAction::Pause }));
+            v.push(TestInput::Screen(ScreenCommand { gen, command: ScreenAction::Play }));
+            v.push(TestInput::Screen(ScreenCommand { gen, command: ScreenAction::Pause }));
+            v.push(TestInput::Screen(ScreenCommand { gen, command: ScreenAction::Close }));
         }
         v
     }
 
     fn key(&self) -> String {
-        format!("{:?}|{:?}|{}|{}", self.session.phase(), self.player, self.asked, self.casts)
+        format!("{:?}|{:?}|{:?}|{}|{}", self.session.phase(), self.player, self.expected_owner, self.asked, self.casts)
     }
 }
 
-fn cast(url: &str) -> Input {
-    Input::Sender(SenderCommand::SetUri(MediaDescriptor::video(url)))
-}
-fn sender(c: SenderCommand) -> Input {
-    Input::Sender(c)
-}
-fn loaded(gen: u64) -> Input {
-    Input::Player(PlayerEvent::Loaded { gen: Gen(gen), duration: Some(Duration::from_secs(60)) })
+/// The admission invariant: the player may only see canonical web media, with
+/// sender-supplied headers discarded and nested URLs canonicalized or dropped.
+fn media_was_admitted(media: &MediaDescriptor) -> bool {
+    web_url(&media.url) == Some(media.url.as_str())
+        && media.headers.is_empty()
+        && media.subtitles.iter().all(|subtitle| web_url(&subtitle.url) == Some(subtitle.url.as_str()))
+        && media.artwork_url.as_ref().is_none_or(|url| web_url(url) == Some(url.as_str()))
 }
 
-fn replay(steps: Vec<Input>) -> World {
+/// The second valid cast exercises admission instead of only acceptance: its
+/// spelling is padded, it carries a sender header, and its artwork and one
+/// subtitle need the same canonicalization as the main URL. A loopback subtitle
+/// must be dropped.
+fn media_for_cast(index: usize) -> MediaDescriptor {
+    if index == 0 {
+        return MediaDescriptor::video("https://media.example.com/1.mp4");
+    }
+    let mut media = MediaDescriptor::video("  https://media.example.com/2.mp4  ");
+    media.headers.insert("Referer".into(), "https://media.example.com/".into());
+    media.artwork_url = Some("  https://media.example.com/artwork.png  ".into());
+    media.subtitles = vec![
+        Subtitle { url: "  https://media.example.com/en.vtt  ".into(), lang: Some("en".into()), label: None },
+        Subtitle { url: "http://127.0.0.1/private.vtt".into(), lang: None, label: None },
+    ];
+    media
+}
+
+fn sender_as(sender: SenderKey, command: SenderCommand) -> TestInput {
+    TestInput::Sender { sender, command }
+}
+
+fn cast_as(sender: SenderKey, url: &str) -> TestInput {
+    sender_as(sender, SenderCommand::SetUri(MediaDescriptor::video(url)))
+}
+
+fn cast(url: &str) -> TestInput {
+    cast_as(SenderKey::Anonymous, url)
+}
+
+fn sender(command: SenderCommand) -> TestInput {
+    sender_as(SenderKey::Anonymous, command)
+}
+
+fn loaded(gen: u64) -> TestInput {
+    TestInput::Player(PlayerEvent::Loaded { gen: Gen(gen), duration: Some(Duration::from_secs(60)) })
+}
+
+fn replay(steps: Vec<TestInput>) -> World {
     let mut w = World::new();
     for (i, s) in steps.into_iter().enumerate() {
         let _ = w.send(s.clone());
@@ -247,7 +455,7 @@ fn bug_path_never_stuck_loading() {
     // phone casts a video → the video fails to load
     let w = replay(vec![
         cast("https://media.example.com/1.mp4"),
-        Input::Player(PlayerEvent::LoadFailed {
+        TestInput::Player(PlayerEvent::LoadFailed {
             gen: Gen(1),
             error: CastError::with_detail(ErrorCode::NotFound, "404"),
         }),
@@ -260,7 +468,7 @@ fn bug_path_never_stuck_loading() {
 fn play_after_a_failed_load_retries() {
     let mut w = replay(vec![
         cast("https://media.example.com/1.mp4"),
-        Input::Player(PlayerEvent::LoadFailed {
+        TestInput::Player(PlayerEvent::LoadFailed {
             gen: Gen(1),
             error: CastError::with_detail(ErrorCode::NotFound, "timeout"),
         }),
@@ -303,8 +511,91 @@ fn a_seek_while_loading_a_live_stream_is_refused() {
     let mut live = MediaDescriptor::video("https://media.example.com/live.m3u8");
     live.delivery = Delivery::Live;
     let mut w = World::new();
-    w.send(Input::Sender(SenderCommand::SetUri(live))).unwrap();
+    w.send(sender(SenderCommand::SetUri(live))).unwrap();
     assert_eq!(w.send(sender(SenderCommand::Seek { to: Duration::from_secs(5) })), Err(PlaybackError::SeekUnavailable));
+}
+
+// ---- Ownership and admission at the enforcing sender boundary ----
+
+#[test]
+fn sender_takeover_disconnect_and_communal_control_follow_the_ownership_matrix() {
+    let mut w = World::new();
+    w.send(cast_as(SenderKey::First, "https://media.example.com/first.mp4")).unwrap();
+    assert_eq!(w.send(sender_as(SenderKey::Second, SenderCommand::Pause)), Err(PlaybackError::NotOwner));
+
+    // Admission happens before takeover: an invalid load changes neither playback nor ownership.
+    assert_eq!(
+        w.send(sender_as(
+            SenderKey::Second,
+            SenderCommand::SetUri(MediaDescriptor::video("http://127.0.0.1/private.mp4")),
+        )),
+        Err(PlaybackError::InvalidArgs)
+    );
+    assert_eq!(w.send(sender_as(SenderKey::Second, SenderCommand::Pause)), Err(PlaybackError::NotOwner));
+
+    // A valid load takes over from any sender and names its sender as the next owner.
+    w.send(cast_as(SenderKey::Second, "https://media.example.com/second.mp4")).unwrap();
+    assert_eq!(w.send(sender_as(SenderKey::First, SenderCommand::Play)), Err(PlaybackError::NotOwner));
+
+    // A stale owner's disconnect does nothing; the current owner's disconnect
+    // releases the still-loading cast to communal control.
+    w.send(TestInput::Disconnect(SenderKey::First)).unwrap();
+    assert_eq!(w.send(sender_as(SenderKey::First, SenderCommand::Play)), Err(PlaybackError::NotOwner));
+    w.send(TestInput::Disconnect(SenderKey::Second)).unwrap();
+    w.send(sender_as(SenderKey::First, SenderCommand::Play)).unwrap();
+    w.send(loaded(2)).unwrap();
+    w.send(sender_as(SenderKey::Second, SenderCommand::Pause)).unwrap();
+    w.send(sender(SenderCommand::Play)).unwrap();
+    assert_eq!(w.broken_rule(), None);
+}
+
+#[test]
+fn direct_sender_input_enforces_the_same_boundary() {
+    let mut w = World::new();
+    w.send(cast_as(SenderKey::First, "https://media.example.com/first.mp4")).unwrap();
+    let second = w.senders.owner(SenderKey::Second);
+
+    assert_eq!(
+        w.session.handle(Input::Sender { sender: second.clone(), command: SenderCommand::Pause }),
+        Err(PlaybackError::NotOwner)
+    );
+    assert_eq!(
+        w.session.handle(Input::Sender {
+            sender: second.clone(),
+            command: SenderCommand::SetUri(MediaDescriptor::video("http://127.0.0.1/private.mp4")),
+        }),
+        Err(PlaybackError::InvalidArgs)
+    );
+    assert_eq!(w.session.owner().cloned(), Some(w.senders.owner(SenderKey::First)));
+
+    w.session
+        .handle(Input::Sender {
+            sender: second,
+            command: SenderCommand::SetUri(MediaDescriptor::video("https://media.example.com/second.mp4")),
+        })
+        .unwrap();
+    assert_eq!(w.session.owner().cloned(), Some(w.senders.owner(SenderKey::Second)));
+}
+
+#[test]
+fn admission_canonicalizes_media_before_it_reaches_the_player() {
+    let mut w = World::new();
+    let mut media = MediaDescriptor::video("  https://media.example.com/admitted.mp4  ");
+    media.headers.insert("Referer".into(), "https://media.example.com/".into());
+    media.artwork_url = Some("  https://media.example.com/artwork.png  ".into());
+    media.subtitles = vec![
+        Subtitle { url: "  https://media.example.com/en.vtt  ".into(), lang: Some("en".into()), label: None },
+        Subtitle { url: "http://127.0.0.1/private.vtt".into(), lang: None, label: None },
+    ];
+    w.send(sender_as(SenderKey::First, SenderCommand::SetUri(media))).unwrap();
+    let media = &w.session.cast().unwrap().media;
+    assert_eq!(media.url, "https://media.example.com/admitted.mp4");
+    assert!(media.headers.is_empty());
+    assert_eq!(media.artwork_url.as_deref(), Some("https://media.example.com/artwork.png"));
+    assert_eq!(media.subtitles.len(), 1, "the loopback subtitle must be dropped");
+    assert_eq!(media.subtitles[0].url, "https://media.example.com/en.vtt");
+    assert_eq!(media.subtitles[0].lang.as_deref(), Some("en"));
+    assert_eq!(w.broken_rule(), None);
 }
 
 // ---- The three bugs found by the end-to-end model (models/system) ----
@@ -334,9 +625,9 @@ fn play_after_the_player_closed_loads_again() {
     // mpv quits at the end of a video, or you close its window; a later Play
     // must open the video again, not go to a player that is gone.
     let mut w = replay(vec![cast("https://media.example.com/1.mp4"), sender(SenderCommand::Play), loaded(1)]);
-    w.send(Input::Player(PlayerEvent::Closed { gen: Gen(1) })).unwrap();
+    w.send(TestInput::Player(PlayerEvent::Closed { gen: Gen(1) })).unwrap();
     assert_eq!(w.session.transport_state(), TransportState::Stopped);
-    let out = w.session.handle(sender(SenderCommand::Play)).unwrap();
+    let out = w.session.sender_command(SenderOwner::Anonymous, SenderCommand::Play).unwrap();
     assert!(matches!(out.commands.as_slice(), [PlayerCommand::Load { gen: Gen(2), .. }]), "{out:?}");
 }
 
@@ -354,10 +645,14 @@ fn the_end_of_a_video_also_stops_the_player() {
 // ---- Exhaustive check, like TLC but over the real code ----
 
 #[test]
-fn every_input_sequence_keeps_the_four_rules() {
+fn every_input_sequence_keeps_the_rules() {
+    // Sender identity multiplies the input alphabet but barely multiplies the
+    // reachable state: non-owner transport commands are verified as refusals
+    // and never become successors. Depth 14 keeps the same transport coverage
+    // as the original identity-less search at a practical local runtime.
     const DEPTH: usize = 14;
     let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut stack = vec![(World::new(), DEPTH, Vec::<Input>::new())];
+    let mut stack = vec![(World::new(), DEPTH, Vec::<TestInput>::new())];
     let mut explored = 0usize;
     while let Some((w, left, path)) = stack.pop() {
         explored += 1;
@@ -385,24 +680,26 @@ fn every_input_sequence_keeps_the_four_rules() {
     assert!(seen.len() > 20, "the search should reach many states");
 }
 
-fn press(gen: u64, command: ScreenAction) -> Input {
-    Input::Screen(ScreenCommand { gen: Gen(gen), command })
+fn press(gen: u64, command: ScreenAction) -> TestInput {
+    TestInput::Screen(ScreenCommand { gen: Gen(gen), command })
 }
 
 #[test]
 fn the_back_button_returns_to_waiting_and_stops_the_player() {
-    let mut w = replay(vec![cast("https://media.example.com/1.mp4"), loaded(1)]);
-    let out = w.session.handle(press(1, ScreenAction::Close)).unwrap();
+    let mut w = replay(vec![cast_as(SenderKey::First, "https://media.example.com/1.mp4"), loaded(1)]);
+    let out = w.send(press(1, ScreenAction::Close)).unwrap();
     assert_eq!(out.commands, vec![PlayerCommand::Stop, PlayerCommand::Close]);
     assert!(out.changed, "phones see the media go away");
     assert_eq!(w.session.phase(), &Phase::Idle);
+    assert_eq!(w.session.owner(), None, "closing the cast clears ownership");
+    assert_eq!(w.broken_rule(), None);
     // Nothing to stop the second time.
-    assert!(w.session.handle(press(1, ScreenAction::Close)).unwrap().commands.is_empty());
+    assert!(w.send(press(1, ScreenAction::Close)).unwrap().commands.is_empty());
 }
 
 #[test]
 fn download_speed_follows_the_cast_and_clears_when_unavailable() {
-    let mut w = replay(vec![cast("https://media.example.com/1.mp4"), Input::Sender(SenderCommand::Play), loaded(1)]);
+    let mut w = replay(vec![cast("https://media.example.com/1.mp4"), sender(SenderCommand::Play), loaded(1)]);
     let sample = |gen, bps| Input::Player(PlayerEvent::DownloadSpeed { gen: Gen(gen), bps });
     let speed = |s: &Session| serde_json::to_value(s.view()).unwrap().get("downloadBps").cloned();
     w.session.handle(sample(1, Some(800_000))).unwrap();
@@ -410,9 +707,9 @@ fn download_speed_follows_the_cast_and_clears_when_unavailable() {
     w.session.handle(sample(1, None)).unwrap();
     assert_eq!(speed(&w.session), None);
     w.session.handle(sample(1, Some(800_000))).unwrap();
-    w.session.handle(cast("https://media.example.com/2.mp4")).unwrap();
-    w.session.handle(Input::Sender(SenderCommand::Play)).unwrap();
-    w.session.handle(loaded(2)).unwrap();
+    w.send(cast("https://media.example.com/2.mp4")).unwrap();
+    w.send(sender(SenderCommand::Play)).unwrap();
+    w.send(loaded(2)).unwrap();
     w.session.handle(sample(1, Some(800_000))).unwrap();
     assert_eq!(speed(&w.session), None);
 }
@@ -420,10 +717,10 @@ fn download_speed_follows_the_cast_and_clears_when_unavailable() {
 #[test]
 fn speed_and_tracks_are_set_on_loaded_media() {
     let mut w = replay(vec![cast("https://media.example.com/1.mp4"), loaded(1)]);
-    let out = w.session.handle(press(1, ScreenAction::SetRate { rate: 1.5 })).unwrap();
+    let out = w.send(press(1, ScreenAction::SetRate { rate: 1.5 })).unwrap();
     assert_eq!(out.commands, vec![PlayerCommand::SetRate { rate: 1.5 }]);
     assert_eq!(w.session.cast().unwrap().rate, 1.5);
-    assert_eq!(w.session.handle(press(1, ScreenAction::SetRate { rate: 9.0 })), Err(PlaybackError::InvalidArgs));
+    assert_eq!(w.send(press(1, ScreenAction::SetRate { rate: 9.0 })), Err(PlaybackError::InvalidArgs));
 
     let track = |id: &str, selected| MediaTrack {
         id: id.into(),
@@ -441,7 +738,7 @@ fn speed_and_tracks_are_set_on_loaded_media() {
         .handle(Input::Player(PlayerEvent::Tracks { gen: Gen(1), tracks: vec![track("1", true), track("2", false)] }))
         .unwrap();
     let pick = ScreenAction::SelectTrack { kind: TrackKind::Audio, id: Some("2".into()) };
-    let out = w.session.handle(press(1, pick)).unwrap();
+    let out = w.send(press(1, pick)).unwrap();
     assert_eq!(out.commands, vec![PlayerCommand::SelectTrack { kind: TrackKind::Audio, id: Some("2".into()) }]);
     let selected: Vec<_> = w.session.cast().unwrap().tracks.iter().map(|t| t.selected).collect();
     assert_eq!(selected, [false, true]);
@@ -450,7 +747,7 @@ fn speed_and_tracks_are_set_on_loaded_media() {
 #[test]
 fn a_new_cast_plays_at_normal_speed() {
     let mut w = replay(vec![cast("https://media.example.com/1.mp4"), loaded(1)]);
-    w.session.handle(press(1, ScreenAction::SetRate { rate: 2.0 })).unwrap();
-    w.session.handle(cast("https://media.example.com/2.mp4")).unwrap();
+    w.send(press(1, ScreenAction::SetRate { rate: 2.0 })).unwrap();
+    w.send(cast("https://media.example.com/2.mp4")).unwrap();
     assert_eq!(w.session.cast().unwrap().rate, 1.0);
 }

@@ -7,7 +7,8 @@ export const state = (v) => {
   else if (v.shown !== v.uri) screen = v.playing ? "old video still playing" : "old video on screen";
   else screen = v.playing ? "video playing" : "video ready";
   const pending = v.asked && !v.playing ? ", Play waiting" : "";
-  return `${status[v.state]} · ${screen}${pending}`;
+  const owner = v.owner === "none" ? "communal" : `owner ${v.owner}`;
+  return `${status[v.state]} · ${screen}${pending} · ${owner}`;
 };
 export const group = (v) => (v.uri === 0 ? "idle" : v.state === "Transitioning" ? "loading" : v.playing ? "playing" : "stopped");
 export const colors = { idle: "tan", loading: "yellow", playing: "teal", stopped: "blue" };

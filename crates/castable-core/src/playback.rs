@@ -16,11 +16,12 @@ impl PartialEq for SenderId {
 
 impl Eq for SenderId {}
 
-/// Who the current cast belongs to. `Anonymous` is the shared owner every
-/// sender without a connection identity uses: DLNA controllers, which have no
-/// stable identity, and local history replays, which aren't protocol senders at all.
+/// The ownership identity a sender command speaks as. `Anonymous` is the
+/// shared owner every sender without a connection identity uses: DLNA
+/// controllers, which have no stable identity, and local history replays,
+/// which aren't protocol senders at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SenderOwner {
+pub enum SenderOwner {
     Anonymous,
     Identified(SenderId),
 }

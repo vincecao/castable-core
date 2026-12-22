@@ -21,13 +21,13 @@ mod time;
 mod tracks;
 mod xml;
 
-pub use descriptor::{extension, Delivery, MediaDescriptor, MediaKind};
+pub use descriptor::{extension, Delivery, MediaDescriptor, MediaKind, Subtitle};
 pub use device::DeviceInfo;
 pub use error::UpnpError;
 pub use errors::{CastError, ErrorCategory, ErrorCode};
 pub use keys::PlayerKey;
 pub use media_info::{AudioInfo, MediaInfo, VideoInfo};
-pub use playback::{web_url, PlaybackError, PlaybackStatus, SenderId, TransportControl};
+pub use playback::{web_url, PlaybackError, PlaybackStatus, SenderId, SenderOwner, TransportControl};
 pub use renderer::{Action, ReceiverView, Renderer, Reply};
 pub use service::Service;
 pub use session::{
