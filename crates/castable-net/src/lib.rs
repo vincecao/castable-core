@@ -262,12 +262,15 @@ impl Handle {
     /// whole registration is rejected and the live session is untouched.
     ///
     /// This replaces whatever session the proxy was serving, exactly like a
-    /// new cast, and works whatever `Config::stream_proxy` is set to: the
+    /// new cast; a successful activation likewise retires a page-link load
+    /// still waiting for enhancement, while a rejected one leaves it untouched.
+    /// It works whatever `Config::stream_proxy` is set to: the
     /// mode governs sender loads, while generated playback must reach every
     /// kind of player, native ones included. Turning the returned URL into
-    /// a load in the shared session is the enhancement pipeline's job
-    /// (ME-203); the actor passes a load carrying this proxy's own URL
-    /// through untouched, so it cannot revoke the registration it needs.
+    /// a load in the shared session is the caller's job (or, for page-link
+    /// extraction, the enhancement pipeline's); the actor passes a load
+    /// carrying this proxy's own URL through untouched, so it cannot revoke
+    /// the registration it needs.
     pub async fn activate_generated(
         &self,
         playlist: &str,

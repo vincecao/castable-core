@@ -515,7 +515,7 @@ mod imp {
     const MAX_ENTRIES: usize = 16384;
     const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
     const MAX_PLAYLIST: usize = 2 * 1024 * 1024;
-    const MAX_REDIRECTS: usize = 5;
+    pub(crate) const MAX_REDIRECTS: usize = 5;
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
     const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
     const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -849,18 +849,13 @@ mod imp {
                     }
                     Err(_) => return Err(StatusCode::GATEWAY_TIMEOUT),
                 };
-                if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                    return Ok(response);
-                }
-                if hop == MAX_REDIRECTS {
+                if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) && hop == MAX_REDIRECTS {
                     return Err(StatusCode::BAD_GATEWAY);
                 }
-                let Some(location) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
-                else {
-                    return Ok(response);
-                };
-                let Some(next) = url.join(location).ok().filter(|u| fetchable(u, &anchor, true)) else {
-                    return Err(StatusCode::BAD_GATEWAY);
+                let next = match redirect_location(&response, &url, &anchor) {
+                    RedirectLocation::NotRedirect => return Ok(response),
+                    RedirectLocation::Target(next) => next,
+                    RedirectLocation::Invalid => return Err(StatusCode::BAD_GATEWAY),
                 };
                 if response.status().as_u16() == 303 && method != reqwest::Method::HEAD {
                     method = reqwest::Method::GET;
@@ -887,6 +882,35 @@ mod imp {
         match (url.host_str(), base.host_str()) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => false,
+        }
+    }
+
+    /// A redirect response's disposition under the cast host rule.
+    pub(crate) enum RedirectLocation {
+        /// Not a usable redirect, including a redirect status without `Location`.
+        NotRedirect,
+        /// The validated redirect target.
+        Target(reqwest::Url),
+        /// A malformed or disallowed redirect target.
+        Invalid,
+    }
+
+    /// Resolves a redirect hop against its current URL and validates it against
+    /// the original anchor.
+    pub(crate) fn redirect_location(
+        response: &reqwest::Response,
+        current: &reqwest::Url,
+        anchor: &reqwest::Url,
+    ) -> RedirectLocation {
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return RedirectLocation::NotRedirect;
+        }
+        let Some(location) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+            return RedirectLocation::NotRedirect;
+        };
+        match current.join(location) {
+            Ok(next) if fetchable(&next, anchor, true) => RedirectLocation::Target(next),
+            _ => RedirectLocation::Invalid,
         }
     }
 
@@ -2286,7 +2310,7 @@ mod imp {
 
 pub(crate) use imp::Proxy;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(crate) use imp::{injection_headers, serve_listener};
+pub(crate) use imp::{injection_headers, redirect_location, serve_listener, RedirectLocation, MAX_REDIRECTS};
 
 /// Mobile stub: the proxy is a desktop/WebView facility (ME-117) and
 /// mobile hosts never enable it, so loads pass through untouched and no

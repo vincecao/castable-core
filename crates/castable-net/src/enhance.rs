@@ -525,14 +525,17 @@ mod imp {
     async fn prepare(client: &reqwest::Client, selection: &Selection) -> Result<Prepared, EnhanceError> {
         match selection {
             Selection::Combined(format) => {
-                let index = fetch_index(client, format).await?;
+                let format = with_canonical_url(format)?;
+                let index = fetch_index(client, &format).await?;
                 Ok(Prepared {
                     playlist: byterange::media_playlist(&index, &format.url),
                     playlists: Vec::new(),
-                    sources: vec![source(format)],
+                    sources: vec![source(&format)],
                 })
             }
             Selection::Split { video, audio } => {
+                let video = with_canonical_url(video)?;
+                let audio = with_canonical_url(audio)?;
                 // The synthetic playlist names are registry keys; a byte source
                 // colliding with one would be served as the wrong document.
                 if [video.url.as_str(), audio.url.as_str()]
@@ -544,12 +547,12 @@ mod imp {
                 // Both halves must index: half a playlist is not playable, and
                 // the original link still is.
                 let (video_index, audio_index) =
-                    tokio::try_join!(fetch_index(client, video), fetch_index(client, audio))?;
-                let codecs = codecs(video, audio);
+                    tokio::try_join!(fetch_index(client, &video), fetch_index(client, &audio))?;
+                let codecs = codecs(&video, &audio);
                 let playlist = byterange::multivariant_playlist(
                     &byterange::VideoVariant {
                         uri: VIDEO_PLAYLIST_URL,
-                        bandwidth: bandwidth(video, audio),
+                        bandwidth: bandwidth(&video, &audio),
                         codecs: &codecs,
                         resolution: video.width.zip(video.height),
                     },
@@ -567,10 +570,22 @@ mod imp {
                             text: byterange::media_playlist(&audio_index, &audio.url),
                         },
                     ],
-                    sources: vec![source(video), source(audio)],
+                    sources: vec![source(&video), source(&audio)],
                 })
             }
         }
+    }
+
+    /// The spelling the URL parser canonically fetches and the proxy registry
+    /// keys. Generated playlists must carry this encoded form, not the raw
+    /// extractor spelling: `media_playlist` performs no escaping, and the
+    /// synthetic-document collision check must compare the same key the proxy
+    /// will register.
+    fn with_canonical_url(format: &ExtractedFormat) -> Result<ExtractedFormat, EnhanceError> {
+        let mut format = format.clone();
+        let url = reqwest::Url::parse(&format.url).map_err(|_| EnhanceError::NoFormat)?;
+        format.url = url.into();
+        Ok(format)
     }
 
     fn source(format: &ExtractedFormat) -> GeneratedSource {
@@ -622,32 +637,52 @@ mod imp {
     }
 
     async fn fetch_head(client: &reqwest::Client, format: &ExtractedFormat, len: u64) -> Result<Vec<u8>, EnhanceError> {
-        let mut request =
-            client.get(&format.url).header(reqwest::header::RANGE, format!("bytes=0-{}", len.saturating_sub(1)));
-        for (name, value) in crate::proxy::injection_headers(&format.headers) {
-            request = request.header(name, value);
-        }
-        let mut response = tokio::time::timeout(HEAD_TIMEOUT, request.send())
-            .await
-            .map_err(|_| EnhanceError::Fetch)?
-            .map_err(|_| EnhanceError::Fetch)?;
-        if !response.status().is_success() {
-            return Err(EnhanceError::Fetch);
-        }
-        let mut out = Vec::with_capacity(len as usize);
-        while (out.len() as u64) < len {
-            let chunk = tokio::time::timeout(BODY_IDLE, response.chunk())
+        let mut url = reqwest::Url::parse(&format.url).map_err(|_| EnhanceError::NoFormat)?;
+        // Redirects are followed by hand here for the same reason the proxy's
+        // client disables automatic redirects: every hop gets the host rule a
+        // cast URL gets, validated against the originally extracted URL.
+        let anchor = url.clone();
+        let mut redirects = 0;
+        loop {
+            let mut request =
+                client.get(url.clone()).header(reqwest::header::RANGE, format!("bytes=0-{}", len.saturating_sub(1)));
+            for (name, value) in crate::proxy::injection_headers(&format.headers) {
+                request = request.header(name, value);
+            }
+            let mut response = tokio::time::timeout(HEAD_TIMEOUT, request.send())
                 .await
                 .map_err(|_| EnhanceError::Fetch)?
                 .map_err(|_| EnhanceError::Fetch)?;
-            let Some(chunk) = chunk else { break };
-            let room = (len - out.len() as u64) as usize;
-            out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            match crate::proxy::redirect_location(&response, &url, &anchor) {
+                crate::proxy::RedirectLocation::NotRedirect => {}
+                crate::proxy::RedirectLocation::Target(next) => {
+                    if redirects == crate::proxy::MAX_REDIRECTS {
+                        return Err(EnhanceError::Fetch);
+                    }
+                    redirects += 1;
+                    url = next;
+                    continue;
+                }
+                crate::proxy::RedirectLocation::Invalid => return Err(EnhanceError::Fetch),
+            }
+            if !response.status().is_success() {
+                return Err(EnhanceError::Fetch);
+            }
+            let mut out = Vec::with_capacity(len as usize);
+            while (out.len() as u64) < len {
+                let chunk = tokio::time::timeout(BODY_IDLE, response.chunk())
+                    .await
+                    .map_err(|_| EnhanceError::Fetch)?
+                    .map_err(|_| EnhanceError::Fetch)?;
+                let Some(chunk) = chunk else { break };
+                let room = (len - out.len() as u64) as usize;
+                out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            if out.is_empty() {
+                return Err(EnhanceError::Fetch);
+            }
+            return Ok(out);
         }
-        if out.is_empty() {
-            return Err(EnhanceError::Fetch);
-        }
-        Ok(out)
     }
 
     #[cfg(test)]
@@ -761,6 +796,17 @@ mod imp {
         #[tokio::test]
         async fn a_split_source_colliding_with_a_generated_playlist_is_rejected() {
             let mut video = format(VIDEO_PLAYLIST_URL);
+            video.audio_codec = None;
+            let mut audio = format("https://cdn.example.com/audio.mp4");
+            audio.video_codec = None;
+            audio.audio_codec = Some("mp4a.40.2".into());
+            let result = prepare(&reqwest::Client::new(), &Selection::Split { video, audio }).await;
+            assert_eq!(result.unwrap_err(), EnhanceError::NoFormat);
+        }
+
+        #[tokio::test]
+        async fn a_canonically_equivalent_split_source_colliding_with_a_generated_playlist_is_rejected() {
+            let mut video = format("https://GENERATED.INVALID:443/video.m3u8");
             video.audio_codec = None;
             let mut audio = format("https://cdn.example.com/audio.mp4");
             audio.video_codec = None;

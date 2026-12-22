@@ -507,9 +507,13 @@ cast host rule, with an enabled video codec family and height inside `PlayerCapa
 bandwidth)`, H.264 winning ties. Combined audio must be AAC, and a video-only
 candidate may pair with the best AAC-only audio as a split stream; a higher quality
 candidate that cannot make a playable shape never sinks a lower playable one) →
+canonicalize the selected format URLs with the same `reqwest::Url` spelling the proxy
+registry keys (so generated playlist URIs are encoded and synthetic-document collision
+checks compare the keys registration will really use) →
 fetch the stream head through the proxy's loopback-shielded client with only the
-allowlisted extractor headers and `Range: bytes=0-{len-1}` (64 KiB doubling to 4 MiB on
-truncation) → parse the `sidx` index → emit `byterange::media_playlist` (combined) or a
+allowlisted extractor headers and `Range: bytes=0-{len-1}`, following at most five
+redirects by hand with the same per-hop host rule the proxy applies (64 KiB doubling to
+4 MiB on truncation) → parse the `sidx` index → emit `byterange::media_playlist` (combined) or a
 `byterange::multivariant_playlist` naming two receiver-generated sub-playlists at
 `https://generated.invalid/video.m3u8` / `audio.m3u8`. The pipeline stops there: it is
 concurrent with the session and must not commit side effects. Only the actor, after
@@ -538,7 +542,7 @@ sequenceDiagram
     Pipeline-->>Actor: Msg::Enhanced{id, gen, result}
     alt Ok
       Actor->>Actor: register generated playlist, still inside the accepted turn
-      Actor->>Player: Load loopback playlist (HLS MIME, extractor title if empty)
+      Actor->>Player: Load loopback playlist (HLS MIME, extractor title or the original display title if empty)
     else any error
       Actor->>Player: Load original descriptor, untouched
     end
@@ -553,7 +557,9 @@ unavailable — forwards the sender's original load unchanged and never re-enter
 (the resolved dispatch passes `enhance = false`). Reset is total: only one load is ever
 pending, and a newer load, `Stop`, `Close` or receiver shutdown aborts its
 extraction/indexing task; the monotonically increasing attempt id also makes an answer
-already in flight unrecognisable and dropped. Because the unregistered generated documents
+already in flight unrecognisable and dropped. A successful in-process generated
+activation is a replacement commit too and retires a pending enhancement, while a
+rejected activation leaves it untouched. Because the unregistered generated documents
 are only data until that check, a stale answer cannot replace the proxy session a newer cast owns. On success the
 generated URL is already proxy-owned, so `apply` passes it through without revoking the
 registration it needs. There is no session state or transition change; the statechart and

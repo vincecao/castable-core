@@ -182,6 +182,15 @@ async fn start_upstream(body: Vec<u8>) -> Upstream {
                     let _ = stream.shutdown().await;
                     return;
                 }
+                if path.starts_with("/redirect") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /media.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
                 let payload: &[u8] =
                     if path.starts_with("/unindexed") { b"this is not an indexed stream" } else { &body };
                 let lower = text.to_ascii_lowercase();
@@ -361,6 +370,67 @@ async fn a_page_link_load_becomes_a_byte_range_playlist_served_through_the_proxy
     assert!(upstream_requests.contains("referer: https://media.example.com/watch"), "{upstream_requests}");
     assert!(!upstream_requests.contains("cookie:"), "cookie reached upstream: {upstream_requests}");
     assert!(!upstream_requests.contains("secret=1"), "extractor cookie reached upstream: {upstream_requests}");
+
+    rx.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_redirecting_stream_head_is_followed_to_the_indexed_bytes() {
+    let Some(lan) = lan_ipv4() else { return };
+    let upstream = start_upstream(indexed_stream(0x72)).await;
+    let media_url = format!("http://{lan}:{}/redirect.mp4", upstream.addr.port());
+    let extractor = Arc::new(JsonExtractor {
+        json: canned("Redirected Sample", vec![format_json(&media_url, "avc1.640028", "mp4a.40.2", 1080, 2000.0)]),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut rx = castable_net::start(enhanced_config(extractor, Duration::from_secs(5))).await.unwrap();
+    let proxy_addr = rx.stream_proxy_addr.expect("proxy binds on desktop");
+    let page = "http://media.example.com/watch/redirect";
+    assert_eq!(cast(rx.http_addr, page).await.status, 200);
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Stop);
+    let media = match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { media, .. } => media,
+        other => panic!("expected Load, got {other:?}"),
+    };
+
+    let origin = format!("http://127.0.0.1:{}", proxy_addr.port());
+    assert!(media.url.starts_with(&format!("{origin}/p/")), "redirecting stream fell back: {}", media.url);
+    assert!(upstream.seen.lock().unwrap().iter().any(|request| request.starts_with("GET /media.mp4 ")));
+
+    rx.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_leniently_accepted_url_is_encoded_before_playlist_generation() {
+    let Some(lan) = lan_ipv4() else { return };
+    let upstream = start_upstream(indexed_stream(0x5A)).await;
+    // reqwest accepts this spelling and percent-encodes the quote when it
+    // fetches; the generated playlist must use that encoded URL, not the raw
+    // extractor string that would terminate the URI attribute early.
+    let media_url = format!("http://{lan}:{}/stream\"x.mp4", upstream.addr.port());
+    let extractor = Arc::new(JsonExtractor {
+        json: canned("Encoded Sample", vec![format_json(&media_url, "avc1.640028", "mp4a.40.2", 1080, 2000.0)]),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut rx = castable_net::start(enhanced_config(extractor, Duration::from_secs(5))).await.unwrap();
+    let proxy_addr = rx.stream_proxy_addr.expect("proxy binds on desktop");
+    assert_eq!(cast(rx.http_addr, "http://media.example.com/watch/encoded").await.status, 200);
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Stop);
+    let media = match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { media, .. } => media,
+        other => panic!("expected Load, got {other:?}"),
+    };
+    let origin = format!("http://127.0.0.1:{}", proxy_addr.port());
+    let path = media.url.strip_prefix(&origin).unwrap().to_owned();
+    let token = path.split('/').nth(2).unwrap().to_owned();
+
+    let playlist = http(proxy_addr, "GET", &path, &[], "").await;
+    assert_eq!(playlist.status, 200, "{}", playlist.head);
+    let text = String::from_utf8(playlist.body).unwrap();
+    assert!(
+        text.contains(&format!("#EXT-X-MAP:URI=\"/p/{token}/0\",BYTERANGE=\"92@0\"")),
+        "map URI was not rewritten as one attribute: {text}"
+    );
 
     rx.handle.shutdown().await;
 }

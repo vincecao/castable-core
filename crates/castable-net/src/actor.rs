@@ -243,6 +243,13 @@ impl Actor {
                     Some(proxy) => proxy.activate_generated_playlists(0, &playlist, &playlists, &sources),
                     None => Err(crate::proxy::GeneratedRejection::Unavailable),
                 };
+                // A successful activation is itself the replacement commit: a
+                // withheld enhancement belongs to the session it just replaced.
+                // Rejection leaves that pending load untouched, exactly like the
+                // live proxy session.
+                if result.is_ok() {
+                    self.cancel_pending();
+                }
                 let _ = reply.send(result);
             }
             Msg::Enhanced { id, gen, result } => {
@@ -598,14 +605,21 @@ fn log_info(gen: u64, i: &castable_core::MediaInfo) {
 /// Everything else the sender said (artwork, subtitles, duration) is kept.
 /// The replacement load: sender metadata, artwork, subtitles, timing and
 /// headers survive; only the URL/MIME become the generated playlist. The
-/// extractor's title fills an empty title rather than replacing the sender's.
+/// extractor's title fills an empty title rather than replacing the sender's;
+/// with no extractor title, the original page URL's display title is kept.
 fn enhanced_media(mut media: MediaDescriptor, url: String, title: Option<String>) -> MediaDescriptor {
+    let untitled = !has_usable_title(&media);
+    let display_title = untitled.then(|| media.display_title());
     media.url = url;
     media.mime = Some("application/vnd.apple.mpegurl".into());
-    if media.title.as_deref().map(str::trim).is_none_or(str::is_empty) {
-        media.title = title;
+    if untitled {
+        media.title = title.or(display_title);
     }
     media
+}
+
+fn has_usable_title(media: &MediaDescriptor) -> bool {
+    media.title.as_deref().map(str::trim).is_some_and(|title| !title.is_empty())
 }
 
 /// Rewrites a proxied load without losing the metadata the direct URL
@@ -616,7 +630,7 @@ fn rewrite_media_for_proxy(media: &mut castable_core::MediaDescriptor, proxy_url
     let canonical_mime = media.canonical_format_mime();
     let display_title = media.display_title();
     media.url = proxy_url;
-    if media.title.as_deref().map(str::trim).is_none_or(str::is_empty) {
+    if !has_usable_title(media) {
         media.title = Some(display_title);
     }
     if let Some(mime) = canonical_mime {
@@ -834,6 +848,15 @@ mod tests {
         assert_eq!(titled.title.as_deref(), Some("Sender Title"));
     }
 
+    #[test]
+    fn enhanced_media_preserves_the_original_display_title_when_the_extractor_has_none() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let media = castable_core::MediaDescriptor::video("https://media.example.com/watch/Episode%20One");
+        let enhanced = enhanced_media(media, format!("http://127.0.0.1:49152/p/{token}"), None);
+        assert_eq!(enhanced.title.as_deref(), Some("Episode One"));
+        assert!(!enhanced.display_title().contains(token));
+    }
+
     #[tokio::test]
     async fn a_generated_load_passes_through_without_revoking_itself() {
         let (proxy, _listener) = crate::proxy::Proxy::bind(crate::StreamProxyMode::Disabled).await.unwrap();
@@ -942,6 +965,71 @@ mod tests {
         };
         actor.handle(Msg::Enhanced { id: 1, gen: castable_core::Gen(1), result: Ok(enhanced) });
         assert!(proxy.owns(&replacement.url), "stale enhancement replaced the live proxy session");
+        assert!(commands_rx.try_recv().is_err(), "stale enhancement reached the player");
+    }
+
+    #[tokio::test]
+    async fn a_successful_generated_activation_cancels_a_pending_enhancement() {
+        let (proxy, _listener) = crate::proxy::Proxy::bind(crate::StreamProxyMode::Disabled).await.unwrap();
+        let (commands, mut commands_rx) = mpsc::unbounded_channel();
+        let (notifier, _notify_rx) = mpsc::unbounded_channel();
+        let (views, _views_rx) = watch::channel(Arc::from(""));
+        let (me, _me_rx) = mpsc::unbounded_channel::<Msg>();
+        let mut actor = Actor {
+            renderer: Renderer::new(),
+            logged_state: TransportState::NoMediaPresent,
+            subs: Subscriptions::default(),
+            proxy: Some(proxy.clone()),
+            enhance: None,
+            pending: None,
+            enhance_serial: 0,
+            commands,
+            notifier,
+            views,
+            me: me.downgrade(),
+            timers: 0,
+            sleep_timer: None,
+        };
+        actor.pending = Some(PendingLoad {
+            id: 1,
+            gen: castable_core::Gen(1),
+            media: castable_core::MediaDescriptor::video("https://media.example.com/watch/episode"),
+            task: tokio::spawn(async {}),
+        });
+
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\nhttps://media.example.com/media.mp4\n#EXT-X-ENDLIST\n".to_owned();
+        let sources = vec![crate::proxy::GeneratedSource {
+            url: "https://media.example.com/media.mp4".into(),
+            headers: Vec::new(),
+        }];
+        let (reply, rejected) = oneshot::channel();
+        actor.handle(Msg::ActivateGenerated {
+            playlist: "not a playlist".into(),
+            playlists: Vec::new(),
+            sources: sources.clone(),
+            reply,
+        });
+        assert_eq!(rejected.await.unwrap(), Err(crate::proxy::GeneratedRejection::NotAPlaylist));
+        assert!(actor.pending.is_some(), "a rejected activation must not cancel the pending load");
+
+        let (reply, result) = oneshot::channel();
+        actor.handle(Msg::ActivateGenerated {
+            playlist: playlist.clone(),
+            playlists: Vec::new(),
+            sources: sources.clone(),
+            reply,
+        });
+        let activated = result.await.unwrap().unwrap();
+        assert!(proxy.owns(&activated));
+
+        let enhanced = crate::enhance::Enhanced {
+            title: Some("Late enhancement".into()),
+            playlist,
+            playlists: Vec::new(),
+            sources,
+        };
+        actor.handle(Msg::Enhanced { id: 1, gen: castable_core::Gen(1), result: Ok(enhanced) });
+        assert!(proxy.owns(&activated), "late enhancement replaced the activated generated session");
         assert!(commands_rx.try_recv().is_err(), "stale enhancement reached the player");
     }
 
