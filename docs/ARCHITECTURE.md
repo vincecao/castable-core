@@ -136,6 +136,9 @@ DLNA, player events and local controls. A command reply confirms the actor accep
 and queued its effects. The player reports load completion or failure later. SOAP and DIDL-Lite
 parsing, GENA notifications, SSDP and UPnP faults stay in the DLNA adapter. Both paths admit only
 supported web URLs, discard sender-supplied request headers and drop invalid artwork or subtitle URLs.
+Inside the core, `Session::sender_command` is that enforcing boundary; `Session::handle` is for
+screen and player inputs and trusted reducer tests, because an `Input::Sender` value carries no
+sender identity.
 
 A valid load takes over the single session in actor order. An invalid load leaves the current owner
 and playback intact. Play, pause, seek and stop require ownership. Stop retains the current media and
@@ -241,7 +244,8 @@ promises it.
 ### The four rules
 
 Checked first in TLA+ (`models/cast-session/`), then against the Rust code by an exhaustive test
-(`tests/session_model.rs`, every input sequence to depth 14). Each holds by construction:
+(`tests/session_model.rs`, input sequences to depth 14 through the enforcing sender boundary).
+Each holds by construction:
 
 | Rule | How the design guarantees it |
 | --- | --- |
@@ -249,6 +253,12 @@ Checked first in TLA+ (`models/cast-session/`), then against the Rust code by an
 | A replaced cast never stays on screen | One `Cast` at a time; a new cast bumps the `Gen`; events from an old `Gen` are dropped |
 | Pressing Play is never lost | Play while loading becomes `AfterLoad::Play` instead of UPnP error 701 |
 | "Loading" only while something loads | A stopped or failed load goes to `Unloaded`, which reports Stopped |
+
+The same model and harness cover the sender boundary: ownership follows valid-load takeover,
+exact-owner disconnect release and ownerless communal control (`OwnershipMatchesModel`), and only
+canonical web media without sender headers can reach the player (`OnlyAdmittedMedia`). The search
+uses the anonymous owner plus two identified connections; non-owner commands are checked as
+refusals without becoming new search states, which keeps depth 14 practical.
 
 Also by design: a **seek while loading** is stored in `cast.position` and applied as `[Seek, Play]`
 once loaded; a **live stream or an unseekable sequential stream** refuses Seek with `SeekModeNotSupported`, shows no duration and restarts from the beginning after a closed player; a **mid-play load failure**

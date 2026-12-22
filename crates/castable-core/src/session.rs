@@ -444,7 +444,9 @@ pub struct ScreenCommand {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
-    /// From a phone. UPnP names no cast, so it acts on the current one.
+    /// A trusted sender transition for the reducer. Because the input carries no
+    /// sender identity, callers outside the session must use [`Session::sender_command`]
+    /// instead of constructing this variant themselves.
     Sender(SenderCommand),
     /// From the receiver's screen; dropped if its cast has been replaced.
     Screen(ScreenCommand),
@@ -535,6 +537,12 @@ impl Session {
         self.phase.cast()
     }
 
+    /// Who owns the current cast, or `None` when there is no owner: the cast
+    /// is communal, or there is no cast.
+    pub fn owner(&self) -> Option<&SenderOwner> {
+        self.owner.as_ref()
+    }
+
     pub fn transport_state(&self) -> TransportState {
         match &self.phase {
             Phase::Idle => TransportState::NoMediaPresent,
@@ -617,7 +625,11 @@ impl Session {
         controls.iter().copied().filter(move |control| can_seek || *control != C::Seek)
     }
 
-    pub(crate) fn sender_command(
+    /// Applies a transport command as `sender`, enforcing media admission and
+    /// current-cast ownership. A valid load always takes over and names its
+    /// sender as the new owner; every other transport command requires that
+    /// sender to own the cast, unless the cast is ownerless and communal.
+    pub fn sender_command(
         &mut self,
         sender: SenderOwner,
         mut command: SenderCommand,
@@ -643,8 +655,9 @@ impl Session {
 
     /// Releases the sender's ownership if it still owns the cast. Returns
     /// whether ownership was released: DLNA projections widen then, which
-    /// is an event subscribers should hear about.
-    pub(crate) fn sender_disconnected(&mut self, id: &SenderId) -> bool {
+    /// is an event subscribers should hear about. A disconnected identity must
+    /// not send later commands; a new connection gets a fresh identity.
+    pub fn sender_disconnected(&mut self, id: &SenderId) -> bool {
         if matches!(&self.owner, Some(SenderOwner::Identified(owner)) if owner == id) {
             self.owner = None;
             true
@@ -681,11 +694,10 @@ impl Session {
         Outcome { commands, changed }
     }
 
-    /// Applies trusted reducer input. This is the pure transition the exhaustive
-    /// model drives: `Input::Sender` commands given here bypass media admission
-    /// and ownership, because the input carries no sender identity. Callers that
-    /// are not the model harness must uphold both themselves — network adapters
-    /// use the receiver sender API, which enforces them, instead of this entry.
+    /// Applies trusted reducer input. `Input::Sender` commands given here
+    /// bypass media admission and ownership, because the input carries no
+    /// sender identity; use [`Session::sender_command`] for them instead.
+    /// Screen and player inputs carry enough context to remain safe here.
     pub fn handle(&mut self, input: Input) -> Result<Outcome, PlaybackError> {
         let before = (self.transport_state(), self.cast().map(|c| (c.gen, c.can_seek())));
         let current_gen = self.cast().map(|cast| cast.gen);
