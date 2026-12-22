@@ -35,12 +35,16 @@ enum Route {
     Control(Service),
     Subscribe(Service),
     Unsubscribe,
+    Ingest,
     NotFound,
 }
 
 fn route(method: &Method, path: &str) -> Route {
     if method == Method::GET && path == DESCRIPTION_PATH {
         return Route::Description;
+    }
+    if method == Method::POST && path == crate::ingest::PATH {
+        return Route::Ingest;
     }
     let Some(service) = Service::from_path(path) else { return Route::NotFound };
     match method.as_str() {
@@ -61,7 +65,7 @@ pub async fn handle(
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let route = route(&method, &path);
-    let changes_state = matches!(route, Route::Control(_) | Route::Subscribe(_) | Route::Unsubscribe);
+    let changes_state = matches!(route, Route::Control(_) | Route::Subscribe(_) | Route::Unsubscribe | Route::Ingest);
     let resp = if changes_state && from_a_web_page(&req) {
         // A cast app sends no Origin; a browser always does on a POST,
         // cross-site or after DNS rebinding. Without this, any web page a
@@ -75,6 +79,7 @@ pub async fn handle(
             Route::Control(service) => control(service, req, &ctx, peer).await,
             Route::Subscribe(service) => subscribe(service, &req, &ctx, peer).await,
             Route::Unsubscribe => unsubscribe(&req, &ctx).await,
+            Route::Ingest => ingest(req, &ctx, peer).await,
             Route::NotFound => empty(StatusCode::NOT_FOUND),
         }
     };
@@ -89,15 +94,27 @@ pub async fn handle(
     Ok(with_server(resp, &ctx.device.borrow()))
 }
 
+/// Reads one POST body under the endpoints' shared invariant: at most `cap`
+/// bytes, all of it inside the body timeout, lossy UTF-8 (a malformed body
+/// fails its own parse next). The error is the status the endpoint answers.
+async fn read_body(req: Request<Incoming>, cap: usize) -> Result<String, StatusCode> {
+    match tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), cap).collect()).await {
+        Ok(Ok(b)) => Ok(String::from_utf8_lossy(&b.to_bytes()).into_owned()),
+        Ok(Err(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+
 async fn control(service: Service, req: Request<Incoming>, ctx: &Ctx, peer: std::net::SocketAddr) -> Resp {
     // Which phone and app sent it: worth a line on every cast.
     let agent = header(&req, "user-agent").unwrap_or("").to_owned();
-    let body = match tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), MAX_BODY).collect()).await {
-        Ok(Ok(b)) => String::from_utf8_lossy(&b.to_bytes()).into_owned(),
-        Ok(Err(_)) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => {
-            tracing::info!(peer = %peer.ip(), service = service.id(), "control refused: the request body didn't arrive in time");
-            return empty(StatusCode::REQUEST_TIMEOUT);
+    let body = match read_body(req, MAX_BODY).await {
+        Ok(body) => body,
+        Err(status) => {
+            if status == StatusCode::REQUEST_TIMEOUT {
+                tracing::info!(peer = %peer.ip(), service = service.id(), "control refused: the request body didn't arrive in time");
+            }
+            return empty(status);
         }
     };
     let result = async {
@@ -121,6 +138,46 @@ async fn control(service: Service, req: Request<Incoming>, ctx: &Ctx, peer: std:
     match result {
         Ok(xml_body) => with_ext(xml(StatusCode::OK, xml_body)),
         Err(e) => xml(StatusCode::INTERNAL_SERVER_ERROR, soap::fault(&e)),
+    }
+}
+
+/// `POST /cast` (ME-204): a phone shares a video page link, bare or with the
+/// extraction it produced itself. Fire-and-forget: the answer only confirms
+/// the cast was admitted and queued, never how playback or enhancement ends.
+async fn ingest(req: Request<Incoming>, ctx: &Ctx, peer: std::net::SocketAddr) -> Resp {
+    let agent = header(&req, "user-agent").unwrap_or("").to_owned();
+    let body = match read_body(req, crate::ingest::MAX_BODY).await {
+        Ok(body) => body,
+        Err(status) => {
+            if status == StatusCode::REQUEST_TIMEOUT {
+                tracing::info!(peer = %peer.ip(), "ingest refused: the request body didn't arrive in time");
+            }
+            return empty(status);
+        }
+    };
+    let ingestion = match crate::ingest::parse(&body) {
+        Ok(ingestion) => ingestion,
+        Err(rejection) => {
+            tracing::info!(peer = %peer.ip(), user_agent = %agent, reason = rejection.reason(), "ingest refused");
+            return text(StatusCode::BAD_REQUEST, rejection.reason());
+        }
+    };
+    let shape = match &ingestion {
+        crate::ingest::Ingestion::Link(_) => "link",
+        crate::ingest::Ingestion::Bundle { .. } => "bundle",
+    };
+    match crate::ingest::submit(&ctx.actor, ingestion) {
+        Ok(()) => {
+            tracing::info!(peer = %peer.ip(), user_agent = %agent, shape, "ingest cast");
+            empty(StatusCode::NO_CONTENT)
+        }
+        // The submission is a single actor message, so the only failure is a
+        // receiver already gone; playback and enhancement resolve after the
+        // answer either way, never inside it.
+        Err(error) => {
+            tracing::info!(peer = %peer.ip(), user_agent = %agent, shape, reason = %error, "ingest refused");
+            text(StatusCode::SERVICE_UNAVAILABLE, "receiver playback is unavailable")
+        }
     }
 }
 
@@ -180,6 +237,13 @@ fn xml(status: StatusCode, body: String) -> Resp {
     let mut r = Response::new(Full::new(Bytes::from(body)));
     *r.status_mut() = status;
     r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/xml; charset=\"utf-8\""));
+    r
+}
+
+fn text(status: StatusCode, body: &str) -> Resp {
+    let mut r = Response::new(Full::new(Bytes::from(body.to_owned())));
+    *r.status_mut() = status;
+    r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=\"utf-8\""));
     r
 }
 

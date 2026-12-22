@@ -58,6 +58,15 @@ pub enum Msg {
     Screen(ScreenCommand),
     /// A remembered cast, played again from the screen.
     Replay(Box<castable_core::MediaDescriptor>),
+    /// A shared page link from the ingestion endpoint (ME-204). The whole
+    /// submission is this one turn: the bundle joins the extraction store,
+    /// then the cast is admitted as `SetUri`+`Play` — atomically, so no
+    /// racing cast can consume the bundle first and no disconnecting client
+    /// can leave the cast admitted but never played.
+    Ingest {
+        media: castable_core::MediaDescriptor,
+        extraction: Option<crate::enhance::Extraction>,
+    },
     /// A player key, turned into a press on what's shown now.
     Key(PlayerKey),
     Subscribe {
@@ -91,8 +100,13 @@ pub struct Actor {
     /// with it and rewrites the load; see `apply`.
     proxy: Option<Arc<crate::proxy::Proxy>>,
     /// Enhanced playback through a user-installed extractor (ME-203), when
-    /// the host configured one. `None` makes every page link load as sent.
+    /// the host configured one. `None` means no local extraction; a
+    /// phone-supplied bundle can still enhance on its own.
     enhance: Option<Arc<crate::enhance::EnhanceConfig>>,
+    /// The phone-supplied extraction store (ME-204), claimed inside the load
+    /// gate's own turn. Present wherever the ingestion endpoint's bundles
+    /// can be consumed — desktop, where enhancement exists.
+    extractions: Option<Arc<crate::ingest::Extractions>>,
     /// The load withheld while enhancement runs, if any. Only one load is
     /// ever pending: a newer load, Stop or Close cancels it by replacing or
     /// clearing this slot, and the serial makes the cancelled task's late
@@ -129,6 +143,7 @@ impl Actor {
     pub fn spawn(
         proxy: Option<Arc<crate::proxy::Proxy>>,
         enhance: Option<Arc<crate::enhance::EnhanceConfig>>,
+        extractions: Option<Arc<crate::ingest::Extractions>>,
         commands: mpsc::UnboundedSender<PlayerCommand>,
         views: watch::Sender<Arc<str>>,
     ) -> mpsc::UnboundedSender<Msg> {
@@ -144,6 +159,7 @@ impl Actor {
             views,
             proxy,
             enhance,
+            extractions,
             pending: None,
             enhance_serial: 0,
             me: tx.downgrade(),
@@ -337,6 +353,28 @@ impl Actor {
                     tracing::info!(code = %code.id(), error = code.name(), detail = %error, "replay refused");
                 }
             },
+            Msg::Ingest { media, extraction } => {
+                // The bundle joins the store in the same turn that admits its
+                // cast, so the cast's own load gate is the first one that can
+                // ever see it: a bare cast already waiting went through the
+                // gate before the store held anything, and a later one reads
+                // what this turn's claim leaves behind. A bundle sent to a
+                // receiver without the store (mobile) plays as the bare link.
+                if let (Some(store), Some(extraction)) = (&self.extractions, extraction) {
+                    store.insert(&media.url, extraction);
+                }
+                // Admission is the remembered-cast shape exactly: SetUri then
+                // Play through the anonymous owner, communal from the start.
+                match self.renderer.replay(media) {
+                    Ok(reply) => {
+                        self.apply(reply);
+                    }
+                    Err(error) => {
+                        let code = ErrorCode::from(&error);
+                        tracing::info!(code = %code.id(), error = code.name(), detail = %error, "ingest cast refused");
+                    }
+                }
+            }
             Msg::Screen(press) => {
                 let (command, gen) = (press.command.kind(), press.gen.0);
                 tracing::info!(command, gen, "screen press");
@@ -407,14 +445,36 @@ impl Actor {
                 // A page link may be enhanced before the player sees it
                 // (ME-203). This is the actor's load gate: the session has
                 // already entered Loading for `gen`, and the player gets
-                // Stop now and a Load once extraction resolves.
-                if enhance
-                    && self.enhance.is_some()
+                // Stop now and a Load once extraction resolves. The gate
+                // stays closed when no venue could answer for this link
+                // (ME-204): a receiver with neither a local extractor nor a
+                // phone-supplied extraction for exactly this URL plays the
+                // link exactly as it did before the gate existed.
+                let input = if enhance
                     && self.proxy.is_some()
                     && crate::enhance::is_page_link(media)
                     && !self.proxy.as_ref().is_some_and(|proxy| proxy.owns(&media.url))
                 {
-                    self.begin_enhance(*gen, media.clone());
+                    // The phone-supplied store is claimed inside this very
+                    // turn (ME-204): a hit belongs to this load whatever
+                    // happens next — no second gated load can race the
+                    // extraction task for it, and a load that consumed its
+                    // bundle and is then cancelled or fails has spent it,
+                    // exactly as the store's consume-once design says.
+                    match self.extractions.as_ref().and_then(|store| store.claim(&media.url)) {
+                        Some(extraction) => Some(crate::enhance::ExtractionInput::Preloaded(extraction)),
+                        None => match &self.enhance {
+                            Some(config) if config.extractor.could_extract(&media.url) => {
+                                Some(crate::enhance::ExtractionInput::Extract(config.extractor.clone()))
+                            }
+                            _ => None,
+                        },
+                    }
+                } else {
+                    None
+                };
+                if let Some(input) = input {
+                    self.begin_enhance(*gen, media.clone(), input);
                     return;
                 }
                 // The proxy is fed only here, from commands the session
@@ -460,8 +520,18 @@ impl Actor {
     /// a replacement or reset aborts it, making a late answer impossible to
     /// match. Registration itself is the answer handler's job, so an aborted
     /// or stale pipeline never mutates the proxy.
-    fn begin_enhance(&mut self, gen: castable_core::Gen, media: MediaDescriptor) {
-        let (Some(proxy), Some(config)) = (self.proxy.clone(), self.enhance.clone()) else { return };
+    fn begin_enhance(
+        &mut self,
+        gen: castable_core::Gen,
+        media: MediaDescriptor,
+        input: crate::enhance::ExtractionInput,
+    ) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        let capabilities = self
+            .enhance
+            .as_ref()
+            .map_or_else(crate::enhance::PlayerCapabilities::default, |config| config.capabilities);
+        let timeout = self.enhance.as_ref().map_or(crate::enhance::DEFAULT_TIMEOUT, |config| config.timeout);
         // Withholding the replacement must not keep the replaced cast's token
         // alive while extraction runs. The pipeline only borrows the client;
         // its own registration happens after the answer is accepted.
@@ -480,7 +550,7 @@ impl Actor {
             // panic into a fallback answer instead of a load stranded forever;
             // aborting this task drops the set, which aborts the work too.
             let mut work = tokio::task::JoinSet::new();
-            work.spawn(async move { crate::enhance::run(&config, &proxy, &page_url).await });
+            work.spawn(async move { crate::enhance::run(input, capabilities, timeout, &proxy, &page_url).await });
             let result = match work.join_next().await {
                 Some(Ok(result)) => result,
                 Some(Err(error)) => {
@@ -878,6 +948,7 @@ mod tests {
             subs: Subscriptions::default(),
             proxy: Some(proxy.clone()),
             enhance: None,
+            extractions: None,
             pending: None,
             enhance_serial: 0,
             commands,
@@ -927,6 +998,7 @@ mod tests {
             subs: Subscriptions::default(),
             proxy: Some(proxy.clone()),
             enhance: None,
+            extractions: None,
             pending: None,
             enhance_serial: 0,
             commands,
@@ -981,6 +1053,7 @@ mod tests {
             subs: Subscriptions::default(),
             proxy: Some(proxy.clone()),
             enhance: None,
+            extractions: None,
             pending: None,
             enhance_serial: 0,
             commands,
@@ -1051,8 +1124,9 @@ mod tests {
                 &[crate::proxy::GeneratedSource { url: "https://media.example.com/media.mp4".into(), headers: vec![] }],
             )
             .unwrap();
+        let extractor: Arc<dyn crate::enhance::Extractor> = Arc::new(NeverAnswers);
         let enhance = Arc::new(crate::enhance::EnhanceConfig::new(
-            Arc::new(NeverAnswers),
+            extractor.clone(),
             crate::enhance::PlayerCapabilities::default(),
         ));
         let (commands, mut commands_rx) = mpsc::unbounded_channel();
@@ -1065,6 +1139,7 @@ mod tests {
             subs: Subscriptions::default(),
             proxy: Some(proxy.clone()),
             enhance: Some(enhance),
+            extractions: None,
             pending: None,
             enhance_serial: 0,
             commands,
@@ -1078,6 +1153,7 @@ mod tests {
         actor.begin_enhance(
             castable_core::Gen(2),
             castable_core::MediaDescriptor::video("https://media.example.com/watch/new"),
+            crate::enhance::ExtractionInput::Extract(extractor),
         );
         assert_eq!(commands_rx.try_recv(), Ok(PlayerCommand::Stop));
         assert!(!proxy.owns(&live), "the replaced session stayed fetchable while extraction ran");
@@ -1107,6 +1183,7 @@ mod tests {
             subs: Subscriptions::default(),
             proxy: None,
             enhance: Some(enhance),
+            extractions: None,
             pending: None,
             enhance_serial: 0,
             commands,

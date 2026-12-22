@@ -32,6 +32,7 @@ pub mod enhance;
 pub mod fcast;
 mod gena;
 mod http;
+mod ingest;
 mod network;
 pub mod player;
 pub mod profile;
@@ -398,13 +399,20 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     };
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (proxy, stream_proxy_addr): (Option<std::sync::Arc<proxy::Proxy>>, Option<SocketAddr>) = (None, None);
-    // Enhancement needs both an extractor and the proxy it registers with;
-    // mobile has neither, so the config is ignored there.
+    // Enhancement needs the proxy it registers with; mobile has neither
+    // that nor a local extractor, so the config is ignored there. The host's
+    // config passes through untouched (ME-203): it describes local
+    // extraction only. Beside it stands the ingestion endpoint's extraction
+    // store (ME-204), the receiver's own on desktop — a phone-supplied
+    // bundle enhances whether or not the host configured an extractor, and
+    // the store is what the gate claims first.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let enhance = if proxy.is_some() { config.enhance.clone().map(Arc::new) } else { None };
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let extractions = Some(Arc::new(ingest::Extractions::new()));
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let enhance: Option<Arc<EnhanceConfig>> = None;
-    let actor = actor::Actor::spawn(proxy, enhance, cmd_tx, views_tx);
+    let (enhance, extractions): (Option<Arc<EnhanceConfig>>, Option<Arc<ingest::Extractions>>) = (None, None);
+    let actor = actor::Actor::spawn(proxy, enhance, extractions, cmd_tx, views_tx);
 
     let http_addr = bound.addr;
     let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });

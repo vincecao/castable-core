@@ -220,6 +220,24 @@ The transitions are pure functions, `Phase::on_sender(self, cmd) -> (Phase, Resu
 and `Phase::on_player(self, ev) -> (Phase, Vec<PlayerCommand>)`. A refusal returns the phase
 unchanged, so there is no hand-written rollback.
 
+#### Companion ingestion (`POST /cast`, ME-204)
+
+`ingest.rs` is a third sender adapter at the same seam, for sharing a video page link to the
+receiver without any Castable app on the phone: a power user's own tool (a Termux
+`termux-url-opener` script, an a-Shell Shortcut) POSTs to `/cast` on the receiver's existing
+HTTP server — no new port, firewall rule or discovery story. The body is either a bare page
+link (the URL alone as the body) or extraction JSON the phone produced itself
+(`yt-dlp -j` verbatim, recognised by `webpage_url`/`formats`). Both shapes become one
+`Msg::Ingest`, and the whole submission is a single actor turn: the bundle joins the
+extraction store, then the cast is admitted as `SetUri`+`Play` through the anonymous owner —
+communal from the start, exactly what a DLNA cast of the same link would be. Because the turn
+is atomic, no racing cast can consume a bundle meant for another and no disconnecting client
+can leave a cast admitted but never played; the endpoint's only failure past parsing is a
+receiver already gone (503). Otherwise the reply only confirms admission (204); playback and
+any enhancement resolve after it, and a refusal is a plain-text reason with no internals.
+What the extraction bundle changes is in §4's enhancement section; the endpoint itself never
+promises it.
+
 ### The four rules
 
 Checked first in TLA+ (`models/cast-session/`), then against the Rust code by an exhaustive test
@@ -323,7 +341,8 @@ rule, discards invalid artwork and subtitle URLs, and drops request headers and 
   phone doesn't delay the others, and three failures in a row (or a full queue) drop it. The
   initial event waits 200 ms, so it arrives after the SUBSCRIBE reply that carries its SID. A
   queue's worker lives as long as its subscription: unsubscribing, dropping or expiry ends it.
-- Control, SUBSCRIBE and UNSUBSCRIBE from a web page are refused (403): a request carrying an
+- Control, SUBSCRIBE, UNSUBSCRIBE and ingestion (`POST /cast`) from a web page are refused (403):
+  a request carrying an
   `Origin` header other than a browser extension's (`chrome-extension://`, `moz-extension://`,
   `safari-web-extension://`). Cast apps send none; browsers add one to every POST, cross-site or
   after DNS rebinding, so without this any page a person on the LAN opens could drive the receiver.
@@ -335,6 +354,8 @@ rule, discards invalid artwork and subtitle URLs, and drops request headers and 
   in the path is fine (servers serve `My Video.mp4` as is); a space in the host fails the WHATWG parse.
 - HTTP serves at most 64 connections at once. A client has 10 s to send a request's headers
   (which also closes an idle keep-alive connection) and 10 s more for a control body (else 408).
+  Bodies are capped: 256 KiB for control, 4 MiB for ingestion (half the extractor's stdout cap —
+  wire input, unlike process output, arrives concurrently); larger never reaches parsing (413).
   SSDP answers M-SEARCH only from private, shared (100.64/10), link-local or loopback addresses,
   at most 32 at a time, so it can't be used as a reflector or flooded into queueing tasks.
 
@@ -494,16 +515,17 @@ no shell, one argv entry for the page URL, an 8 MiB stdout cap and `kill_on_drop
 configured timeout covers the whole extract/index pipeline, so a stalled CDN cannot hold
 the original load hostage either. Cookies and login state reach the extractor only as
 user-supplied arguments; this module never reads or writes them. A missing binary is
-just a failed run; absent config means the gate never runs. Mobile ignores `enhance`
+just a failed run. Mobile ignores `enhance`
 (no process seam or TLS client) and `run` returns `ExtractorUnavailable`.
 
 Only an explicitly given page link is a candidate: `is_page_link` requires a non-live video
 whose descriptor has no known format/MIME and is not already proxy-owned. Sender direct-file
-loads are never rewritten (the identity constraint), and a load needs both `enhance` and the
-proxy to enter the gate.
+loads are never rewritten (the identity constraint), and a load needs `enhance`, the proxy
+and an extractor that could answer for it (`Extractor::could_extract`, conservative — the
+process extractor cannot know without running and always says yes) to enter the gate.
 
-The pipeline is one direction shared by every input venue (local extractor now; the
-phone-extracted bundle of ME-204 later): extractor JSON (`Extraction::parse`) →
+The pipeline is one direction shared by every input venue (the local extractor, or a
+phone-supplied extraction bundle — ME-204 below): extractor JSON (`Extraction::parse`) →
 capability selection (`select`: only direct http(s) MP4/MOV/M4V format URLs passing the
 cast host rule, with an enabled video codec family and height inside `PlayerCapabilities`
 (an unknown height qualifies only when the host sets no limit); highest `(height,
@@ -570,6 +592,35 @@ generated URL is already proxy-owned, so `apply` passes it through without revok
 registration it needs. There is no session state or transition change; the statechart and
 `models/system` traces stay as they were, with the gate living entirely on the actor's
 command output boundary.
+
+**The two extraction venues (ME-204).** Enhancement has two inputs with different orderings,
+and the gate treats them differently rather than hiding one behind the other. The first is the
+ingestion endpoint's extraction store (`ingest::Extractions`): a small consume-once map keyed
+by page link (8 entries, 10 minutes — the share and its cast arrive together, and the bound
+only has to outlive queueing and the gate). It is deliberately not an `Extractor`: the gate
+*claims* it inside the actor turn that gates the load, so a hit belongs to that load whatever
+happens next — no second cast's extraction task can race for it, and the insertion itself
+happened in the same turn that admitted the bundle's cast, so no already-queued cast of the
+same page can see it either. The second is the host's extractor, asked only after the store
+misses, exactly as ME-203 left it. A phone that POSTs extraction JSON therefore enhances even
+a receiver with no extractor of its own — selection, indexing, registration and the proxy
+invariants are the receiver's either way, unchanged. A hit is consumed once: a later cast of
+the same page deserves the extraction that arrived with it, not a stale one, and a cast whose
+enhancement is then cancelled or fails has spent it, so without a fresh bundle the next share
+falls to the local program or plays as before. The store key is the cast's admitted URL by
+construction — both are the sender's spelling, trimmed, which is all `web_url`
+canonicalization ever changes.
+
+Because the store knows exactly which links it holds, claiming is what keeps absence silent: a
+bare share with nothing on offer — no bundle, no local extractor — never enters the gate at
+all (no Stop-first, no extraction attempt), and the original load plays exactly as it did
+before the gate existed. The store is the receiver's own on desktop, composed regardless of
+the host's `enhance`: a host that configures nothing still enhances phone-extracted shares,
+with the conservative default `PlayerCapabilities` (H.264, AAC, 1080p) and the default budget,
+because the ingestion endpoint is not the host's feature to switch — it is part of the
+receiver, like DLNA control itself. The ingestion handler logs the peer, the agent and the
+shape, never the link; once admitted, the cast logs exactly what every cast logs. Extraction
+headers reach upstream only through the proxy's injection allowlist, phone-supplied or not.
 
 ## 5. Players
 
