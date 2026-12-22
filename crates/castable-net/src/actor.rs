@@ -407,9 +407,13 @@ impl Actor {
                 // A page link may be enhanced before the player sees it
                 // (ME-203). This is the actor's load gate: the session has
                 // already entered Loading for `gen`, and the player gets
-                // Stop now and a Load once extraction resolves.
+                // Stop now and a Load once extraction resolves. The gate
+                // stays closed when no venue could answer for this link
+                // (ME-204): a receiver with neither a local extractor nor a
+                // phone-supplied extraction for exactly this URL plays the
+                // link exactly as it did before the gate existed.
                 if enhance
-                    && self.enhance.is_some()
+                    && self.enhance.as_ref().is_some_and(|config| config.extractor.could_extract(&media.url))
                     && self.proxy.is_some()
                     && crate::enhance::is_page_link(media)
                     && !self.proxy.as_ref().is_some_and(|proxy| proxy.owns(&media.url))

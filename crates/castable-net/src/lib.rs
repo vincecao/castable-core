@@ -32,6 +32,7 @@ pub mod enhance;
 pub mod fcast;
 mod gena;
 mod http;
+mod ingest;
 mod network;
 pub mod player;
 pub mod profile;
@@ -399,15 +400,31 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (proxy, stream_proxy_addr): (Option<std::sync::Arc<proxy::Proxy>>, Option<SocketAddr>) = (None, None);
     // Enhancement needs both an extractor and the proxy it registers with;
-    // mobile has neither, so the config is ignored there.
+    // mobile has neither, so the config is ignored there. The extractor the
+    // gate sees is never the host's alone: the ingestion endpoint's venue
+    // (ME-204) answers first when a phone supplied its own extraction for a
+    // link, so a receiver without any extractor program still enhances
+    // phone-extracted shares. A host that configures no extractor gets the
+    // conservative default capabilities, and the venue's `could_extract`
+    // keeps the gate closed for everything else.
+    let extractions = Arc::new(ingest::Extractions::new(config.enhance.as_ref().map(|host| host.extractor.clone())));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let enhance = if proxy.is_some() { config.enhance.clone().map(Arc::new) } else { None };
+    let enhance = if proxy.is_some() {
+        let extractor: Arc<dyn enhance::Extractor> = extractions.clone();
+        let config = match config.enhance.clone() {
+            Some(host) => EnhanceConfig { extractor, capabilities: host.capabilities, timeout: host.timeout },
+            None => EnhanceConfig::new(extractor, enhance::PlayerCapabilities::default()),
+        };
+        Some(Arc::new(config))
+    } else {
+        None
+    };
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let enhance: Option<Arc<EnhanceConfig>> = None;
     let actor = actor::Actor::spawn(proxy, enhance, cmd_tx, views_tx);
 
     let http_addr = bound.addr;
-    let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });
+    let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone(), ingest: extractions });
     let status = if config.ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };
     let (discovery_tx, discovery) =
         watch::channel(Discovery { status, revision: 0, http_port: Some(http_addr.port()), addresses: Vec::new() });

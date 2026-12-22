@@ -48,6 +48,18 @@ pub trait Extractor: Send + Sync {
     /// release the resources they own on drop, as `ProcessExtractor` does
     /// with `kill_on_drop`.
     fn extract<'a>(&'a self, url: &'a str) -> ExtractFuture<'a>;
+
+    /// Whether `extract` could plausibly answer for `url` right now: a
+    /// conservative check that must never say no when extraction would
+    /// succeed. The default is yes — a process extractor cannot know without
+    /// running — so hosts written against ME-203 are unchanged. The
+    /// phone-supplied venue (ME-204, `crate::ingest`) answers whether it
+    /// holds an extraction for exactly this link, so a receiver with nothing
+    /// to offer never enters the enhancement gate at all: a bare page-link
+    /// cast then plays exactly as it did before the gate existed.
+    fn could_extract(&self, _url: &str) -> bool {
+        true
+    }
 }
 
 /// What the receiver's player can decode. Selection expresses these facts,
