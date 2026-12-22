@@ -836,6 +836,12 @@ mod imp {
                             request = request.header(name, value.clone());
                         }
                     }
+                    if req_headers.contains_key(reqwest::header::RANGE) {
+                        // Range positions belong to the encoded representation.
+                        // Never invite gzip here: the client would transparently
+                        // decode it while forwarding the upstream Content-Range.
+                        request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
+                    }
                 }
                 let response = match tokio::time::timeout(HEADER_TIMEOUT, request.send()).await {
                     Ok(Ok(r)) => r,
@@ -2217,6 +2223,8 @@ mod imp {
             assert!(lower.contains("user-agent: extractorua/1.0"), "{lower}");
             assert!(!lower.contains("playerua"), "registered UA replaces the player's: {lower}");
             assert!(lower.contains("origin: https://example.com"), "registered Origin kept: {lower}");
+            assert!(lower.contains("accept-encoding: identity"), "range bytes must not negotiate gzip: {lower}");
+            assert!(!lower.contains("accept-encoding: gzip"), "gzip invalidates byte-range positions: {lower}");
             assert!(!lower.contains("cookie:"), "no cookie reaches upstream: {lower}");
             assert!(!lower.contains("authorization:"), "no authorization reaches upstream: {lower}");
             assert!(!lower.contains("x-api-key:"), "non-allowlisted header dropped: {lower}");

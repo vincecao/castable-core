@@ -450,7 +450,10 @@ Security review (recorded with ME-117):
   can carry, first occurrence winning. Everything else (Cookie, Authorization, Host,
   hop-by-hop names) never enters a session, and the player's own headers never join the
   registered set: the same upstream request carries the registered headers, the range
-  family a seek needs, and at most a player User-Agent fallback. A generated source must
+  family a seek needs, and at most a player User-Agent fallback. A ranged upstream
+  request asks for identity content coding, since transparent decompression would
+  invalidate the range positions while playlist responses may still arrive
+  gzip-compressed. A generated source must
   pass the same `web_url` cast rule as a cast URL or the whole registration is rejected
   with the live session untouched, and the registry bounds are checked up front so
   registration cannot evict its own sources. The enhancement pipeline (ME-203) uses these
@@ -511,9 +514,11 @@ canonicalize the selected format URLs with the same `reqwest::Url` spelling the 
 registry keys (so generated playlist URIs are encoded and synthetic-document collision
 checks compare the keys registration will really use) →
 fetch the stream head through the proxy's loopback-shielded client with only the
-allowlisted extractor headers and `Range: bytes=0-{len-1}`, following at most five
-redirects by hand with the same per-hop host rule the proxy applies (64 KiB doubling to
-4 MiB on truncation) → parse the `sidx` index → emit `byterange::media_playlist` (combined) or a
+allowlisted extractor headers and `Range: bytes=0-{len-1}`, asking for identity content
+coding because byte offsets belong to the encoded representation and requiring `206
+Partial Content` because a range-ignoring upstream cannot serve nonzero fragment offsets,
+following at most five redirects by hand with the same per-hop host rule the proxy applies
+(64 KiB doubling to 4 MiB on truncation) → parse the `sidx` index → emit `byterange::media_playlist` (combined) or a
 `byterange::multivariant_playlist` naming two receiver-generated sub-playlists at
 `https://generated.invalid/video.m3u8` / `audio.m3u8`. The pipeline stops there: it is
 concurrent with the session and must not commit side effects. Only the actor, after

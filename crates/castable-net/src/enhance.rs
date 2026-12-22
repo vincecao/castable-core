@@ -618,8 +618,9 @@ mod imp {
         !codec.is_empty() && codec.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     }
 
-    /// Fetches the head prefix until it holds the complete `sidx` box. A
-    /// server that ignores `Range` is still read only up to the prefix.
+    /// Fetches the head prefix until it holds the complete `sidx` box. Only a
+    /// partial-content answer can back the generated fragment offsets: a server
+    /// ignoring `Range` would return the whole file for every nonzero fragment.
     async fn fetch_index(client: &reqwest::Client, format: &ExtractedFormat) -> Result<StreamIndex, EnhanceError> {
         let mut len = HEAD_START;
         loop {
@@ -644,8 +645,12 @@ mod imp {
         let anchor = url.clone();
         let mut redirects = 0;
         loop {
-            let mut request =
-                client.get(url.clone()).header(reqwest::header::RANGE, format!("bytes=0-{}", len.saturating_sub(1)));
+            // Byte offsets are positions in the encoded representation. Asking
+            // for gzip would let transparent decompression shift every indexed byte.
+            let mut request = client
+                .get(url.clone())
+                .header(reqwest::header::RANGE, format!("bytes=0-{}", len.saturating_sub(1)))
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
             for (name, value) in crate::proxy::injection_headers(&format.headers) {
                 request = request.header(name, value);
             }
@@ -665,7 +670,7 @@ mod imp {
                 }
                 crate::proxy::RedirectLocation::Invalid => return Err(EnhanceError::Fetch),
             }
-            if !response.status().is_success() {
+            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(EnhanceError::Fetch);
             }
             let mut out = Vec::with_capacity(len as usize);
@@ -745,6 +750,28 @@ mod imp {
             format!("http://{addr}/stream.mp4")
         }
 
+        /// Serves `body` as one complete `200` response even when the request
+        /// asks for a range: the upstream cannot honestly back a byte-range
+        /// playlist, however well its head happens to parse.
+        fn serve_unranged(body: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                }
+            });
+            format!("http://{addr}/stream.mp4")
+        }
+
         fn format(url: &str) -> ExtractedFormat {
             ExtractedFormat {
                 url: url.into(),
@@ -791,6 +818,13 @@ mod imp {
             let url = serve(b"not an mp4".to_vec());
             let result = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url))).await;
             assert_eq!(result.unwrap_err(), EnhanceError::NotIndexed);
+        }
+
+        #[tokio::test]
+        async fn a_head_answered_without_byte_ranges_falls_back() {
+            let url = serve_unranged(head());
+            let result = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url))).await;
+            assert_eq!(result.unwrap_err(), EnhanceError::Fetch);
         }
 
         #[tokio::test]

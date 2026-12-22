@@ -367,6 +367,8 @@ async fn a_page_link_load_becomes_a_byte_range_playlist_served_through_the_proxy
     assert_eq!(fragment.body, vec![0xAB; 100]);
     let upstream_requests = upstream.seen.lock().unwrap().join("\n").to_ascii_lowercase();
     assert!(upstream_requests.contains("range: bytes=144-243"), "{upstream_requests}");
+    assert!(upstream_requests.contains("accept-encoding: identity"), "{upstream_requests}");
+    assert!(!upstream_requests.contains("accept-encoding: gzip"), "{upstream_requests}");
     assert!(upstream_requests.contains("referer: https://media.example.com/watch"), "{upstream_requests}");
     assert!(!upstream_requests.contains("cookie:"), "cookie reached upstream: {upstream_requests}");
     assert!(!upstream_requests.contains("secret=1"), "extractor cookie reached upstream: {upstream_requests}");
