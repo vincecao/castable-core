@@ -24,10 +24,6 @@ pub struct Ctx {
     /// The device as it is now: `Handle::rename` changes it.
     pub device: tokio::sync::watch::Receiver<DeviceInfo>,
     pub actor: mpsc::UnboundedSender<Msg>,
-    /// The phone-supplied extraction venue the ingestion endpoint fills
-    /// (ME-204). Always present; a cast only ever consumes it where the
-    /// enhancement machinery exists.
-    pub ingest: Arc<crate::ingest::Extractions>,
 }
 
 type Resp = Response<Full<Bytes>>;
@@ -98,15 +94,27 @@ pub async fn handle(
     Ok(with_server(resp, &ctx.device.borrow()))
 }
 
+/// Reads one POST body under the endpoints' shared invariant: at most `cap`
+/// bytes, all of it inside the body timeout, lossy UTF-8 (a malformed body
+/// fails its own parse next). The error is the status the endpoint answers.
+async fn read_body(req: Request<Incoming>, cap: usize) -> Result<String, StatusCode> {
+    match tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), cap).collect()).await {
+        Ok(Ok(b)) => Ok(String::from_utf8_lossy(&b.to_bytes()).into_owned()),
+        Ok(Err(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+
 async fn control(service: Service, req: Request<Incoming>, ctx: &Ctx, peer: std::net::SocketAddr) -> Resp {
     // Which phone and app sent it: worth a line on every cast.
     let agent = header(&req, "user-agent").unwrap_or("").to_owned();
-    let body = match tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), MAX_BODY).collect()).await {
-        Ok(Ok(b)) => String::from_utf8_lossy(&b.to_bytes()).into_owned(),
-        Ok(Err(_)) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => {
-            tracing::info!(peer = %peer.ip(), service = service.id(), "control refused: the request body didn't arrive in time");
-            return empty(StatusCode::REQUEST_TIMEOUT);
+    let body = match read_body(req, MAX_BODY).await {
+        Ok(body) => body,
+        Err(status) => {
+            if status == StatusCode::REQUEST_TIMEOUT {
+                tracing::info!(peer = %peer.ip(), service = service.id(), "control refused: the request body didn't arrive in time");
+            }
+            return empty(status);
         }
     };
     let result = async {
@@ -138,17 +146,13 @@ async fn control(service: Service, req: Request<Incoming>, ctx: &Ctx, peer: std:
 /// the cast was admitted and queued, never how playback or enhancement ends.
 async fn ingest(req: Request<Incoming>, ctx: &Ctx, peer: std::net::SocketAddr) -> Resp {
     let agent = header(&req, "user-agent").unwrap_or("").to_owned();
-    let body = match tokio::time::timeout(
-        BODY_TIMEOUT,
-        Limited::new(req.into_body(), crate::ingest::MAX_BODY).collect(),
-    )
-    .await
-    {
-        Ok(Ok(b)) => String::from_utf8_lossy(&b.to_bytes()).into_owned(),
-        Ok(Err(_)) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => {
-            tracing::info!(peer = %peer.ip(), "ingest refused: the request body didn't arrive in time");
-            return empty(StatusCode::REQUEST_TIMEOUT);
+    let body = match read_body(req, crate::ingest::MAX_BODY).await {
+        Ok(body) => body,
+        Err(status) => {
+            if status == StatusCode::REQUEST_TIMEOUT {
+                tracing::info!(peer = %peer.ip(), "ingest refused: the request body didn't arrive in time");
+            }
+            return empty(status);
         }
     };
     let ingestion = match crate::ingest::parse(&body) {
@@ -162,20 +166,17 @@ async fn ingest(req: Request<Incoming>, ctx: &Ctx, peer: std::net::SocketAddr) -
         crate::ingest::Ingestion::Link(_) => "link",
         crate::ingest::Ingestion::Bundle { .. } => "bundle",
     };
-    match crate::ingest::submit(&ctx.actor, &ctx.ingest, ingestion).await {
+    match crate::ingest::submit(&ctx.actor, ingestion) {
         Ok(()) => {
             tracing::info!(peer = %peer.ip(), user_agent = %agent, shape, "ingest cast");
             empty(StatusCode::NO_CONTENT)
         }
+        // The submission is a single actor message, so the only failure is a
+        // receiver already gone; playback and enhancement resolve after the
+        // answer either way, never inside it.
         Err(error) => {
             tracing::info!(peer = %peer.ip(), user_agent = %agent, shape, reason = %error, "ingest refused");
-            let (status, reason) = match error {
-                crate::SenderError::Playback(playback) => (StatusCode::BAD_REQUEST, playback.to_string()),
-                crate::SenderError::ReceiverUnavailable => {
-                    (StatusCode::SERVICE_UNAVAILABLE, "receiver playback is unavailable".into())
-                }
-            };
-            text(status, &reason)
+            text(StatusCode::SERVICE_UNAVAILABLE, "receiver playback is unavailable")
         }
     }
 }

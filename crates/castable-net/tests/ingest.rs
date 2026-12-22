@@ -291,7 +291,7 @@ async fn a_bundle_is_consumed_once_and_the_next_share_plays_as_before() {
     assert_eq!(share(rx.http_addr, &extraction_json(page, &media_url)).await.status, 204);
     assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Stop);
     let (_, media) = next_load(&mut rx.commands).await;
-    assert!(media.url.starts_with("http://127.0.0.1:"), "first share not enhanced: {}", media.url);
+    assert!(media.url.starts_with(&format!("http://{proxy_addr}")), "first share not enhanced: {}", media.url);
 
     // The same page shared again — bare this time — has nothing left on
     // offer: no gate, no Stop first, the link itself loads.
@@ -299,7 +299,6 @@ async fn a_bundle_is_consumed_once_and_the_next_share_plays_as_before() {
     let (gen, media) = next_load(&mut rx.commands).await;
     assert_eq!(gen, Gen(2));
     assert_eq!(media.url, page, "a consumed bundle must not enhance twice");
-    let _ = proxy_addr;
     rx.handle.shutdown().await;
 }
 

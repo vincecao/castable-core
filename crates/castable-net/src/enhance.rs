@@ -31,9 +31,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The default budget for extraction and indexing together. The process
-/// runner uses the same default so the two timeouts do not drift apart.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The default budget for extraction and indexing together, and the budget
+/// a phone-supplied bundle's indexing gets when the host configured nothing.
+/// The process runner uses the same default so the two do not drift apart.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A future returned by [`Extractor::extract`]; boxed so the seam stays
 /// dyn-safe for hosts that inject their own implementation.
@@ -52,11 +53,10 @@ pub trait Extractor: Send + Sync {
     /// Whether `extract` could plausibly answer for `url` right now: a
     /// conservative check that must never say no when extraction would
     /// succeed. The default is yes — a process extractor cannot know without
-    /// running — so hosts written against ME-203 are unchanged. The
-    /// phone-supplied venue (ME-204, `crate::ingest`) answers whether it
-    /// holds an extraction for exactly this link, so a receiver with nothing
-    /// to offer never enters the enhancement gate at all: a bare page-link
-    /// cast then plays exactly as it did before the gate existed.
+    /// running — so hosts written against ME-203 are unchanged. The gate
+    /// consults it only after the phone-supplied store (ME-204) missed, so a
+    /// receiver with neither a bundle nor an extractor never enters the gate
+    /// at all: a bare page-link cast then plays exactly as before.
     fn could_extract(&self, _url: &str) -> bool {
         true
     }
@@ -91,8 +91,11 @@ impl PlayerCapabilities {
     }
 }
 
-/// How enhanced playback is enabled. `None` on a [`crate::Config`] makes the
-/// whole feature invisible: every load plays exactly as the sender sent it.
+/// How local extraction is configured. `None` on a [`crate::Config`] means
+/// the receiver has no extractor of its own; on desktop a phone-supplied
+/// bundle (ME-204) can still enhance a share, with the conservative default
+/// capabilities and timeout, because the ingestion endpoint is the
+/// receiver's own. Mobile never enhances either way.
 #[derive(Clone)]
 pub struct EnhanceConfig {
     /// The user-installed extractor.
@@ -392,6 +395,14 @@ fn format_from(value: &serde_json::Value) -> Option<ExtractedFormat> {
     })
 }
 
+/// Where one enhancement's extraction comes from. A discriminated union: a
+/// phone-supplied bundle is already claimed at the gate, so no extraction
+/// step remains for it; anything else is the host's extractor, asked now.
+pub(crate) enum ExtractionInput {
+    Preloaded(Extraction),
+    Extract(Arc<dyn Extractor>),
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) use imp::run;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -399,7 +410,9 @@ pub use imp::ProcessExtractor;
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) async fn run(
-    _config: &EnhanceConfig,
+    _input: ExtractionInput,
+    _capabilities: PlayerCapabilities,
+    _timeout: Duration,
     _proxy: &crate::proxy::Proxy,
     _page_url: &str,
 ) -> Result<Enhanced, EnhanceError> {
@@ -508,10 +521,19 @@ mod imp {
 
     /// One run of the whole pipeline: extract, select and index. Registration
     /// is the actor's commit step once it knows this run is still current.
-    pub(crate) async fn run(config: &EnhanceConfig, proxy: &Proxy, page_url: &str) -> Result<Enhanced, EnhanceError> {
+    pub(crate) async fn run(
+        input: ExtractionInput,
+        capabilities: PlayerCapabilities,
+        timeout: Duration,
+        proxy: &Proxy,
+        page_url: &str,
+    ) -> Result<Enhanced, EnhanceError> {
         let work = async {
-            let extraction = config.extractor.extract(page_url).await?;
-            let selection = select(&extraction, &config.capabilities).ok_or(EnhanceError::NoFormat)?;
+            let extraction = match input {
+                ExtractionInput::Preloaded(extraction) => extraction,
+                ExtractionInput::Extract(extractor) => extractor.extract(page_url).await?,
+            };
+            let selection = select(&extraction, &capabilities).ok_or(EnhanceError::NoFormat)?;
             let prepared = prepare(proxy.client(), &selection).await?;
             Ok(Enhanced {
                 title: extraction.title,
@@ -524,7 +546,7 @@ mod imp {
         // points at a stalls-forever CDN must still return the original load.
         // Dropping the work future cancels its fetch, and the process runner's
         // own timeout/kill_on_drop covers its child.
-        tokio::time::timeout(config.timeout, work).await.unwrap_or(Err(EnhanceError::Timeout))
+        tokio::time::timeout(timeout, work).await.unwrap_or(Err(EnhanceError::Timeout))
     }
 
     #[derive(Debug)]

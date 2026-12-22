@@ -226,13 +226,17 @@ unchanged, so there is no hand-written rollback.
 receiver without any Castable app on the phone: a power user's own tool (a Termux
 `termux-url-opener` script, an a-Shell Shortcut) POSTs to `/cast` on the receiver's existing
 HTTP server — no new port, firewall rule or discovery story. The body is either a bare page
-link (the URL alone, or `{"url": …}`) or extraction JSON the phone produced itself
-(`yt-dlp -j` verbatim, recognised by `webpage_url`/`formats`). Both shapes become an ordinary
-`SetUri`+`Play` through a sender identity that ends with the request, so the cast turns
-communal once admitted: the receiver's own screen and every controller operate it as usual.
-The reply only confirms admission (204); playback and any enhancement resolve after it, and a
-refusal is a plain-text reason with no internals. What the extraction bundle changes is in
-§4's enhancement section; the endpoint itself never promises it.
+link (the URL alone as the body) or extraction JSON the phone produced itself
+(`yt-dlp -j` verbatim, recognised by `webpage_url`/`formats`). Both shapes become one
+`Msg::Ingest`, and the whole submission is a single actor turn: the bundle joins the
+extraction store, then the cast is admitted as `SetUri`+`Play` through the anonymous owner —
+communal from the start, exactly what a DLNA cast of the same link would be. Because the turn
+is atomic, no racing cast can consume a bundle meant for another and no disconnecting client
+can leave a cast admitted but never played; the endpoint's only failure past parsing is a
+receiver already gone (503). Otherwise the reply only confirms admission (204); playback and
+any enhancement resolve after it, and a refusal is a plain-text reason with no internals.
+What the extraction bundle changes is in §4's enhancement section; the endpoint itself never
+promises it.
 
 ### The four rules
 
@@ -589,27 +593,34 @@ registration it needs. There is no session state or transition change; the state
 `models/system` traces stay as they were, with the gate living entirely on the actor's
 command output boundary.
 
-**The two extraction venues (ME-204).** The extractor the gate sees is never the host's alone.
-`start()` composes the ingestion endpoint's venue (`ingest::Extractions`) with the configured
-one: a small consume-once store keyed by page link (8 entries, 10 minutes — the share and its
-cast arrive together, and the bound only has to outlive queueing and the gate) answering first,
-the host's user-installed program as fallback. A phone that POSTs extraction JSON (the bundle
-shape of §3's ingestion adapter) therefore enhances even a receiver with no extractor of its
-own — selection, indexing, registration and the proxy invariants are the receiver's either way,
-unchanged. A hit is consumed once: a later cast of the same page deserves the extraction that
-arrived with it, not a stale one, so without a fresh bundle the next share falls to the local
-program or plays as before. The store key is the cast's admitted URL by construction — both are
-the sender's spelling, trimmed, which is all `web_url` canonicalization ever changes.
+**The two extraction venues (ME-204).** Enhancement has two inputs with different orderings,
+and the gate treats them differently rather than hiding one behind the other. The first is the
+ingestion endpoint's extraction store (`ingest::Extractions`): a small consume-once map keyed
+by page link (8 entries, 10 minutes — the share and its cast arrive together, and the bound
+only has to outlive queueing and the gate). It is deliberately not an `Extractor`: the gate
+*claims* it inside the actor turn that gates the load, so a hit belongs to that load whatever
+happens next — no second cast's extraction task can race for it, and the insertion itself
+happened in the same turn that admitted the bundle's cast, so no already-queued cast of the
+same page can see it either. The second is the host's extractor, asked only after the store
+misses, exactly as ME-203 left it. A phone that POSTs extraction JSON therefore enhances even
+a receiver with no extractor of its own — selection, indexing, registration and the proxy
+invariants are the receiver's either way, unchanged. A hit is consumed once: a later cast of
+the same page deserves the extraction that arrived with it, not a stale one, and a cast whose
+enhancement is then cancelled or fails has spent it, so without a fresh bundle the next share
+falls to the local program or plays as before. The store key is the cast's admitted URL by
+construction — both are the sender's spelling, trimmed, which is all `web_url`
+canonicalization ever changes.
 
-Because the store knows exactly which links it holds, `could_extract` is what keeps absence
-silent: a bare share with nothing on offer — no bundle, no local extractor — never enters the
-gate at all (no Stop-first, no extraction attempt), and the original load plays exactly as it
-did before the gate existed. A host that configures no `enhance` still gets the venue composed
-with the conservative default `PlayerCapabilities` (H.264, AAC, 1080p), so phone-extracted
-shares select something every receiver's player can decode. The ingestion handler itself logs
-the peer, the agent and the shape, never the link; once admitted, the cast logs exactly what
-every cast logs. Extraction headers reach upstream only through the proxy's injection
-allowlist, phone-supplied or not.
+Because the store knows exactly which links it holds, claiming is what keeps absence silent: a
+bare share with nothing on offer — no bundle, no local extractor — never enters the gate at
+all (no Stop-first, no extraction attempt), and the original load plays exactly as it did
+before the gate existed. The store is the receiver's own on desktop, composed regardless of
+the host's `enhance`: a host that configures nothing still enhances phone-extracted shares,
+with the conservative default `PlayerCapabilities` (H.264, AAC, 1080p) and the default budget,
+because the ingestion endpoint is not the host's feature to switch — it is part of the
+receiver, like DLNA control itself. The ingestion handler logs the peer, the agent and the
+shape, never the link; once admitted, the cast logs exactly what every cast logs. Extraction
+headers reach upstream only through the proxy's injection allowlist, phone-supplied or not.
 
 ## 5. Players
 

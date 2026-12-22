@@ -6,23 +6,26 @@
 //! already uses, so no new port, firewall rule or discovery story exists.
 //! The body is one of two shapes:
 //!
-//! - **a bare page link** (the URL alone, or `{"url": …}`): an ordinary cast.
+//! - **a bare page link** (the URL alone as the body): an ordinary cast.
 //!   When the host has a user-installed extractor the enhancement gate
 //!   upgrades it (ME-203); without one it plays exactly as the link always
 //!   did — nothing promised, nothing lost.
 //! - **an extraction bundle**: the extractor JSON the phone produced itself
 //!   (`yt-dlp -j` verbatim). The extraction then happened on the phone, so
 //!   the receiver needs no extractor at all: the JSON joins the extraction
-//!   venue below, keyed by the page link it belongs to, and the same cast
+//!   store below, keyed by the page link it belongs to, and the same cast
 //!   picks it up at the gate. Selection by player capability, byte-range
 //!   indexing and registration are the receiver's either way — one pipeline,
 //!   two venues.
 //!
-//! This module is a sender adapter in the ME-191 sense: a cast submitted
-//! here follows the same admission, ownership and takeover rules as any
-//! sender's. Submission is fire-and-forget — the sender identity ends with
-//! the request, so the cast turns communal and every controller (the
-//! receiver's own screen included) operates it as usual.
+//! The whole submission is one actor message, so its parts can never be
+//! separated: the bundle joins the store, the cast is admitted as
+//! `SetUri`+`Play` and the gate checks the store inside a single actor
+//! turn. No racing cast can consume a bundle meant for another, and no
+//! disconnecting client can leave a cast admitted but never played. The
+//! cast is anonymous from the start — exactly what a DLNA sender's cast of
+//! the same link would be — so the receiver's screen and every controller
+//! operate it as usual.
 //!
 //! Trust is the LAN's, exactly as for DLNA control: anyone who may cast may
 //! also attach an extraction, and the proxy's injection allowlist is what
@@ -30,10 +33,10 @@
 //! agent and the shape, never the link; once admitted, the cast logs exactly
 //! what every cast logs.
 
-use crate::enhance::{EnhanceError, ExtractFuture, Extraction, Extractor};
+use crate::enhance::Extraction;
 use castable_core::MediaDescriptor;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The ingestion endpoint's path on the receiver's HTTP server.
@@ -53,15 +56,16 @@ const TTL: Duration = Duration::from_secs(10 * 60);
 /// only bounds what a flood of stale bundles can leave behind.
 const CAPACITY: usize = 8;
 
-/// The phone-supplied extraction venue: a small consumable store keyed by
-/// page link, and an [`Extractor`] so the enhancement gate never knows which
-/// venue answered. A hit is consumed once — every cast deserves the
-/// extraction that arrived with it, not a stale one — then extraction falls
-/// back to the optional inner venue (the host's user-installed program, when
-/// it has one).
-pub struct Extractions {
+/// The phone-supplied extraction store: small, consumable, keyed by page
+/// link. It is deliberately not an [`crate::enhance::Extractor`]: a stored
+/// bundle must be *claimed* inside the actor turn that gates the load, so
+/// the consume-once answer can never be raced for by a second cast's
+/// extraction task. A hit is consumed once — every cast deserves the
+/// extraction that arrived with it, not a stale one — and a cast whose
+/// enhancement then fails or is cancelled has spent it, exactly as the
+/// consume-once design says.
+pub(crate) struct Extractions {
     entries: Mutex<HashMap<String, Entry>>,
-    inner: Option<Arc<dyn Extractor>>,
 }
 
 struct Entry {
@@ -70,8 +74,8 @@ struct Entry {
 }
 
 impl Extractions {
-    pub fn new(inner: Option<Arc<dyn Extractor>>) -> Self {
-        Self { entries: Mutex::new(HashMap::new()), inner }
+    pub(crate) fn new() -> Self {
+        Self { entries: Mutex::new(HashMap::new()) }
     }
 
     /// Stores an extraction for the page link it was made from, evicting the
@@ -91,35 +95,14 @@ impl Extractions {
 
     /// The extraction stored for exactly this link, consumed, so a later
     /// cast of the same page does not reuse it. Expired entries never answer.
-    fn take(&self, url: &str) -> Option<Extraction> {
+    /// The actor calls this inside the load gate's own turn: a bundle the
+    /// gate sees is a bundle this load owns, whatever happens next.
+    pub(crate) fn claim(&self, url: &str) -> Option<Extraction> {
         let mut entries = self.entries.lock().unwrap();
         match entries.get(url) {
             Some(entry) if entry.inserted.elapsed() < TTL => entries.remove(url).map(|entry| entry.extraction),
             _ => None,
         }
-    }
-
-    /// Whether an extraction waits for exactly this link, without consuming it.
-    fn holds(&self, url: &str) -> bool {
-        let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, entry| entry.inserted.elapsed() < TTL);
-        entries.contains_key(url)
-    }
-}
-
-impl Extractor for Extractions {
-    fn extract<'a>(&'a self, url: &'a str) -> ExtractFuture<'a> {
-        if let Some(extraction) = self.take(url) {
-            return Box::pin(async move { Ok(extraction) });
-        }
-        match &self.inner {
-            Some(inner) => inner.extract(url),
-            None => Box::pin(async { Err(EnhanceError::ExtractorUnavailable) }),
-        }
-    }
-
-    fn could_extract(&self, url: &str) -> bool {
-        self.holds(url) || self.inner.as_ref().is_some_and(|inner| inner.could_extract(url))
     }
 }
 
@@ -134,8 +117,8 @@ pub(crate) enum Ingestion {
 /// Why a POST was refused before reaching the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rejection {
-    /// The body is neither a bare link, the `{"url": …}` shape nor
-    /// extraction JSON (which carries `webpage_url` or `formats`).
+    /// The body is neither a bare link nor extraction JSON (which carries
+    /// `webpage_url` or `formats`).
     Shape,
     /// The link fails the cast host rule every sender's URL passes
     /// (http/https, not this computer), so no sender path could play it.
@@ -173,8 +156,7 @@ pub(crate) fn parse(body: &str) -> Result<Ingestion, Rejection> {
         media.title = extraction.title.clone();
         return Ok(Ingestion::Bundle { media, extraction });
     }
-    let url = object.get("url").and_then(serde_json::Value::as_str).map(str::trim).ok_or(Rejection::Shape)?;
-    link(url).map(Ingestion::Link)
+    Err(Rejection::Shape)
 }
 
 /// A page link as the session will admit it: trimmed, a web URL. The store
@@ -185,28 +167,18 @@ fn link(url: &str) -> Result<MediaDescriptor, Rejection> {
     Ok(MediaDescriptor::video(url))
 }
 
-/// Submits one accepted ingestion as a cast: SetUri then Play through a
-/// sender identity that ends with the request, so the cast turns communal
-/// once accepted — the receiver's screen and every controller operate it as
-/// usual. A bundle's extraction is stored first; the gate's lookup cannot
-/// run before the commands it belongs to are queued.
-pub(crate) async fn submit(
+/// Submits one accepted ingestion as a single actor message. Admission,
+/// bundle storage and playback are one actor turn (see `Msg::Ingest`), so
+/// the only failure left is a receiver that is already gone.
+pub(crate) fn submit(
     actor: &tokio::sync::mpsc::UnboundedSender<crate::actor::Msg>,
-    venue: &Arc<Extractions>,
     ingestion: Ingestion,
 ) -> Result<(), crate::SenderError> {
-    use castable_core::SenderCommand;
-    let media = match &ingestion {
-        Ingestion::Link(media) => media.clone(),
-        Ingestion::Bundle { media, extraction } => {
-            venue.insert(&media.url, extraction.clone());
-            media.clone()
-        }
+    let (media, extraction) = match ingestion {
+        Ingestion::Link(media) => (media, None),
+        Ingestion::Bundle { media, extraction } => (media, Some(extraction)),
     };
-    let sender = crate::Sender { actor: actor.clone(), id: castable_core::SenderId::default() };
-    sender.command(SenderCommand::SetUri(media)).await?;
-    sender.command(SenderCommand::Play).await?;
-    Ok(())
+    actor.send(crate::actor::Msg::Ingest { media, extraction }).map_err(|_| crate::SenderError::ReceiverUnavailable)
 }
 
 #[cfg(test)]
@@ -232,11 +204,7 @@ mod tests {
 
     #[test]
     fn a_bare_link_parses_as_a_plain_cast() {
-        for body in [
-            "https://media.example.com/watch/episode",
-            "  https://media.example.com/watch/episode  \n",
-            r#"{"url": "https://media.example.com/watch/episode"}"#,
-        ] {
+        for body in ["https://media.example.com/watch/episode", "  https://media.example.com/watch/episode  \n"] {
             let ingestion = parse(body).unwrap_or_else(|rejection| panic!("{body}: {}", rejection.reason()));
             let Ingestion::Link(media) = ingestion else { panic!("{body}: not a link") };
             assert_eq!(media.url, "https://media.example.com/watch/episode");
@@ -288,6 +256,7 @@ mod tests {
             "file:///tmp/video.mp4",
             "{broken json",
             r#"{"no": "shape"}"#,
+            r#"{"url": "https://media.example.com/watch/episode"}"#,
             "[1,2]",
         ] {
             assert!(parse(body).is_err(), "{body}");
@@ -296,54 +265,23 @@ mod tests {
 
     #[test]
     fn stored_extractions_answer_once_and_only_for_their_own_link() {
-        let venue = Extractions::new(None);
+        let venue = Extractions::new();
         let extraction = Extraction::parse(extraction_json().as_bytes()).unwrap();
-        venue.insert("https://media.example.com/watch/episode", extraction);
-        assert!(venue.holds("https://media.example.com/watch/episode"));
-        assert!(!venue.holds("https://media.example.com/watch/other"));
-        assert!(venue.take("https://media.example.com/watch/episode").is_some());
-        assert!(venue.take("https://media.example.com/watch/episode").is_none(), "consumed");
-        assert!(!venue.holds("https://media.example.com/watch/episode"));
+        venue.insert("https://media.example.com/watch/episode", extraction.clone());
+        assert_eq!(venue.claim("https://media.example.com/watch/other"), None, "never another link's");
+        assert_eq!(venue.claim("https://media.example.com/watch/episode"), Some(extraction));
+        assert_eq!(venue.claim("https://media.example.com/watch/episode"), None, "consumed");
     }
 
     #[test]
     fn the_store_stays_bounded() {
-        let venue = Extractions::new(None);
+        let venue = Extractions::new();
         let extraction = Extraction::parse(extraction_json().as_bytes()).unwrap();
         for n in 0..20 {
             venue.insert(&format!("https://media.example.com/watch/{n}"), extraction.clone());
         }
         assert_eq!(venue.entries.lock().unwrap().len(), CAPACITY);
-        assert!(venue.holds("https://media.example.com/watch/19"), "newest kept");
-        assert!(!venue.holds("https://media.example.com/watch/0"), "oldest evicted");
-    }
-
-    #[test]
-    fn could_extract_follows_the_store_and_the_inner_venue() {
-        struct Never;
-        impl Extractor for Never {
-            fn extract<'a>(&'a self, _url: &'a str) -> ExtractFuture<'a> {
-                Box::pin(async { Err(EnhanceError::ExtractorUnavailable) })
-            }
-        }
-        let bare = Extractions::new(None);
-        assert!(!bare.could_extract("https://media.example.com/watch/episode"));
-        let with_inner = Extractions::new(Some(Arc::new(Never)));
-        assert!(with_inner.could_extract("https://media.example.com/watch/episode"), "the inner default is yes");
-        let extraction = Extraction::parse(extraction_json().as_bytes()).unwrap();
-        bare.insert("https://media.example.com/watch/episode", extraction);
-        assert!(bare.could_extract("https://media.example.com/watch/episode"));
-    }
-
-    #[tokio::test]
-    async fn the_store_is_an_extractor_of_last_resort() {
-        let venue = Extractions::new(None);
-        let extraction = Extraction::parse(extraction_json().as_bytes()).unwrap();
-        venue.insert("https://media.example.com/watch/episode", extraction.clone());
-        assert_eq!(venue.extract("https://media.example.com/watch/episode").await, Ok(extraction));
-        assert_eq!(
-            venue.extract("https://media.example.com/watch/episode").await,
-            Err(EnhanceError::ExtractorUnavailable)
-        );
+        assert!(venue.claim("https://media.example.com/watch/19").is_some(), "newest kept");
+        assert_eq!(venue.claim("https://media.example.com/watch/0"), None, "oldest evicted");
     }
 }
