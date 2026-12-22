@@ -947,6 +947,7 @@ player programs), `shell-words` (player command lines; on Windows put paths in s
 | `pnpm typecheck && pnpm test` | Wire types against fixtures, CLI reducers |
 | `bun packages/cli/build-bin.ts` | The CLI still compiles to one executable and starts (`--version`) |
 | `scripts/fake-sender.sh` | Acts as a phone against a running receiver |
+| [`docs/DLNA-SMOKE.md`](DLNA-SMOKE.md) | Repeatable physical-sender smoke: real phone playback and seek, the Universal plan comparison, and the second adapter enabled and disabled |
 | CI | All of the above on Linux, macOS and Windows |
 
 ## 11. The end-to-end model

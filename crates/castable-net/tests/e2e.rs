@@ -285,6 +285,137 @@ async fn sender_takeover_and_disconnect_preserve_the_current_cast() {
 }
 
 #[tokio::test]
+async fn competing_loads_publish_only_the_current_playback_after_takeover() {
+    use castable_net::{MediaDescriptor, PlaybackError, SenderCommand, SenderError, TransportControl, TransportState};
+
+    // Two identified senders load at the same time. Both loads are valid, so the
+    // second takes over: only its video may play, the loser is locked out, late
+    // player events for the replaced cast are dropped, and every notification
+    // describes the current playback only.
+    let mut rx = castable_net::start(local_config()).await.unwrap();
+    let events = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let callback = format!("<http://{}/cb>", events.local_addr().unwrap());
+    let subscription =
+        http(rx.http_addr, "SUBSCRIBE", "/evt/avt", &[("CALLBACK", &callback), ("NT", "upnp:event")], "").await;
+    assert_eq!(subscription.status, 200);
+    assert!(next_event(&events).await.contains("NO_MEDIA_PRESENT"));
+
+    let first = rx.handle.sender();
+    let second = rx.handle.sender();
+    let first_url = "https://media.example.com/first.mp4";
+    let second_url = "https://media.example.com/second.mp4";
+    let (first_load, second_load) = tokio::join!(
+        first.command(SenderCommand::SetUri(MediaDescriptor::video(first_url))),
+        second.command(SenderCommand::SetUri(MediaDescriptor::video(second_url))),
+    );
+    first_load.unwrap();
+    second_load.unwrap();
+
+    let mut load_urls = Vec::new();
+    for generation in [Gen(1), Gen(2)] {
+        let PlayerCommand::Load { gen, media } = next_command(&mut rx.commands).await else {
+            panic!("a competing request should emit one load");
+        };
+        assert_eq!(gen, generation);
+        let notification = next_event(&events).await;
+        assert!(notification.contains("TRANSITIONING"), "{notification}");
+        assert!(notification.contains(&media.url), "{notification}");
+        load_urls.push(media.url);
+    }
+    assert_ne!(load_urls[0], load_urls[1]);
+    let (owner, replaced) = if load_urls[1] == first_url { (first, second) } else { (second, first) };
+    assert_eq!(replaced.command(SenderCommand::Play).await, Err(SenderError::Playback(PlaybackError::NotOwner)));
+    // The loser's disconnect is not the owner's: the winner keeps its claim.
+    drop(replaced);
+    owner.command(SenderCommand::Play).await.unwrap();
+
+    // A late Loaded for the replaced generation is dropped: no commands, no events,
+    // and the status still belongs to the cast that won.
+    rx.handle.player_event(PlayerEvent::Loaded { gen: Gen(1), duration: Some(Duration::from_secs(1)) });
+    assert_eq!(owner.status().await.unwrap().state, TransportState::Transitioning);
+    assert!(rx.commands.try_recv().is_err());
+
+    rx.handle.player_event(PlayerEvent::Loaded { gen: Gen(2), duration: Some(Duration::from_secs(90)) });
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Play);
+    let playing = next_event(&events).await;
+    assert!(playing.contains("PLAYING") && playing.contains(&load_urls[1]), "{playing}");
+    assert!(!playing.contains(&load_urls[0]), "{playing}");
+
+    rx.handle.player_event(PlayerEvent::Seekability { gen: Gen(2), seekable: false });
+    let unseekable = next_event(&events).await;
+    assert!(unseekable.contains("PLAYING"), "{unseekable}");
+    assert!(!unseekable.contains("Seek"), "{unseekable}");
+    assert!(!owner.status().await.unwrap().controls.contains(&TransportControl::Seek));
+    assert_eq!(
+        owner.command(SenderCommand::Seek { to: Duration::from_secs(10) }).await,
+        Err(SenderError::Playback(PlaybackError::SeekUnavailable))
+    );
+    assert!(rx.commands.try_recv().is_err());
+    rx.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn competing_dlna_and_sender_loads_leave_exactly_one_owner() {
+    use castable_net::{MediaDescriptor, PlaybackError, SenderCommand, SenderError};
+
+    // The realistic two-phone race: a DLNA phone and an identified sender load
+    // while the first load is still pending. Whichever load the session admits
+    // second wins ownership regardless of protocol, and the loser's controls are
+    // refused from then on. Both actor orders are driven explicitly: a concurrent
+    // join cannot produce them, because `Sender::command` enqueues synchronously
+    // while a SOAP request only reaches the actor after the HTTP task parses it.
+    for dlna_loads_first in [true, false] {
+        let pass = if dlna_loads_first { "DLNA first" } else { "sender first" };
+        let mut rx = castable_net::start(local_config()).await.unwrap();
+        let sender = rx.handle.sender();
+        let dlna_url = "http://192.0.2.10/dlna.mp4";
+        let sender_url = "https://media.example.com/sender.mp4";
+        let dlna_args = format!("<CurrentURI>{dlna_url}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>");
+        let (first_url, second_url) = if dlna_loads_first { (dlna_url, sender_url) } else { (sender_url, dlna_url) };
+
+        // Each load's admission is confirmed before the next is issued, so the
+        // ordering is guaranteed rather than inferred from a race. Neither
+        // generation is loaded yet when the second replaces the first.
+        for (generation, url, via_dlna) in
+            [(Gen(1), first_url, dlna_loads_first), (Gen(2), second_url, !dlna_loads_first)]
+        {
+            if via_dlna {
+                let soap = avt(rx.http_addr, "SetAVTransportURI", &dlna_args).await;
+                assert_eq!(soap.status, 200, "{pass}: {}", soap.body);
+            } else {
+                sender.command(SenderCommand::SetUri(MediaDescriptor::video(url))).await.unwrap();
+            }
+            match next_command(&mut rx.commands).await {
+                PlayerCommand::Load { gen, media } => {
+                    assert_eq!(gen, generation, "{pass}");
+                    assert_eq!(media.url, url, "{pass}");
+                }
+                other => panic!("{pass}: expected Load, got {other:?}"),
+            }
+        }
+
+        rx.handle.player_event(PlayerEvent::Loaded { gen: Gen(2), duration: Some(Duration::from_secs(90)) });
+        if dlna_loads_first {
+            let fault = avt(rx.http_addr, "Play", "<Speed>1</Speed>").await;
+            assert_eq!(fault.status, 500, "{pass}: {}", fault.body);
+            assert!(fault.body.contains("<errorCode>701</errorCode>"), "{pass}: {}", fault.body);
+            sender.command(SenderCommand::Play).await.unwrap();
+        } else {
+            assert_eq!(
+                sender.command(SenderCommand::Play).await,
+                Err(SenderError::Playback(PlaybackError::NotOwner)),
+                "{pass}"
+            );
+            assert_eq!(avt(rx.http_addr, "Play", "<Speed>1</Speed>").await.status, 200, "{pass}");
+        }
+        assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Play, "{pass}");
+        let view: serde_json::Value = serde_json::from_str(&rx.views.borrow()).unwrap();
+        assert_eq!(view["media"]["url"], second_url, "{pass}: {view}");
+        rx.handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn a_cancelled_or_failed_load_reports_no_position() {
     use castable_net::{CastError, ErrorCode, MediaDescriptor, SenderCommand};
 
