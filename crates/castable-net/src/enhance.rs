@@ -198,9 +198,12 @@ impl ExtractedFormat {
     }
 
     /// Byte-range generation needs fragmented MP4; a format that says it is
-    /// another container would only fail later, after a wasted fetch.
+    /// another container would only fail later, after a wasted fetch. `m4a`
+    /// is the audio-only MP4 container extractors report for AAC tracks.
     fn is_mp4(&self) -> bool {
-        self.extension.as_deref().is_none_or(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
+        self.extension
+            .as_deref()
+            .is_none_or(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov" | "m4a"))
     }
 }
 
@@ -1133,6 +1136,25 @@ mod tests {
         };
         assert_eq!(video.height, Some(1080));
         assert!(audio.audio_codec.as_deref().is_some_and(|codec| codec.starts_with("mp4a")));
+    }
+
+    #[test]
+    fn selection_pairs_video_only_with_an_m4a_audio_track() {
+        // Extractors report AAC-only streams as `.m4a`; the container is still
+        // fragmented MP4, so it must pair with a video-only track.
+        let extraction = parse(json!({
+            "formats": [
+                format("https://cdn.example.com/720-video.mp4", "avc1.4d401f", "none", 720, 2500.0, "mp4"),
+                format("https://cdn.example.com/audio.m4a", "none", "mp4a.40.2", 0, 128.0, "m4a"),
+                format("https://cdn.example.com/360-combined.mp4", "avc1.42001e", "mp4a.40.2", 360, 900.0, "mp4")
+            ]
+        }))
+        .unwrap();
+        let Some(Selection::Split { video, audio }) = select(&extraction, &PlayerCapabilities::default()) else {
+            panic!("expected the playable split pair");
+        };
+        assert_eq!(video.height, Some(720));
+        assert!(audio.url.ends_with("/audio.m4a"));
     }
 
     #[test]
