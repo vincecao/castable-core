@@ -440,7 +440,9 @@ signed sender URLs out of player-side logs and diagnostics.
 Security review (recorded with ME-117):
 
 - Only URLs the actor registers from session-produced loads are fetchable: the cast URL,
-  plus URLs referenced by a playlist served from it. Since ME-202 the actor also registers,
+  plus URLs referenced by a playlist served from it. An enhancement passthrough registers
+  its upstream as an ordinary proxy session (`activate_upstream`, ME-236), with the
+  extractor's allowlisted headers as the session's default set. Since ME-202 the actor also registers,
   directly and in-process only, the byte sources of a playlist the receiver generated
   itself (`Handle::activate_generated` — no sender, DLNA or screen route reaches it, and a
   load carrying the proxy's own live URL passes through `apply` untouched, since the
@@ -469,8 +471,11 @@ Security review (recorded with ME-117):
   chunk, and upstream body errors or idle timeouts propagate as downstream body errors rather
   than looking like a clean end of stream.
 - The page's Origin, Cookie and Authorization never go upstream, upstream Set-Cookie
-  never comes back, and the only descriptor headers forwarded are Referer and
-  User-Agent. When the sender does not override User-Agent, the WebView's own playback
+  never comes back, and for a sender cast the only descriptor headers forwarded are
+  Referer and User-Agent. An enhancement session's defaults are the merged set described
+  in the bullet below: the extractor's allowlisted headers — an extractor-reported Origin
+  among them — plus the descriptor's Referer/User-Agent filling any name the extractor
+  did not report. When the sender does not override User-Agent, the WebView's own playback
   User-Agent is forwarded instead of a Castable-specific one. URLs are never logged. CORS
   echoes the request Origin only alongside a valid token, and exposes the range and length
   headers MSE players need.
@@ -536,26 +541,67 @@ process extractor cannot know without running and always says yes) to enter the 
 
 The pipeline is one direction shared by every input venue (the local extractor, or a
 phone-supplied extraction bundle — ME-204 below): extractor JSON (`Extraction::parse`) →
-capability selection (`select`: only direct http(s) MP4/MOV/M4V format URLs passing the
-cast host rule, with an enabled video codec family and height inside `PlayerCapabilities`
+capability selection (`candidates`, best-first — `select` is its first entry — over
+direct http(s) format URLs passing the cast host rule,
+with an enabled video codec family and height inside `PlayerCapabilities`
 (an unknown height qualifies only when the host sets no limit); highest `(height,
-bandwidth)`, H.264 winning ties. Combined audio must be AAC, and a video-only
-candidate may pair with the best AAC-only audio as a split stream; a higher quality
-candidate that cannot make a playable shape never sinks a lower playable one) →
+bandwidth)`, H.264 winning ties. Each format carries a `StreamDelivery`: a direct file, or an
+HLS manifest kept when its protocol says `m3u8` or the canonical extension rule names `.m3u8`
+(path or query end, the same rule `MediaDescriptor::format` applies) — DASH
+manifests are still dropped at parse, there is no player path for them, and a
+non-http(s) protocol is dropped even when its URL ends `.m3u8`. A `manifest_url`
+that fails the cast host rule is discarded at parse so the variant's own URL
+plays instead. File candidates
+must also name an MP4-family container (`mp4`, `m4v`, `mov`, `m4a` — `m4a` is the
+audio-only MP4 extractors report for AAC tracks). Combined audio must be AAC, and a
+video-only candidate may pair with the best AAC-only audio as a split stream; a higher
+quality candidate that cannot make a playable shape never sinks a lower playable one.
+`candidates` orders every playable shape — when both file shapes exist the preferred
+one leads and the other follows as its fallback, and the best HLS manifest under the
+same codec, height and audio limits comes last; a manifest has no separate audio leg
+to pair with, so its own audio must be AAC, or absent only when the format names a
+`manifest_url` master whose renditions carry audio (a lone video-only variant would
+play silent). `run` prepares them in turn, so a shape whose head cannot be fetched or
+indexed never sinks a lower playable one) →
 canonicalize the selected format URLs with the same `reqwest::Url` spelling the proxy
 registry keys (so generated playlist URIs are encoded and synthetic-document collision
-checks compare the keys registration will really use) →
-fetch the stream head through the proxy's loopback-shielded client with only the
-allowlisted extractor headers and `Range: bytes=0-{len-1}`, asking for identity content
-coding because byte offsets belong to the encoded representation and requiring `206
-Partial Content` because a range-ignoring upstream cannot serve nonzero fragment offsets,
-following at most five redirects by hand with the same per-hop host rule the proxy applies
+checks compare the keys registration will really use) → prepare the answer (`prepare`
+builds the `Enhanced` union directly): a `Combined` or `Split` file fetches its stream head
+through the
+proxy's loopback-shielded client with the same merged header set the committed session
+will send — allowlisted extractor headers, then the descriptor's Referer/User-Agent
+filling any gap — and `Range: bytes=0-{len-1}`, asking for identity content
+coding because byte offsets belong to the encoded representation; only a `206
+Partial Content` answer can back generated fragment offsets, a `200` answer marks
+the upstream range-ignoring, following at most five redirects by hand with the same
+per-hop host rule the proxy applies
 (64 KiB doubling to 4 MiB on truncation) → parse the `sidx` index → emit `byterange::media_playlist` (combined) or a
 `byterange::multivariant_playlist` naming two receiver-generated sub-playlists at
-`https://generated.invalid/video.m3u8` / `audio.m3u8`. The pipeline stops there: it is
+`https://generated.invalid/video.m3u8` / `audio.m3u8`. An `Hls` selection instead fetches
+playlist heads — the variant's own URL first, since the capability checks validated it
+and a master would offer the player variants above them, then the `manifest_url` an
+extractor names as fallback — each reachable and `#EXTM3U` first with a byte-order
+mark tolerated, and passes the answering upstream playlist URL through like a
+directly-cast `.m3u8`. A `Combined` file's head is
+then classified by what it really serves: only a ranged `206` answer with a parsed
+`sidx` generates playlists — a `200` answer means a range-ignoring upstream whose
+nonzero fragment offsets could never be fetched, so it is never indexed, and a walk
+that reaches `mdat`/`moof` before any top-level `sidx` is equally definitive: media
+data already started, so the prefix loop stops after one fetch rather than doubling to
+the cap. Whatever bytes
+arrive are sniffed before a passthrough commits: `#EXTM3U` plays as HLS, an MP4-family
+box header plays as the file itself with the container MIME its extension names, and
+anything else (an error page, say) fails rather than committing a wrong MIME. A stream
+that cannot be fetched at all still fails; a `Split` with either leg unindexed fails
+only its own shape — half a playlist is not playable — and the run falls through to
+the next candidate. The pipeline stops there: it is
 concurrent with the session and must not commit side effects. Only the actor, after
-accepting the answer as still current, registers the documents through
-`activate_generated_playlists` and loads the returned loopback URL with the HLS MIME.
+accepting the answer as still current, commits it: a `Generated` answer registers through
+`activate_generated_playlists` and loads the returned loopback URL with the HLS MIME; a
+`Passthrough` answer registers through `activate_upstream` — the same upstream session a
+direct cast gets, plus the extractor's headers as the session's default set filtered
+through the injection allowlist (the descriptor's Referer/User-Agent fill any name the
+extractor did not report) — and loads it with the file's or manifest's MIME.
 
 **The actor's load gate.** The session is not changed: it enters `Loading` and produces
 `Load { gen, media }` exactly as before. Only in `actor.rs::dispatch` does a candidate page
@@ -575,11 +621,11 @@ sequenceDiagram
   alt candidate, withheld
     Actor->>Player: Stop (silence replaced media)
     Actor->>Actor: revoke the replaced proxy session
-    Actor->>Pipeline: spawn extract → select → head → sidx (no registration)
+    Actor->>Pipeline: spawn extract → select → prepare (no registration)
     Pipeline-->>Actor: Msg::Enhanced{id, gen, result}
     alt Ok
-      Actor->>Actor: register generated playlist, still inside the accepted turn
-      Actor->>Player: Load loopback playlist (HLS MIME, extractor title or the original display title if empty)
+      Actor->>Actor: register the answer — generated playlist or upstream passthrough — still inside the accepted turn
+      Actor->>Player: Load loopback URL (playlist or file MIME, extractor title or the original display title if empty)
     else any error
       Actor->>Player: Load original descriptor, untouched
     end
@@ -589,7 +635,8 @@ sequenceDiagram
 ```
 
 Every failure — unavailable/failed/timed-out extractor, unparsable JSON, no supported
-format, head fetch failure, missing/unusable `sidx`, registration rejection, or proxy
+format, every candidate shape failing its head check (a split leg without an index, a
+passthrough manifest that does not answer `#EXTM3U`), registration rejection, or proxy
 unavailable — forwards the sender's original load unchanged and never re-enters the gate
 (the resolved dispatch passes `enhance = false`). Reset is total: only one load is ever
 pending, and a newer load, `Stop`, `Close` or receiver shutdown aborts its

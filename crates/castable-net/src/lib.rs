@@ -45,7 +45,9 @@ pub use castable_core::{
     MediaTrack, PlaybackError, PlaybackStatus, PlayerCommand, PlayerEvent, PlayerKey, ScreenAction, ScreenCommand,
     SenderCommand, TrackKind, TransportControl, TransportState, VideoInfo,
 };
-pub use enhance::{EnhanceConfig, EnhanceError, ExtractedFormat, Extraction, Extractor, PlayerCapabilities, Selection};
+pub use enhance::{
+    EnhanceConfig, EnhanceError, ExtractedFormat, Extraction, Extractor, PlayerCapabilities, Selection, StreamDelivery,
+};
 pub use player::{run, Control, Player};
 pub use proxy::{GeneratedPlaylist, GeneratedRejection, GeneratedSource};
 pub use ssdp::lan_ipv4_subnets;

@@ -282,21 +282,34 @@ impl Actor {
                 // the proxy session a replacement cast owns.
                 let media = match result {
                     Ok(enhanced) => {
-                        let registered =
-                            self.proxy.as_ref().ok_or(crate::proxy::GeneratedRejection::Unavailable).and_then(
-                                |proxy| {
-                                    proxy.activate_generated_playlists(
-                                        gen.0,
-                                        &enhanced.playlist,
-                                        &enhanced.playlists,
-                                        &enhanced.sources,
-                                    )
-                                },
-                            );
-                        match registered {
-                            Ok(url) => {
+                        // Two commit shapes: generated documents register as a
+                        // playlist session; a passthrough stream registers as an
+                        // ordinary upstream session, like a direct cast.
+                        let attempt = match &enhanced {
+                            crate::enhance::Enhanced::Generated { playlist, playlists, sources, .. } => self
+                                .proxy
+                                .as_ref()
+                                .ok_or(crate::proxy::GeneratedRejection::Unavailable)
+                                .and_then(|proxy| {
+                                    proxy.activate_generated_playlists(gen.0, playlist, playlists, sources)
+                                })
+                                .map(|url| (url, crate::enhance::PLAYLIST_MIME.to_owned())),
+                            crate::enhance::Enhanced::Passthrough { url, mime, headers, .. } => {
+                                self.proxy.as_ref().ok_or(crate::proxy::GeneratedRejection::Unavailable).map(|proxy| {
+                                    // The played descriptor keeps the sender's
+                                    // fields; only the stream identity changes
+                                    // to the upstream the proxy will serve.
+                                    let mut stream = pending.media.clone();
+                                    stream.url = url.clone();
+                                    stream.mime = Some(mime.clone());
+                                    (proxy.activate_upstream(gen.0, &stream, headers), mime.clone())
+                                })
+                            }
+                        };
+                        match attempt {
+                            Ok((url, mime)) => {
                                 tracing::info!(gen = gen.0, "load enhanced");
-                                enhanced_media(pending.media, url, enhanced.title)
+                                enhanced_media(pending.media, url, &mime, enhanced.title())
                             }
                             Err(error) => {
                                 tracing::info!(gen = gen.0, reason = %error, "enhancement fell back to the original load");
@@ -543,6 +556,9 @@ impl Actor {
         let _ = self.commands.send(PlayerCommand::Stop);
         let me = self.me.clone();
         let page_url = media.url.clone();
+        // The pipeline's head checks send the same header set the committed
+        // session will, so a probe never verifies headers playback lacks.
+        let headers = media.headers.clone();
         let task = tokio::spawn(async move {
             let started = Instant::now();
             // URLs are never logged: only the generation, elapsed time and
@@ -550,7 +566,9 @@ impl Actor {
             // panic into a fallback answer instead of a load stranded forever;
             // aborting this task drops the set, which aborts the work too.
             let mut work = tokio::task::JoinSet::new();
-            work.spawn(async move { crate::enhance::run(input, capabilities, timeout, &proxy, &page_url).await });
+            work.spawn(
+                async move { crate::enhance::run(input, capabilities, timeout, &proxy, &page_url, &headers).await },
+            );
             let result = match work.join_next().await {
                 Some(Ok(result)) => result,
                 Some(Err(error)) => {
@@ -677,11 +695,11 @@ fn log_info(gen: u64, i: &castable_core::MediaInfo) {
 /// headers survive; only the URL/MIME become the generated playlist. The
 /// extractor's title fills an empty title rather than replacing the sender's;
 /// with no extractor title, the original page URL's display title is kept.
-fn enhanced_media(mut media: MediaDescriptor, url: String, title: Option<String>) -> MediaDescriptor {
+fn enhanced_media(mut media: MediaDescriptor, url: String, mime: &str, title: Option<String>) -> MediaDescriptor {
     let untitled = !has_usable_title(&media);
     let display_title = untitled.then(|| media.display_title());
     media.url = url;
-    media.mime = Some("application/vnd.apple.mpegurl".into());
+    media.mime = Some(mime.to_owned());
     if untitled {
         media.title = title.or(display_title);
     }
@@ -922,7 +940,8 @@ mod tests {
     fn enhanced_media_preserves_the_original_display_title_when_the_extractor_has_none() {
         let token = "0123456789abcdef0123456789abcdef";
         let media = castable_core::MediaDescriptor::video("https://media.example.com/watch/Episode%20One");
-        let enhanced = enhanced_media(media, format!("http://127.0.0.1:49152/p/{token}"), None);
+        let enhanced =
+            enhanced_media(media, format!("http://127.0.0.1:49152/p/{token}"), "application/vnd.apple.mpegurl", None);
         assert_eq!(enhanced.title.as_deref(), Some("Episode One"));
         assert!(!enhanced.display_title().contains(token));
     }
@@ -1026,7 +1045,7 @@ mod tests {
         };
         assert!(proxy.owns(&replacement.url), "replacement did not register with the proxy");
 
-        let enhanced = crate::enhance::Enhanced {
+        let enhanced = crate::enhance::Enhanced::Generated {
             title: Some("Stale".into()),
             playlist: "#EXTM3U\n#EXT-X-VERSION:7\nhttps://media.example.com/media.mp4\n#EXT-X-ENDLIST\n".into(),
             playlists: Vec::new(),
@@ -1038,6 +1057,53 @@ mod tests {
         actor.handle(Msg::Enhanced { id: 1, gen: castable_core::Gen(1), result: Ok(enhanced) });
         assert!(proxy.owns(&replacement.url), "stale enhancement replaced the live proxy session");
         assert!(commands_rx.try_recv().is_err(), "stale enhancement reached the player");
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_enhancement_loads_the_upstream_with_its_own_mime() {
+        let (proxy, _listener) = crate::proxy::Proxy::bind(crate::StreamProxyMode::HlsAndMpegTs).await.unwrap();
+        let (commands, mut commands_rx) = mpsc::unbounded_channel();
+        let (notifier, _notify_rx) = mpsc::unbounded_channel();
+        let (views, _views_rx) = watch::channel(Arc::from(""));
+        let (me, _me_rx) = mpsc::unbounded_channel::<Msg>();
+        let mut actor = Actor {
+            renderer: Renderer::new(),
+            logged_state: TransportState::NoMediaPresent,
+            subs: Subscriptions::default(),
+            proxy: Some(proxy.clone()),
+            enhance: None,
+            extractions: None,
+            pending: None,
+            enhance_serial: 0,
+            commands,
+            notifier,
+            views,
+            me: me.downgrade(),
+            timers: 0,
+            sleep_timer: None,
+        };
+        actor.pending = Some(PendingLoad {
+            id: 1,
+            gen: castable_core::Gen(1),
+            media: castable_core::MediaDescriptor::video("https://media.example.com/watch/episode"),
+            task: tokio::spawn(async {}),
+        });
+
+        let enhanced = crate::enhance::Enhanced::Passthrough {
+            title: None,
+            url: "https://cdn.example.com/video.mp4".into(),
+            mime: "video/mp4".into(),
+            headers: vec![("Referer".into(), "https://media.example.com/".into())],
+        };
+        actor.handle(Msg::Enhanced { id: 1, gen: castable_core::Gen(1), result: Ok(enhanced) });
+
+        let media = match commands_rx.try_recv().unwrap() {
+            PlayerCommand::Load { media, .. } => media,
+            other => panic!("expected Load, got {other:?}"),
+        };
+        assert!(proxy.owns(&media.url), "passthrough did not register an upstream session");
+        assert_eq!(media.mime.as_deref(), Some("video/mp4"), "the file's own MIME, not the playlist one");
+        assert_eq!(media.format(), Some("mp4"));
     }
 
     #[tokio::test]
@@ -1095,7 +1161,7 @@ mod tests {
         let activated = result.await.unwrap().unwrap();
         assert!(proxy.owns(&activated));
 
-        let enhanced = crate::enhance::Enhanced {
+        let enhanced = crate::enhance::Enhanced::Generated {
             title: Some("Late enhancement".into()),
             playlist,
             playlists: Vec::new(),
