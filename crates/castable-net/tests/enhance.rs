@@ -141,6 +141,10 @@ fn oversized_index_stream() -> Vec<u8> {
     head
 }
 
+/// The `/unindexed` payload: an `ftyp` box header around a text body — real
+/// enough for the head sniff to call it MP4-family, with no `sidx` anywhere.
+const UNINDEXED: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomthis is not an indexed stream";
+
 struct Upstream {
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
@@ -202,8 +206,7 @@ async fn start_upstream(body: Vec<u8>) -> Upstream {
                     let _ = stream.shutdown().await;
                     return;
                 }
-                let payload: &[u8] =
-                    if path.starts_with("/unindexed") { b"this is not an indexed stream" } else { &body };
+                let payload: &[u8] = if path.starts_with("/unindexed") { UNINDEXED } else { &body };
                 let lower = text.to_ascii_lowercase();
                 let range = lower
                     .lines()
@@ -553,7 +556,7 @@ async fn an_unindexed_stream_plays_as_a_plain_file_through_the_proxy() {
     let path = media.url.strip_prefix(&origin).unwrap().to_owned();
     let body = http(proxy_addr, "GET", &path, &[], "").await;
     assert_eq!(body.status, 200, "{}", body.head);
-    assert_eq!(body.body, b"this is not an indexed stream");
+    assert_eq!(body.body.as_slice(), UNINDEXED);
     let upstream_requests = upstream.seen.lock().unwrap().join("\n").to_ascii_lowercase();
     assert!(upstream_requests.contains("referer: https://media.example.com/watch"), "{upstream_requests}");
     assert!(!upstream_requests.contains("cookie:"), "cookie reached upstream: {upstream_requests}");

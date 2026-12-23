@@ -150,9 +150,6 @@ pub enum EnhanceError {
     /// A stream head could not be fetched.
     #[error("stream head could not be fetched")]
     Fetch,
-    /// The stream does not carry a usable `sidx` index.
-    #[error("stream is not byte-range indexed")]
-    NotIndexed,
 }
 
 /// One stream the extractor reported.
@@ -324,7 +321,15 @@ pub fn select(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Opt
         (None, None) => extraction
             .formats
             .iter()
-            .filter(|format| format.delivery == StreamDelivery::Hls && format.is_web_url() && video_capable(format))
+            .filter(|format| {
+                format.delivery == StreamDelivery::Hls
+                    && format.is_web_url()
+                    && video_capable(format)
+                    // A manifest has no separate audio leg to pair with:
+                    // its own audio must be AAC or absent (renditions carry
+                    // their own), or the player may get no decodable audio.
+                    && (format.has_aac() || !format.has_audio())
+            })
             .max_by(|a, b| video_order(a, b))
             .map(|format| Selection::Hls(format.clone())),
     }
@@ -636,18 +641,24 @@ mod imp {
         match selection {
             Selection::Combined(format) => {
                 let format = with_canonical_url(format)?;
-                match fetch_index(client, &format, descriptor_headers).await {
-                    Ok(index) => Ok(Enhanced::Generated {
+                match fetch_stream_head(client, &format, descriptor_headers).await {
+                    Ok(StreamHead::Indexed(index)) => Ok(Enhanced::Generated {
                         title,
                         playlist: byterange::media_playlist(&index, &format.url),
                         playlists: Vec::new(),
                         sources: vec![source(&format, descriptor_headers)],
                     }),
-                    // A file without an `sidx` index still plays: the proxy
-                    // passes it through with its headers instead of generating
-                    // fragment playlists. Only "not indexed" degrades — a
-                    // stream that cannot be fetched at all still falls back.
-                    Err(EnhanceError::NotIndexed) => Ok(passthrough(&format, title)),
+                    // What the URL really serves decides the passthrough
+                    // shape: a playlist plays as HLS, MP4-family bytes as
+                    // their container. Anything else already failed inside
+                    // `classify_passthrough`.
+                    Ok(StreamHead::Playlist) => Ok(Enhanced::Passthrough {
+                        title,
+                        url: format.url.clone(),
+                        mime: PLAYLIST_MIME.to_owned(),
+                        headers: format.headers.clone(),
+                    }),
+                    Ok(StreamHead::File) => Ok(passthrough(&format, title)),
                     Err(error) => Err(error),
                 }
             }
@@ -677,10 +688,14 @@ mod imp {
                 }
                 // Both halves must index: half a playlist is not playable, and
                 // the original link still is.
-                let (video_index, audio_index) = tokio::try_join!(
-                    fetch_index(client, &video, descriptor_headers),
-                    fetch_index(client, &audio, descriptor_headers)
+                let (video_head, audio_head) = tokio::try_join!(
+                    fetch_stream_head(client, &video, descriptor_headers),
+                    fetch_stream_head(client, &audio, descriptor_headers)
                 )?;
+                let (StreamHead::Indexed(video_index), StreamHead::Indexed(audio_index)) = (video_head, audio_head)
+                else {
+                    return Err(EnhanceError::NoFormat);
+                };
                 let codecs = codecs(&video, &audio);
                 let playlist = byterange::multivariant_playlist(
                     &byterange::VideoVariant {
@@ -783,27 +798,77 @@ mod imp {
         !codec.is_empty() && codec.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     }
 
-    /// Fetches the head prefix until it holds the complete `sidx` box. Only a
-    /// partial-content answer can back the generated fragment offsets: a server
-    /// ignoring `Range` would return the whole file for every nonzero fragment.
-    async fn fetch_index(
+    /// What a fetched stream head turned out to be.
+    enum StreamHead {
+        /// A ranged head whose `sidx` parsed: generated playlists are safe.
+        Indexed(StreamIndex),
+        /// An HLS manifest served where file bytes were expected.
+        Playlist,
+        /// MP4-family bytes that cannot back generated playlists — no index,
+        /// or a range-ignoring upstream. Plain proxy playback is the shape.
+        File,
+    }
+
+    /// Fetches the head and classifies what it can become. Only a ranged,
+    /// `sidx`-indexed head generates playlists: a range-ignoring upstream and
+    /// a file without an index both degrade to proxy passthrough, and bytes
+    /// that are neither MP4-family nor a playlist fail the enhancement.
+    async fn fetch_stream_head(
         client: &reqwest::Client,
         format: &ExtractedFormat,
         descriptor_headers: &BTreeMap<String, String>,
-    ) -> Result<StreamIndex, EnhanceError> {
+    ) -> Result<StreamHead, EnhanceError> {
         let mut len = HEAD_START;
         loop {
-            let head = fetch_head(client, format, len, descriptor_headers).await?;
+            let (head, ranged) = fetch_head(client, format, len, descriptor_headers).await?;
+            if !ranged {
+                return classify_passthrough(&head);
+            }
             match byterange::parse_stream_index(&head) {
-                Ok(index) => return Ok(index),
+                Ok(index) => return Ok(StreamHead::Indexed(index)),
                 // Only a full prefix can justify asking for more: a short
                 // response means the stream ended, not that the index moved.
                 Err(IndexError::Truncated) if len < HEAD_MAX && head.len() as u64 >= len => {
                     len = (len * 2).min(HEAD_MAX);
                 }
-                Err(_) => return Err(EnhanceError::NotIndexed),
+                Err(_) => return classify_passthrough(&head),
             }
         }
+    }
+
+    /// The passthrough shape a fetched-but-unindexed head earns. Committing
+    /// bytes that are neither a playlist nor MP4-family under a container
+    /// MIME would only fail later in the player, so they fail here instead.
+    fn classify_passthrough(head: &[u8]) -> Result<StreamHead, EnhanceError> {
+        if playlist_head(head) {
+            Ok(StreamHead::Playlist)
+        } else if mp4_family_head(head) {
+            Ok(StreamHead::File)
+        } else {
+            Err(EnhanceError::NoFormat)
+        }
+    }
+
+    /// Whether a fetched head is an HLS playlist document: `#EXTM3U` first,
+    /// tolerating a byte-order mark like the proxy's own playlist check.
+    fn playlist_head(head: &[u8]) -> bool {
+        String::from_utf8_lossy(head).trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U")
+    }
+
+    /// Whether a fetched head opens like an MP4-family file: a plausible box
+    /// header naming a known container box. Separates media bytes from a
+    /// playlist or error page before a passthrough claims a container MIME.
+    fn mp4_family_head(head: &[u8]) -> bool {
+        if head.len() < 8 {
+            return false;
+        }
+        let size = u32::from_be_bytes(head[..4].try_into().expect("4 bytes"));
+        // 0 extends to end of data and 1 introduces a 64-bit largesize; both
+        // are legal. Anything smaller than the 8-byte header is not a box.
+        if !(size == 0 || size == 1 || size >= 8) {
+            return false;
+        }
+        matches!(&head[4..8], b"ftyp" | b"styp" | b"moov" | b"free" | b"skip" | b"wide" | b"mdat")
     }
 
     /// The GET every head fetch shares: identity encoding, the merged
@@ -870,18 +935,24 @@ mod imp {
         Ok(out)
     }
 
+    /// Fetches a head prefix, reporting whether the upstream honoured `Range`.
+    /// A `206` answer's offsets are trustworthy for indexing; a `200` answer
+    /// is the whole file from byte 0 — its head still sniffs correctly, but
+    /// generated fragment playlists could never fetch nonzero offsets, so the
+    /// caller must not index it.
     async fn fetch_head(
         client: &reqwest::Client,
         format: &ExtractedFormat,
         len: u64,
         descriptor_headers: &BTreeMap<String, String>,
-    ) -> Result<Vec<u8>, EnhanceError> {
+    ) -> Result<(Vec<u8>, bool), EnhanceError> {
         let headers = crate::proxy::session_headers(&format.headers, descriptor_headers);
         let response = fetch_response(client, &format.url, &headers, Some(len)).await?;
-        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(EnhanceError::Fetch);
+        match response.status() {
+            reqwest::StatusCode::PARTIAL_CONTENT => Ok((read_prefix(response, len).await?, true)),
+            reqwest::StatusCode::OK => Ok((read_prefix(response, len).await?, false)),
+            _ => Err(EnhanceError::Fetch),
         }
-        read_prefix(response, len).await
     }
 
     /// Confirms an HLS candidate really serves a playlist before the actor
@@ -900,8 +971,7 @@ mod imp {
             return Err(EnhanceError::Fetch);
         }
         let head = read_prefix(response, PLAYLIST_HEAD as u64).await?;
-        let text = String::from_utf8_lossy(&head);
-        if text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+        if playlist_head(&head) {
             return Ok(());
         }
         Err(EnhanceError::NoFormat)
@@ -913,15 +983,24 @@ mod imp {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
+        /// One MP4 box: size, type, payload.
+        fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = (payload.len() as u32 + 8).to_be_bytes().to_vec();
+            out.extend_from_slice(typ);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        /// MP4-family bytes without an `sidx`: ftyp plus a 64-byte moov.
+        fn unindexed_head() -> Vec<u8> {
+            let mut head = bx(b"ftyp", b"isom\0\0\0\0isom");
+            head.extend_from_slice(&bx(b"moov", &[7u8; 64]));
+            head
+        }
+
         /// One minimal fragmented-MP4 head: ftyp, a 64-byte moov, then a
         /// version-1 sidx describing one fragment.
         fn head() -> Vec<u8> {
-            let bx = |typ: &[u8; 4], payload: &[u8]| {
-                let mut out = (payload.len() as u32 + 8).to_be_bytes().to_vec();
-                out.extend_from_slice(typ);
-                out.extend_from_slice(payload);
-                out
-            };
             let mut sidx = vec![1, 0, 0, 0];
             sidx.extend_from_slice(&1u32.to_be_bytes());
             sidx.extend_from_slice(&16000u32.to_be_bytes());
@@ -932,8 +1011,7 @@ mod imp {
             sidx.extend_from_slice(&1000u32.to_be_bytes());
             sidx.extend_from_slice(&80000u32.to_be_bytes());
             sidx.extend_from_slice(&0u32.to_be_bytes());
-            let mut head = bx(b"ftyp", b"isom\0\0\0\0isom");
-            head.extend_from_slice(&bx(b"moov", &[7u8; 64]));
+            let mut head = unindexed_head();
             head.extend_from_slice(&bx(b"sidx", &sidx));
             head
         }
@@ -1072,7 +1150,7 @@ mod imp {
 
         #[tokio::test]
         async fn a_stream_without_an_index_plays_as_a_plain_file() {
-            let url = serve(b"not an mp4".to_vec());
+            let url = serve(unindexed_head());
             let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new())
                 .await
                 .unwrap();
@@ -1082,6 +1160,30 @@ mod imp {
             assert_eq!(played, url);
             assert_eq!(mime, "video/mp4");
             assert_eq!(headers.len(), 1, "the extractor's headers reach the session");
+        }
+
+        #[tokio::test]
+        async fn a_playlist_served_at_a_file_url_plays_as_hls() {
+            // The extractor called it a file but the URL answers a manifest:
+            // the head decides the passthrough shape, not the format tag.
+            let url = serve(b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec());
+            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new())
+                .await
+                .unwrap();
+            let Enhanced::Passthrough { url: played, mime, .. } = prepared else {
+                panic!("a playlist head must pass through as HLS");
+            };
+            assert_eq!(played, url);
+            assert_eq!(mime, "application/vnd.apple.mpegurl");
+        }
+
+        #[tokio::test]
+        async fn bytes_that_are_neither_mp4_nor_a_playlist_fail_the_enhancement() {
+            // An error page must not be committed under a container MIME.
+            let url = serve(b"<html><body>404</body></html>".to_vec());
+            let result =
+                prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new()).await;
+            assert_eq!(result.unwrap_err(), EnhanceError::NoFormat);
         }
 
         #[tokio::test]
@@ -1148,7 +1250,7 @@ mod imp {
 
         #[tokio::test]
         async fn an_unindexed_mov_passes_through_with_its_own_container_mime() {
-            let url = serve(b"not an mp4".to_vec());
+            let url = serve(unindexed_head());
             let mut format = format(&url);
             format.extension = Some("mov".into());
             let prepared =
@@ -1160,11 +1262,30 @@ mod imp {
         }
 
         #[tokio::test]
-        async fn a_head_answered_without_byte_ranges_falls_back() {
+        async fn a_range_ignoring_upstream_still_plays_as_a_file() {
+            // A `200` answer cannot back generated fragment offsets, but the
+            // proxy passes the file through and the player manages its own
+            // requests — the head's `sidx` is simply never used.
             let url = serve_unranged(head());
-            let result =
-                prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new()).await;
-            assert_eq!(result.unwrap_err(), EnhanceError::Fetch);
+            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new())
+                .await
+                .unwrap();
+            let Enhanced::Passthrough { mime, .. } = prepared else {
+                panic!("a range-ignoring upstream must degrade to passthrough, not fail");
+            };
+            assert_eq!(mime, "video/mp4");
+        }
+
+        #[tokio::test]
+        async fn a_range_ignoring_playlist_still_plays_as_hls() {
+            let url = serve_unranged(b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec());
+            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new())
+                .await
+                .unwrap();
+            let Enhanced::Passthrough { mime, .. } = prepared else {
+                panic!("a range-ignoring playlist must pass through as HLS");
+            };
+            assert_eq!(mime, "application/vnd.apple.mpegurl");
         }
 
         #[tokio::test]
@@ -1616,6 +1737,51 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(select(&extraction, &PlayerCapabilities::default()), None);
+    }
+
+    #[test]
+    fn selection_hls_rejects_audio_the_player_cannot_decode() {
+        // A manifest has no separate audio leg to pair with: explicit
+        // non-AAC audio would reach the player undecodable, while absent
+        // audio (renditions carry their own) and AAC both stay eligible.
+        let extraction = parse(json!({
+            "formats": [
+                {
+                    "url": "https://cdn.example.com/ac3.m3u8",
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1.640028",
+                    "acodec": "ac-3",
+                    "height": 1080,
+                    "ext": "mp4"
+                },
+                {
+                    "url": "https://cdn.example.com/video-only.m3u8",
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1.4d401f",
+                    "acodec": "none",
+                    "height": 720,
+                    "ext": "mp4"
+                }
+            ]
+        }))
+        .unwrap();
+        let Some(Selection::Hls(format)) = select(&extraction, &PlayerCapabilities::default()) else {
+            panic!("the video-only manifest must win over the AC-3 one");
+        };
+        assert!(format.url.ends_with("video-only.m3u8"));
+
+        let ac3_only = parse(json!({
+            "formats": [{
+                "url": "https://cdn.example.com/ac3.m3u8",
+                "protocol": "m3u8_native",
+                "vcodec": "avc1.640028",
+                "acodec": "ac-3",
+                "height": 1080,
+                "ext": "mp4"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(select(&ac3_only, &PlayerCapabilities::default()), None);
     }
 
     #[test]

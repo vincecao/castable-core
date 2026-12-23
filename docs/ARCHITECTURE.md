@@ -554,7 +554,9 @@ audio-only MP4 extractors report for AAC tracks). Combined audio must be AAC, an
 video-only candidate may pair with the best AAC-only audio as a split stream; a higher
 quality candidate that cannot make a playable shape never sinks a lower playable one.
 Indexed shapes (`Combined`, `Split`) are preferred; only when no file shape plays does
-selection fall back to the best HLS manifest under the same codec and height limits) →
+selection fall back to the best HLS manifest under the same codec, height and audio
+limits — a manifest has no separate audio leg to pair with, so its own audio must be
+AAC or absent (renditions carry their own)) →
 canonicalize the selected format URLs with the same `reqwest::Url` spelling the proxy
 registry keys (so generated playlist URIs are encoded and synthetic-document collision
 checks compare the keys registration will really use) → prepare the answer (`prepare`
@@ -563,20 +565,24 @@ through the
 proxy's loopback-shielded client with the same merged header set the committed session
 will send — allowlisted extractor headers, then the descriptor's Referer/User-Agent
 filling any gap — and `Range: bytes=0-{len-1}`, asking for identity content
-coding because byte offsets belong to the encoded representation and requiring `206
-Partial Content` because a range-ignoring upstream cannot serve nonzero fragment offsets,
-following at most five redirects by hand with the same per-hop host rule the proxy applies
+coding because byte offsets belong to the encoded representation; only a `206
+Partial Content` answer can back generated fragment offsets, a `200` answer marks
+the upstream range-ignoring, following at most five redirects by hand with the same
+per-hop host rule the proxy applies
 (64 KiB doubling to 4 MiB on truncation) → parse the `sidx` index → emit `byterange::media_playlist` (combined) or a
 `byterange::multivariant_playlist` naming two receiver-generated sub-playlists at
 `https://generated.invalid/video.m3u8` / `audio.m3u8`. An `Hls` selection instead fetches
 only the manifest's head — the `manifest_url` an extractor names wins over the variant's
 own URL — reachable, `#EXTM3U` first with a byte-order mark tolerated, and passes the
-upstream playlist URL through like a directly-cast `.m3u8`. A `Combined` file whose head
-parses but carries
-no `sidx` degrades the same way: plain proxy playback of the file itself, with the
-container MIME its extension names, rather than a failure — only "not indexed" degrades; a stream that cannot be
-fetched at all, or a `Split` with either leg unindexed (half a playlist is not playable),
-still fails. The pipeline stops there: it is
+upstream playlist URL through like a directly-cast `.m3u8`. A `Combined` file's head is
+then classified by what it really serves: only a ranged `206` answer with a parsed
+`sidx` generates playlists — a `200` answer means a range-ignoring upstream whose
+nonzero fragment offsets could never be fetched, so it is never indexed. Whatever bytes
+arrive are sniffed before a passthrough commits: `#EXTM3U` plays as HLS, an MP4-family
+box header plays as the file itself with the container MIME its extension names, and
+anything else (an error page, say) fails rather than committing a wrong MIME. A stream
+that cannot be fetched at all, or a `Split` with either leg unindexed (half a playlist
+is not playable), still fails. The pipeline stops there: it is
 concurrent with the session and must not commit side effects. Only the actor, after
 accepting the answer as still current, commits it: a `Generated` answer registers through
 `activate_generated_playlists` and loads the returned loopback URL with the HLS MIME; a
