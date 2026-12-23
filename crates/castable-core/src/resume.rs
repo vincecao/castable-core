@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Less than this watched is not worth coming back to.
-const MIN_WATCHED: Duration = Duration::from_secs(30);
+pub(crate) const MIN_WATCHED: Duration = Duration::from_secs(30);
 /// The end margin: the larger of this and a twentieth of the video (credits).
 const MIN_REMAINING: Duration = Duration::from_secs(30);
 /// Two casts of one video may report slightly different lengths.
@@ -160,6 +160,105 @@ mod tests {
         let stored = ResumePoint { title: "index".into(), ..point(None, 200) };
         let mut session = cast(vec![stored], MediaDescriptor::video("http://192.0.2.10/other/index.mp4"));
         assert_eq!(loaded(&mut session, 1, 600), [PlayerCommand::Play]);
+    }
+
+    fn repeat_cast() -> Session {
+        cast(vec![point(None, 200)], film("http://192.0.2.10/a.mp4", "Example Film"))
+    }
+
+    fn player(session: &mut Session, event: PlayerEvent) -> Vec<PlayerCommand> {
+        session.handle(Input::Player(event)).unwrap().commands
+    }
+
+    fn progress(at: u64, length: Option<u64>) -> PlayerEvent {
+        PlayerEvent::Progress { gen: Gen(1), position: secs(at), duration: length.map(secs) }
+    }
+
+    #[test]
+    fn a_length_reported_late_still_continues_unless_already_watching() {
+        for unknown in [None, Some(Duration::ZERO)] {
+            let mut session = repeat_cast();
+            player(&mut session, PlayerEvent::Loaded { gen: Gen(1), duration: unknown });
+            assert_eq!(player(&mut session, progress(1, None)), []);
+            assert_eq!(player(&mut session, progress(2, Some(600))), [PlayerCommand::Seek { to: secs(200) }]);
+            assert_eq!(view(&session)["resumedFromSecs"], 200.0);
+            assert_eq!(player(&mut session, progress(201, Some(600))), []);
+        }
+
+        let mut session = repeat_cast();
+        player(&mut session, PlayerEvent::Loaded { gen: Gen(1), duration: None });
+        assert_eq!(player(&mut session, progress(30, Some(600))), []);
+    }
+
+    #[test]
+    fn a_length_of_zero_is_unknown_not_finished() {
+        let mut session = repeat_cast();
+        player(&mut session, PlayerEvent::Loaded { gen: Gen(1), duration: Some(Duration::ZERO) });
+        player(&mut session, progress(60, Some(0)));
+        assert!(view(&session).get("stoppingPoint").is_none());
+    }
+
+    #[test]
+    fn media_found_unseekable_after_loading_did_not_continue() {
+        let mut session = repeat_cast();
+        loaded(&mut session, 1, 600);
+        player(&mut session, PlayerEvent::Seekability { gen: Gen(1), seekable: false });
+        assert!(view(&session).get("resumedFromSecs").is_none());
+        assert_eq!(view(&session)["positionSecs"], 0.0);
+    }
+
+    #[test]
+    fn a_scrub_within_the_cache_is_a_chosen_position() {
+        let mut session = repeat_cast();
+        player(&mut session, PlayerEvent::Loaded { gen: Gen(1), duration: None });
+        player(&mut session, PlayerEvent::Seekability { gen: Gen(1), seekable: false });
+        let ranges = vec![crate::BufferedRange { start: secs(0), end: secs(20) }];
+        player(&mut session, PlayerEvent::BufferedSeekRanges { gen: Gen(1), ranges });
+        player(&mut session, progress(2, None));
+        let scrub = crate::ScreenAction::SeekBuffered { from: secs(2), to: secs(10) };
+        let press = crate::ScreenCommand { gen: Gen(1), command: scrub };
+        assert_eq!(session.handle(Input::Screen(press)).unwrap().commands.len(), 1);
+        player(&mut session, PlayerEvent::Seekability { gen: Gen(1), seekable: true });
+        assert_eq!(player(&mut session, progress(10, Some(600))), []);
+    }
+
+    #[test]
+    fn a_player_closed_before_loading_still_continues_when_reopened() {
+        let mut session = repeat_cast();
+        player(&mut session, PlayerEvent::Closed { gen: Gen(1) });
+        sender(&mut session, SenderCommand::Play);
+        assert_eq!(loaded(&mut session, 2, 600), [PlayerCommand::Seek { to: secs(200) }, PlayerCommand::Play]);
+
+        // A sender's own seek still stands across the same close.
+        let mut session = repeat_cast();
+        sender(&mut session, SenderCommand::Seek { to: Duration::ZERO });
+        player(&mut session, PlayerEvent::Closed { gen: Gen(1) });
+        sender(&mut session, SenderCommand::Play);
+        assert_eq!(loaded(&mut session, 2, 600), [PlayerCommand::Play]);
+    }
+
+    #[test]
+    fn live_media_and_a_start_the_sender_named_are_left_alone() {
+        for delivery in [Delivery::Live, Delivery::OnDemand { start_at_secs: Some(5.0) }] {
+            let media = MediaDescriptor { delivery, ..film("http://192.0.2.10/a.mp4", "Example Film") };
+            let mut session = cast(vec![point(None, 200)], media);
+            assert!(!loaded(&mut session, 1, 600).contains(&PlayerCommand::Seek { to: secs(200) }));
+            assert!(view(&session).get("resumedFromSecs").is_none());
+        }
+    }
+
+    #[test]
+    fn a_cast_waiting_for_play_continues_and_keeps_no_point_while_stopped() {
+        let mut session = Session::new();
+        session.set_resume_points(vec![point(None, 200)]);
+        sender(&mut session, SenderCommand::SetUri(film("http://192.0.2.10/a.mp4", "Example Film")));
+        assert_eq!(loaded(&mut session, 1, 600), [PlayerCommand::Seek { to: secs(200) }]);
+        assert!(view(&session).get("stoppingPoint").is_none());
+        sender(&mut session, SenderCommand::Play);
+        sender(&mut session, SenderCommand::Pause);
+        assert_eq!(view(&session)["stoppingPoint"]["positionSecs"], 200.0);
+        sender(&mut session, SenderCommand::Stop);
+        assert!(view(&session).get("stoppingPoint").is_none());
     }
 
     #[test]

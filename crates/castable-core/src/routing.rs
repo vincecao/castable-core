@@ -184,6 +184,28 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_keeps_where_an_unfinished_video_continued() {
+        use crate::{Input, MediaDescriptor, PlayerCommand, PlayerEvent, ResumePoint};
+        use crate::{SenderCommand, SenderOwner, Session};
+        use std::time::Duration;
+
+        let url = "https://media.example.com/movie.mp4";
+        let (length, at) = (Duration::from_secs(600), Duration::from_secs(200));
+        let mut session = Session::new();
+        let point = ResumePoint { title: "Movie".into(), url: Some(url.into()), duration: length, position: at };
+        session.set_resume_points(vec![point]);
+        session.sender_command(SenderOwner::Anonymous, SenderCommand::SetUri(MediaDescriptor::video(url))).unwrap();
+        let gen = session.cast().unwrap().gen;
+        let loaded = || Input::Player(PlayerEvent::Loaded { gen, duration: Some(length) });
+        session.handle(loaded()).unwrap();
+        // The screen forgetting its points meanwhile doesn't lose the place.
+        session.set_resume_points(Vec::new());
+        session.retry_route(RouteRetry(gen));
+        assert_eq!(session.handle(loaded()).unwrap().commands, [PlayerCommand::Seek { to: at }]);
+        assert_eq!(serde_json::to_value(session.view()).unwrap()["resumedFromSecs"], 200.0);
+    }
+
+    #[test]
     fn stop_invalidates_a_queued_retry_even_when_the_ready_cast_keeps_its_generation() {
         use crate::{
             Input, MediaDescriptor, PlayerEvent, ScreenAction, ScreenCommand, SenderCommand, SenderOwner, Session,

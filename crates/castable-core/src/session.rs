@@ -90,6 +90,16 @@ impl Cast {
         !self.unseekable && !self.media.is_live()
     }
 
+    /// Continues an unfinished video once its length, part of recognising it,
+    /// is known. Whether it did: the player must then seek to `position`.
+    fn resume(&mut self, points: &[ResumePoint]) -> bool {
+        let (Start::Open, Some(length)) = (self.start, self.duration) else { return false };
+        let Some(at) = resume::find(points, &self.media, length) else { return false };
+        self.position = at;
+        self.start = Start::Resumed(at);
+        true
+    }
+
     fn buffered_ranges(&self) -> &[BufferedRange] {
         if self.can_seek() {
             &[]
@@ -772,6 +782,11 @@ impl Session {
     }
 }
 
+/// A length of 0 means the player doesn't know it yet, not "ends at 0".
+fn known(duration: Option<Duration>) -> Option<Duration> {
+    duration.filter(|duration| !duration.is_zero())
+}
+
 /// The transitions: pure functions from a phase and an input to the next
 /// phase and what the player must do.
 impl Phase {
@@ -825,14 +840,19 @@ impl Phase {
             (Phase::Unloaded { cast, why }, S::Play) => {
                 let resume = if why == Unloaded::PlayerClosed && !cast.media.is_live() {
                     let at = if cast.can_seek() { cast.position } else { Duration::ZERO };
-                    Some((at, cast.rate, cast.tracks))
+                    // Closed before anything chose a position: that is still open.
+                    let undecided = cast.start == Start::Open && cast.position.is_zero();
+                    let start = if undecided { Start::Open } else { Start::Chosen };
+                    Some((at, start, cast.rate, cast.tracks))
                 } else {
                     None
                 };
                 let (mut phase, commands) = Phase::load(cast.media, AfterLoad::Play, last_gen);
-                if let (Phase::Loading { cast, restore_tracks, .. }, Some((at, rate, tracks))) = (&mut phase, resume) {
+                if let (Phase::Loading { cast, restore_tracks, .. }, Some((at, start, rate, tracks))) =
+                    (&mut phase, resume)
+                {
                     cast.position = at;
-                    cast.start = Start::Chosen;
+                    cast.start = start;
                     cast.rate = rate;
                     for kind in [TrackKind::Audio, TrackKind::Video, TrackKind::Subtitle] {
                         let mut of_kind = tracks.iter().filter(|track| track.kind == kind).peekable();
@@ -919,6 +939,7 @@ impl Phase {
                     && from != to
                     && cast.buffered_ranges().iter().any(|range| range.contains(from) && range.contains(to))
                 {
+                    cast.start = Start::Chosen;
                     cast.buffered_seek_serial += 1;
                     let id = cast.buffered_seek_serial;
                     cast.buffered_seek_pending = Some(BufferedSeek { id, from, target: Some(to) });
@@ -957,17 +978,11 @@ impl Phase {
         }
         match (self, ev) {
             (Phase::Loading { mut cast, then, restore_tracks }, PlayerEvent::Loaded { duration, .. }) => {
-                cast.duration = duration.filter(|_| cast.can_seek());
+                cast.duration = known(duration).filter(|_| cast.can_seek());
                 if !cast.can_seek() || cast.duration.is_some_and(|d| cast.position > d) {
                     cast.position = Duration::ZERO; // a seek past the end: start at the start
                 }
-                // The length is only now known, and it is part of recognising the video.
-                if let (Start::Open, Some(length)) = (cast.start, cast.duration) {
-                    if let Some(at) = resume::find(resume_points, &cast.media, length) {
-                        cast.position = at;
-                        cast.start = Start::Resumed(at);
-                    }
-                }
+                cast.resume(resume_points);
                 let mut commands = Vec::new();
                 if cast.position > Duration::ZERO {
                     commands.push(PlayerCommand::Seek { to: cast.position });
@@ -1002,11 +1017,19 @@ impl Phase {
                 (Phase::Unloaded { cast, why: Unloaded::LoadFailed(error) }, vec![PlayerCommand::Stop])
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::Progress { position, duration, .. }) => {
+                let length_was_unknown = cast.duration.is_none();
                 cast.position = position;
                 if cast.can_seek() {
-                    cast.duration = duration.or(cast.duration);
+                    cast.duration = known(duration).or(cast.duration);
                 }
-                (Phase::Loaded { cast, playback }, vec![])
+                // Some players learn the length only after loading. Further in,
+                // a jump would interrupt someone already watching.
+                let commands = if length_was_unknown && position < resume::MIN_WATCHED && cast.resume(resume_points) {
+                    vec![PlayerCommand::Seek { to: cast.position }]
+                } else {
+                    vec![]
+                };
+                (Phase::Loaded { cast, playback }, commands)
             }
             (mut phase @ (Phase::Loading { .. } | Phase::Loaded { .. }), PlayerEvent::DownloadSpeed { bps, .. }) => {
                 let cast = match &mut phase {
@@ -1027,6 +1050,14 @@ impl Phase {
                     cast.buffered_seek_pending = None;
                 } else {
                     cast.duration = None;
+                    // Players can report this after loading: a seek to the
+                    // stored point can't be relied on, so don't claim it.
+                    if let Start::Resumed(at) = cast.start {
+                        cast.start = Start::Chosen;
+                        if cast.position == at {
+                            cast.position = Duration::ZERO;
+                        }
+                    }
                 }
                 (phase, vec![])
             }
