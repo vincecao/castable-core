@@ -191,6 +191,17 @@ async fn start_upstream(body: Vec<u8>) -> Upstream {
                     let _ = stream.shutdown().await;
                     return;
                 }
+                if path.ends_with(".m3u8") {
+                    let playlist = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n/media.mp4\n#EXT-X-ENDLIST\n";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        playlist.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(playlist).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
                 let payload: &[u8] =
                     if path.starts_with("/unindexed") { b"this is not an indexed stream" } else { &body };
                 let lower = text.to_ascii_lowercase();
@@ -310,6 +321,25 @@ fn format_json(url: &str, video: &str, audio: &str, height: u32, tbr: f64) -> se
 
 fn canned(title: &str, formats: Vec<serde_json::Value>) -> Vec<u8> {
     serde_json::to_vec(&json!({ "title": title, "formats": formats })).unwrap()
+}
+
+/// An extractor entry for an HLS variant: `m3u8` delivery, same header shape
+/// as `format_json`.
+fn hls_format_json(url: &str, video: &str, height: u32, tbr: f64) -> serde_json::Value {
+    json!({
+        "url": url,
+        "protocol": "m3u8_native",
+        "vcodec": video,
+        "acodec": "mp4a.40.2",
+        "width": height * 16 / 9,
+        "height": height,
+        "tbr": tbr,
+        "ext": "mp4",
+        "http_headers": {
+            "Referer": "https://media.example.com/watch",
+            "Cookie": "secret=1"
+        }
+    })
 }
 
 #[tokio::test]
@@ -493,6 +523,91 @@ async fn split_streams_are_served_as_a_multivariant_playlist_with_generated_sub_
     rx.handle.shutdown().await;
 }
 
+#[tokio::test]
+async fn an_unindexed_stream_plays_as_a_plain_file_through_the_proxy() {
+    let Some(lan) = lan_ipv4() else { return };
+    let upstream = start_upstream(indexed_stream(0xAB)).await;
+    let media_url = format!("http://{lan}:{}/unindexed.mp4", upstream.addr.port());
+    let extractor = Arc::new(JsonExtractor {
+        json: canned("Unindexed Sample", vec![format_json(&media_url, "avc1.640028", "mp4a.40.2", 1080, 2000.0)]),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut rx = castable_net::start(enhanced_config(extractor, Duration::from_secs(5))).await.unwrap();
+    let proxy_addr = rx.stream_proxy_addr.expect("proxy binds on desktop");
+    assert_eq!(cast(rx.http_addr, "http://media.example.com/watch/plain").await.status, 200);
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Stop);
+    let media = match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { media, .. } => media,
+        other => panic!("expected Load, got {other:?}"),
+    };
+
+    // No generated playlist: the loopback URL is an ordinary upstream
+    // session, and the played MIME is the file's container, not HLS.
+    let origin = format!("http://127.0.0.1:{}", proxy_addr.port());
+    assert!(media.url.starts_with(&format!("{origin}/p/")), "not the loopback proxy URL: {}", media.url);
+    assert_eq!(media.mime.as_deref(), Some("video/mp4"));
+    assert_eq!(media.title.as_deref(), Some("Unindexed Sample"));
+
+    // The player fetches the file itself; the proxy passes it through with
+    // the extractor's allowlisted Referer and no cookie.
+    let path = media.url.strip_prefix(&origin).unwrap().to_owned();
+    let body = http(proxy_addr, "GET", &path, &[], "").await;
+    assert_eq!(body.status, 200, "{}", body.head);
+    assert_eq!(body.body, b"this is not an indexed stream");
+    let upstream_requests = upstream.seen.lock().unwrap().join("\n").to_ascii_lowercase();
+    assert!(upstream_requests.contains("referer: https://media.example.com/watch"), "{upstream_requests}");
+    assert!(!upstream_requests.contains("cookie:"), "cookie reached upstream: {upstream_requests}");
+
+    rx.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_hls_manifest_plays_through_the_proxy_playlist_rewrite() {
+    let Some(lan) = lan_ipv4() else { return };
+    let upstream = start_upstream(indexed_stream(0xAB)).await;
+    let manifest_url = format!("http://{lan}:{}/master.m3u8", upstream.addr.port());
+    let extractor = Arc::new(JsonExtractor {
+        json: canned("HLS Sample", vec![hls_format_json(&manifest_url, "avc1.640028", 1080, 2000.0)]),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut rx = castable_net::start(enhanced_config(extractor, Duration::from_secs(5))).await.unwrap();
+    let proxy_addr = rx.stream_proxy_addr.expect("proxy binds on desktop");
+    assert_eq!(cast(rx.http_addr, "http://media.example.com/watch/hls").await.status, 200);
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Stop);
+    let media = match next_command(&mut rx.commands).await {
+        PlayerCommand::Load { media, .. } => media,
+        other => panic!("expected Load, got {other:?}"),
+    };
+
+    // The upstream manifest becomes an ordinary proxy session: playlist MIME,
+    // extractor title, loopback URL.
+    let origin = format!("http://127.0.0.1:{}", proxy_addr.port());
+    assert!(media.url.starts_with(&format!("{origin}/p/")), "not the loopback proxy URL: {}", media.url);
+    assert_eq!(media.mime.as_deref(), Some("application/vnd.apple.mpegurl"));
+    assert_eq!(media.title.as_deref(), Some("HLS Sample"));
+
+    // The playlist the player fetches is the upstream's, rewritten to proxy
+    // paths — the same treatment a directly-cast .m3u8 gets.
+    let path = media.url.strip_prefix(&origin).unwrap().to_owned();
+    let token = path.split('/').nth(2).unwrap().to_owned();
+    let playlist = http(proxy_addr, "GET", &path, &[], "").await;
+    assert_eq!(playlist.status, 200, "{}", playlist.head);
+    let text = String::from_utf8(playlist.body).unwrap();
+    assert!(text.contains("#EXTM3U"), "{text}");
+    assert!(text.contains(&format!("/p/{token}/0")), "segment not rewritten: {text}");
+    assert!(!text.contains("/media.mp4"), "upstream URL leaked: {text}");
+
+    // Its segment resolves through the proxy to the upstream bytes.
+    let segment = http(proxy_addr, "GET", &format!("/p/{token}/0"), &[], "").await;
+    assert_eq!(segment.status, 200, "{}", segment.head);
+    assert_eq!(segment.body, indexed_stream(0xAB));
+    let upstream_requests = upstream.seen.lock().unwrap().join("\n").to_ascii_lowercase();
+    assert!(upstream_requests.contains("referer: https://media.example.com/watch"), "{upstream_requests}");
+    assert!(!upstream_requests.contains("cookie:"), "cookie reached upstream: {upstream_requests}");
+
+    rx.handle.shutdown().await;
+}
+
 /// The original descriptor a page link produces with enhancement disabled:
 /// every fallback must forward exactly this load.
 async fn baseline_page_load(page: &str) -> castable_net::MediaDescriptor {
@@ -541,17 +656,6 @@ async fn every_enhancement_failure_falls_back_to_the_original_load_untouched() {
                 json: canned(
                     "Missing",
                     vec![format_json(&format!("http://{lan}:{port}/missing.mp4"), "avc1", "mp4a", 1080, 1.0)],
-                ),
-                seen: seen.clone(),
-            }),
-            Duration::from_secs(5),
-        ),
-        (
-            "stream is not byte-range indexed",
-            Arc::new(JsonExtractor {
-                json: canned(
-                    "Unindexed",
-                    vec![format_json(&format!("http://{lan}:{port}/unindexed.mp4"), "avc1", "mp4a", 1080, 1.0)],
                 ),
                 seen: seen.clone(),
             }),

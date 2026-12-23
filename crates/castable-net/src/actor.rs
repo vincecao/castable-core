@@ -282,21 +282,38 @@ impl Actor {
                 // the proxy session a replacement cast owns.
                 let media = match result {
                     Ok(enhanced) => {
-                        let registered =
-                            self.proxy.as_ref().ok_or(crate::proxy::GeneratedRejection::Unavailable).and_then(
-                                |proxy| {
-                                    proxy.activate_generated_playlists(
-                                        gen.0,
-                                        &enhanced.playlist,
-                                        &enhanced.playlists,
-                                        &enhanced.sources,
-                                    )
-                                },
-                            );
-                        match registered {
-                            Ok(url) => {
+                        // Two commit shapes: generated documents register as a
+                        // playlist session; a passthrough stream registers as an
+                        // ordinary upstream session, like a direct cast.
+                        let attempt = match &enhanced {
+                            crate::enhance::Enhanced::Generated { playlist, playlists, sources, .. } => self
+                                .proxy
+                                .as_ref()
+                                .ok_or(crate::proxy::GeneratedRejection::Unavailable)
+                                .and_then(|proxy| {
+                                    proxy.activate_generated_playlists(gen.0, playlist, playlists, sources)
+                                })
+                                .map(|url| (url, None)),
+                            crate::enhance::Enhanced::Passthrough { url, mime, headers, .. } => {
+                                self.proxy.as_ref().ok_or(crate::proxy::GeneratedRejection::Unavailable).map(|proxy| {
+                                    // The played descriptor keeps the sender's
+                                    // fields; only the stream identity changes
+                                    // to the upstream the proxy will serve.
+                                    let mut stream = pending.media.clone();
+                                    stream.url = url.clone();
+                                    stream.mime = Some(mime.clone());
+                                    (proxy.activate_upstream(gen.0, &stream, headers), Some(mime.clone()))
+                                })
+                            }
+                        };
+                        match attempt {
+                            Ok((url, mime)) => {
                                 tracing::info!(gen = gen.0, "load enhanced");
-                                enhanced_media(pending.media, url, enhanced.title)
+                                let mut media = enhanced_media(pending.media, url, enhanced.title());
+                                if let Some(mime) = mime {
+                                    media.mime = Some(mime);
+                                }
+                                media
                             }
                             Err(error) => {
                                 tracing::info!(gen = gen.0, reason = %error, "enhancement fell back to the original load");
@@ -1026,7 +1043,7 @@ mod tests {
         };
         assert!(proxy.owns(&replacement.url), "replacement did not register with the proxy");
 
-        let enhanced = crate::enhance::Enhanced {
+        let enhanced = crate::enhance::Enhanced::Generated {
             title: Some("Stale".into()),
             playlist: "#EXTM3U\n#EXT-X-VERSION:7\nhttps://media.example.com/media.mp4\n#EXT-X-ENDLIST\n".into(),
             playlists: Vec::new(),
@@ -1095,7 +1112,7 @@ mod tests {
         let activated = result.await.unwrap().unwrap();
         assert!(proxy.owns(&activated));
 
-        let enhanced = crate::enhance::Enhanced {
+        let enhanced = crate::enhance::Enhanced::Generated {
             title: Some("Late enhancement".into()),
             playlist,
             playlists: Vec::new(),

@@ -252,17 +252,33 @@ mod imp {
     }
 
     impl Session {
-        fn new(token: String, gen: u64, media: &MediaDescriptor, main_url: reqwest::Url) -> Self {
-            let header = |name: &str| {
-                media
+        /// A session whose default headers come from `extra` — the
+        /// extractor-reported set of an enhancement passthrough — filtered
+        /// through the same injection allowlist a generated source's headers
+        /// pass. The descriptor's Referer/User-Agent fill any name the
+        /// extractor did not report.
+        fn upstream(
+            token: String,
+            gen: u64,
+            media: &MediaDescriptor,
+            main_url: reqwest::Url,
+            extra: &[(String, String)],
+        ) -> Self {
+            let mut headers = filtered_headers(extra);
+            for name in ["referer", "user-agent"] {
+                if headers.iter().any(|(seen, _)| seen == name) {
+                    continue;
+                }
+                let value = media
                     .headers
                     .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| (name.to_owned(), v.clone()))
-                    .filter(|(_, v)| !v.trim().is_empty())
-            };
-            let headers: Vec<(String, String)> =
-                [header("referer"), header("user-agent")].into_iter().flatten().collect();
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value)
+                    .filter(|value| !value.trim().is_empty());
+                if let Some(value) = value {
+                    headers.push((name.to_owned(), value.clone()));
+                }
+            }
             Self::with_headers(
                 token,
                 gen,
@@ -590,6 +606,24 @@ mod imp {
         /// same cast loaded again keeps its token and its playlist entries, so
         /// a one-shot sender URL is not spent twice by a reopen.
         pub(crate) fn activate(&self, gen: u64, media: &MediaDescriptor) -> String {
+            self.activate_inner(gen, media, &[])
+        }
+
+        /// Registers an enhancement passthrough — an upstream HLS manifest or
+        /// a direct file without a fragment index — exactly like `activate`,
+        /// plus the extractor's headers as the session's default set. They
+        /// pass the same injection allowlist a generated source's headers do:
+        /// the extractor names what the CDN expects, never credentials.
+        pub(crate) fn activate_upstream(
+            &self,
+            gen: u64,
+            media: &MediaDescriptor,
+            headers: &[(String, String)],
+        ) -> String {
+            self.activate_inner(gen, media, headers)
+        }
+
+        fn activate_inner(&self, gen: u64, media: &MediaDescriptor, headers: &[(String, String)]) -> String {
             let mut session = self.lock();
             let reuse = session.as_ref().is_some_and(|s| {
                 s.gen == gen && matches!(&s.main, MainContent::Upstream { original, .. } if *original == media.url)
@@ -598,7 +632,8 @@ mod imp {
                 let Ok(main_url) = reqwest::Url::parse(&media.url) else {
                     return media.url.clone();
                 };
-                *session = Some(Session::new(uuid::Uuid::new_v4().simple().to_string(), gen, media, main_url));
+                *session =
+                    Some(Session::upstream(uuid::Uuid::new_v4().simple().to_string(), gen, media, main_url, headers));
             }
             let token = &session.as_ref().expect("session just registered").token;
             format!("{}{}", self.loopback_origin(), proxy_path(token, None))
@@ -2332,6 +2367,15 @@ mod imp {
 
     impl Proxy {
         pub(crate) fn activate(&self, _gen: u64, media: &MediaDescriptor) -> String {
+            media.url.clone()
+        }
+
+        pub(crate) fn activate_upstream(
+            &self,
+            _gen: u64,
+            media: &MediaDescriptor,
+            _headers: &[(String, String)],
+        ) -> String {
             media.url.clone()
         }
 
