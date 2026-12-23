@@ -280,6 +280,14 @@ pub enum Selection {
 /// playable shape never sinks a lower playable one; with no playable shape the
 /// original link plays.
 pub fn select(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Option<Selection> {
+    candidates(extraction, capabilities).into_iter().next()
+}
+
+/// Every playable shape in priority order: the file shape `select` would
+/// choose first, the other file shape second, and the best HLS manifest
+/// last. `run` prepares them in turn, so a shape whose head cannot be fetched
+/// or indexed never sinks a lower playable one.
+pub(crate) fn candidates(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Vec<Selection> {
     // Indexed shapes only consider direct files: a playlist URL is not stream
     // bytes, and `is_mp4` describes the file container.
     let eligible =
@@ -308,31 +316,44 @@ pub fn select(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Opt
         .filter(|format| eligible(format) && !format.has_video() && format.has_aac())
         .max_by(|a, b| a.bandwidth.cmp(&b.bandwidth));
     let split = split_video.zip(split_audio);
+    let mut out = Vec::new();
     match (combined, split) {
-        (Some(combined), Some((video, audio))) if video_order(combined, video) == std::cmp::Ordering::Less => {
-            Some(Selection::Split { video: video.clone(), audio: audio.clone() })
+        (Some(combined), Some((video, audio))) => {
+            let file_split = || Selection::Split { video: video.clone(), audio: audio.clone() };
+            let file_combined = || Selection::Combined(combined.clone());
+            // Equal quality uses the single-file shape first: fewer moving
+            // parts — but the split still stands as the fallback.
+            if video_order(combined, video) == std::cmp::Ordering::Less {
+                out.push(file_split());
+                out.push(file_combined());
+            } else {
+                out.push(file_combined());
+                out.push(file_split());
+            }
         }
-        // Equal quality uses the single-file shape: fewer moving parts.
-        (Some(combined), Some(_)) => Some(Selection::Combined(combined.clone())),
-        (Some(combined), None) => Some(Selection::Combined(combined.clone())),
-        (None, Some((video, audio))) => Some(Selection::Split { video: video.clone(), audio: audio.clone() }),
-        // No indexable file shape: an HLS manifest still plays through the
-        // proxy, under the same codec and height limits.
-        (None, None) => extraction
+        (Some(combined), None) => out.push(Selection::Combined(combined.clone())),
+        (None, Some((video, audio))) => out.push(Selection::Split { video: video.clone(), audio: audio.clone() }),
+        (None, None) => {}
+    }
+    // No indexable file shape needed for the manifest to qualify: it is the
+    // last resort under the same codec, height and audio limits — a manifest
+    // has no separate audio leg to pair with, so muxed audio must be AAC and
+    // a video-only variant must name a master whose renditions carry audio,
+    // or it would play silent.
+    out.extend(
+        extraction
             .formats
             .iter()
             .filter(|format| {
                 format.delivery == StreamDelivery::Hls
                     && format.is_web_url()
                     && video_capable(format)
-                    // A manifest has no separate audio leg to pair with:
-                    // its own audio must be AAC or absent (renditions carry
-                    // their own), or the player may get no decodable audio.
-                    && (format.has_aac() || !format.has_audio())
+                    && (format.has_aac() || (!format.has_audio() && format.manifest_url.is_some()))
             })
             .max_by(|a, b| video_order(a, b))
             .map(|format| Selection::Hls(format.clone())),
-    }
+    );
+    out
 }
 
 /// Quality order shared by combined and split video candidates. `max_by`
@@ -618,12 +639,23 @@ mod imp {
                 ExtractionInput::Preloaded(extraction) => extraction,
                 ExtractionInput::Extract(extractor) => extractor.extract(page_url).await?,
             };
-            let selection = select(&extraction, &capabilities).ok_or(EnhanceError::NoFormat)?;
             // Head checks send the same header set the committed session
             // will — extractor headers plus the descriptor's Referer/
             // User-Agent gap-fill — so a probe never verifies headers
-            // playback would not send.
-            prepare(proxy.client(), &selection, extraction.title, descriptor_headers).await
+            // playback would not send. Shapes are tried best-first: a head
+            // that cannot be fetched or indexed never sinks a lower one.
+            let mut first_error = None;
+            for selection in candidates(&extraction, &capabilities) {
+                match prepare(proxy.client(), &selection, extraction.title.clone(), descriptor_headers).await {
+                    Ok(enhanced) => return Ok(enhanced),
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+            Err(first_error.unwrap_or(EnhanceError::NoFormat))
         };
         // The host's budget covers indexing too: an extractor that answers but
         // points at a stalls-forever CDN must still return the original load.
@@ -663,17 +695,28 @@ mod imp {
                 }
             }
             Selection::Hls(format) => {
-                // The multivariant playlist gives the player its own variant
-                // choice; a lone variant URL is the fallback.
-                let url = format.manifest_url.as_deref().unwrap_or(&format.url);
-                let url = canonical_url(url)?;
-                fetch_playlist_head(client, &url, &format.headers, descriptor_headers).await?;
-                Ok(Enhanced::Passthrough {
-                    title,
-                    url,
-                    mime: PLAYLIST_MIME.to_owned(),
-                    headers: format.headers.clone(),
-                })
+                // The selected variant's playlist is what the capability
+                // checks validated; a master would hand the player variants
+                // above them, so the variant plays first and the named
+                // manifest is only the fallback for a variant URL that does
+                // not itself answer a playlist.
+                let variant = canonical_url(&format.url)?;
+                let manifest = format.manifest_url.as_deref().map(canonical_url).transpose()?;
+                let mut result = Err(EnhanceError::NoFormat);
+                for url in [variant].into_iter().chain(manifest) {
+                    match fetch_playlist_head(client, &url, &format.headers, descriptor_headers).await {
+                        Ok(()) => {
+                            return Ok(Enhanced::Passthrough {
+                                title,
+                                url,
+                                mime: PLAYLIST_MIME.to_owned(),
+                                headers: format.headers.clone(),
+                            });
+                        }
+                        Err(error) => result = Err(error),
+                    }
+                }
+                result
             }
             Selection::Split { video, audio } => {
                 let video = with_canonical_url(video)?;
@@ -737,12 +780,13 @@ mod imp {
     }
 
     /// The container MIME a passthrough file claims, from the extractor's
-    /// extension; `video/mp4` is the fMP4-family default `is_mp4` implies.
+    /// extension; `video/mp4` is the MP4-family default `is_mp4` implies —
+    /// the same mapping `didl::guess_from_url` and `MediaDescriptor::format`
+    /// already agree on.
     fn file_mime(format: &ExtractedFormat) -> &'static str {
         match format.extension.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("m4a") => "audio/mp4",
             Some("mov") => "video/quicktime",
-            Some("m4v") => "video/x-m4v",
             _ => "video/mp4",
         }
     }
@@ -829,6 +873,12 @@ mod imp {
                 // Only a full prefix can justify asking for more: a short
                 // response means the stream ended, not that the index moved.
                 Err(IndexError::Truncated) if len < HEAD_MAX && head.len() as u64 >= len => {
+                    // Media data already started: no top-level sidx can still
+                    // appear, so growing the prefix would only waste upstream
+                    // bytes on an answer already known.
+                    if byterange::media_reached(&head) {
+                        return classify_passthrough(&head);
+                    }
                     len = (len * 2).min(HEAD_MAX);
                 }
                 Err(_) => return classify_passthrough(&head),
@@ -981,7 +1031,8 @@ mod imp {
     mod tests {
         use super::*;
         use std::io::{Read, Write};
-        use std::net::TcpListener;
+        use std::net::{IpAddr, Ipv4Addr, TcpListener};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
         /// One MP4 box: size, type, payload.
         fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -1019,11 +1070,21 @@ mod imp {
         /// Serves `body` for any request, answering `206` and honouring a
         /// `Range` prefix, so the head fetch is exercised like a real CDN.
         fn serve(body: Vec<u8>) -> String {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            serve_at(IpAddr::V4(Ipv4Addr::LOCALHOST), body).0
+        }
+
+        /// `serve` on a chosen local address — the cast host rule refuses
+        /// loopback, so tests that must pass `is_web_url` bind a LAN address —
+        /// returning the URL and a count of accepted connections.
+        fn serve_at(ip: IpAddr, body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind((ip, 0)).unwrap();
             let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&hits);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { return };
+                    seen.fetch_add(1, AtomicOrdering::SeqCst);
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
@@ -1042,7 +1103,7 @@ mod imp {
                     let _ = stream.write_all(slice);
                 }
             });
-            format!("http://{addr}/stream.mp4")
+            (format!("http://{addr}/stream.mp4"), hits)
         }
 
         /// Serves `body` as one complete `200` response even when the request
@@ -1211,18 +1272,35 @@ mod imp {
         }
 
         #[tokio::test]
-        async fn an_hls_selection_prefers_the_named_manifest() {
-            let manifest = serve_unranged(b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec());
-            let variant = serve_unranged(b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec());
-            let mut format = format(&variant);
-            format.delivery = StreamDelivery::Hls;
-            format.manifest_url = Some(manifest.clone());
+        async fn an_hls_selection_plays_the_variant_then_falls_back_to_the_manifest() {
+            // The capability checks validated the variant's own playlist; a
+            // master would hand the player variants above them, so the
+            // variant URL plays first and the named manifest only covers a
+            // variant that does not itself answer a playlist.
+            let playlist = || b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec();
+            let (variant, _) = serve_at(IpAddr::V4(Ipv4Addr::LOCALHOST), playlist());
+            let manifest = serve_unranged(playlist());
+            let mut selected = format(&variant);
+            selected.delivery = StreamDelivery::Hls;
+            selected.manifest_url = Some(manifest);
             let prepared =
-                prepare(&reqwest::Client::new(), &Selection::Hls(format), None, &BTreeMap::new()).await.unwrap();
+                prepare(&reqwest::Client::new(), &Selection::Hls(selected), None, &BTreeMap::new()).await.unwrap();
             let Enhanced::Passthrough { url: played, .. } = prepared else {
                 panic!("an HLS selection must pass through");
             };
-            assert_eq!(played, manifest, "the multivariant playlist wins over the variant URL");
+            assert_eq!(played, variant, "the selected variant plays before the master");
+
+            let (dead_variant, _) = serve_at(IpAddr::V4(Ipv4Addr::LOCALHOST), b"not a playlist".to_vec());
+            let manifest = serve_unranged(playlist());
+            let mut fallback = format(&dead_variant);
+            fallback.delivery = StreamDelivery::Hls;
+            fallback.manifest_url = Some(manifest.clone());
+            let prepared =
+                prepare(&reqwest::Client::new(), &Selection::Hls(fallback), None, &BTreeMap::new()).await.unwrap();
+            let Enhanced::Passthrough { url: played, .. } = prepared else {
+                panic!("the manifest fallback must pass through");
+            };
+            assert_eq!(played, manifest, "a variant that is not a playlist yields to the manifest");
         }
 
         #[tokio::test]
@@ -1286,6 +1364,69 @@ mod imp {
                 panic!("a range-ignoring playlist must pass through as HLS");
             };
             assert_eq!(mime, "application/vnd.apple.mpegurl");
+        }
+
+        #[tokio::test]
+        async fn a_head_that_reaches_media_data_stops_after_one_fetch() {
+            // ftyp, moov, then an mdat header claiming far more than the head
+            // holds: no top-level sidx can still appear, so the growing-prefix
+            // loop must not keep asking for bytes it already knows cannot
+            // change the answer.
+            let mut body = unindexed_head();
+            body.extend_from_slice(&0x0100_0000u32.to_be_bytes());
+            body.extend_from_slice(b"mdat");
+            body.resize(100 * 1024, 0);
+            let (url, hits) = serve_at(IpAddr::V4(Ipv4Addr::LOCALHOST), body);
+            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new())
+                .await
+                .unwrap();
+            let Enhanced::Passthrough { mime, .. } = prepared else {
+                panic!("media data reached before any index must pass through as a file");
+            };
+            assert_eq!(mime, "video/mp4");
+            assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "the head loop must not refetch a settled answer");
+        }
+
+        #[tokio::test]
+        async fn a_split_with_an_unindexed_leg_falls_through_to_the_next_shape() {
+            // The split's video leg has no index, so its shape cannot prepare;
+            // the HLS manifest listed after it still can, and `run` must
+            // commit that rather than fail the whole enhancement.
+            let Some(lan) = crate::local_ip().and_then(|ip| match ip {
+                IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+                _ => None,
+            }) else {
+                return;
+            };
+            let (video_url, _) = serve_at(IpAddr::V4(lan), unindexed_head());
+            let mut video = format(&video_url);
+            video.audio_codec = None;
+            let (audio_url, _) = serve_at(IpAddr::V4(lan), head());
+            let mut audio = format(&audio_url);
+            audio.video_codec = None;
+            audio.audio_codec = Some("mp4a.40.2".into());
+            audio.extension = Some("m4a".into());
+            let (manifest_url, _) = serve_at(IpAddr::V4(lan), b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec());
+            let mut manifest = format(&manifest_url);
+            manifest.delivery = StreamDelivery::Hls;
+            manifest.extension = Some("m3u8".into());
+            manifest.audio_codec = Some("mp4a.40.2".into());
+            let extraction = Extraction { title: None, formats: vec![video, audio, manifest] };
+            let (proxy, _listener) = Proxy::bind(crate::StreamProxyMode::HlsAndMpegTs).await.unwrap();
+            let enhanced = run(
+                ExtractionInput::Preloaded(extraction),
+                PlayerCapabilities::default(),
+                Duration::from_secs(5),
+                &proxy,
+                "https://media.example.com/watch/1",
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+            let Enhanced::Passthrough { mime, .. } = enhanced else {
+                panic!("the unindexed split must fall through to the HLS candidate");
+            };
+            assert_eq!(mime, PLAYLIST_MIME);
         }
 
         #[tokio::test]
@@ -1478,6 +1619,7 @@ mod tests {
                 "protocol": "m3u8_native",
                 "manifest_url": "/master.m3u8",
                 "vcodec": "avc1.640028",
+                "acodec": "mp4a.40.2",
                 "height": 1080
             }]
         }))
@@ -1742,8 +1884,9 @@ mod tests {
     #[test]
     fn selection_hls_rejects_audio_the_player_cannot_decode() {
         // A manifest has no separate audio leg to pair with: explicit
-        // non-AAC audio would reach the player undecodable, while absent
-        // audio (renditions carry their own) and AAC both stay eligible.
+        // non-AAC audio would reach the player undecodable. Absent audio is
+        // only safe when the variant names its master — the master's
+        // renditions carry the audio a lone variant playlist would lack.
         let extraction = parse(json!({
             "formats": [
                 {
@@ -1757,6 +1900,7 @@ mod tests {
                 {
                     "url": "https://cdn.example.com/video-only.m3u8",
                     "protocol": "m3u8_native",
+                    "manifest_url": "https://cdn.example.com/master.m3u8",
                     "vcodec": "avc1.4d401f",
                     "acodec": "none",
                     "height": 720,
@@ -1782,6 +1926,21 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(select(&ac3_only, &PlayerCapabilities::default()), None);
+
+        // A video-only variant with no master to fall back to would play
+        // silent, so it is not a candidate at all.
+        let silent_variant = parse(json!({
+            "formats": [{
+                "url": "https://cdn.example.com/video-only.m3u8",
+                "protocol": "m3u8_native",
+                "vcodec": "avc1.4d401f",
+                "acodec": "none",
+                "height": 720,
+                "ext": "mp4"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(select(&silent_variant, &PlayerCapabilities::default()), None);
     }
 
     #[test]

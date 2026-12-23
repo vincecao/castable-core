@@ -133,6 +133,10 @@ struct BoxWalk {
     /// `(type, box start, box end)` for each complete box. Box sizes are
     /// file lengths, not payload lengths.
     boxes: Vec<([u8; 4], u64, u64)>,
+    /// The type of the box the head ended inside, when it stopped mid-box
+    /// with enough bytes to name it — `None` when it ended inside a partial
+    /// box header or the walk never stopped early.
+    open: Option<[u8; 4]>,
     /// The input ended in the middle of a box or box header — the ordinary
     /// case for a fetched head, which ends inside the media data. When a
     /// required box is missing, this is what separates "fetch more of the
@@ -149,6 +153,7 @@ struct BoxWalk {
 /// box end is malformed rather than a wrap.
 fn top_level_boxes(head: &[u8]) -> Result<BoxWalk, IndexError> {
     let mut boxes = Vec::new();
+    let mut open = None;
     let mut off = 0u64;
     let len = head.len() as u64;
     while off + 8 <= len {
@@ -157,6 +162,7 @@ fn top_level_boxes(head: &[u8]) -> Result<BoxWalk, IndexError> {
         if size == 1 {
             // 64-bit largesize follows the type.
             if off + 16 > len {
+                open = Some(typ);
                 break;
             }
             size = be64(head, off + 8)?;
@@ -174,6 +180,7 @@ fn top_level_boxes(head: &[u8]) -> Result<BoxWalk, IndexError> {
             if typ == *b"sidx" {
                 return Err(IndexError::Truncated);
             }
+            open = Some(typ);
             break;
         }
         boxes.push((typ, off, end));
@@ -181,7 +188,17 @@ fn top_level_boxes(head: &[u8]) -> Result<BoxWalk, IndexError> {
     }
     // Anything left over — a partial header or a partial box — means the
     // input ended mid-structure.
-    Ok(BoxWalk { boxes, truncated: off < len })
+    Ok(BoxWalk { boxes, open, truncated: off < len })
+}
+
+/// Whether the head reached media data — an `mdat` or `moof` box, complete
+/// or still open — before any top-level `sidx` could appear. Indexing is
+/// then definitively impossible, so a caller fetching growing prefixes can
+/// stop rather than reading up to the cap for an answer already known.
+pub(crate) fn media_reached(head: &[u8]) -> bool {
+    let Ok(walk) = top_level_boxes(head) else { return false };
+    walk.open.is_some_and(|typ| typ == *b"mdat" || typ == *b"moof")
+        || walk.boxes.iter().any(|(typ, _, _)| *typ == *b"mdat" || *typ == *b"moof")
 }
 
 /// Parse one indexed stream head. `head` must cover the file from byte 0
