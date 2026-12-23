@@ -17,6 +17,7 @@ use crate::descriptor::MediaDescriptor;
 use crate::errors::CastError;
 use crate::media_info::MediaInfo;
 use crate::playback::{admit_media, PlaybackError, PlaybackStatus, SenderId, SenderOwner, TransportControl};
+use crate::resume::{self, ResumePoint, StoppingPoint};
 use crate::tracks::{self, MediaTrack, TrackKind};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -50,6 +51,17 @@ struct BufferedSeek {
     target: Option<Duration>,
 }
 
+/// Where this load starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// Nobody has said: an unfinished video continues where it stopped.
+    Open,
+    /// The position is already chosen: a seek, or a reopened player.
+    Chosen,
+    /// Continued from a stored point, until the next seek or Stop.
+    Resumed(Duration),
+}
+
 /// The media currently cast to the receiver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cast {
@@ -57,6 +69,7 @@ pub struct Cast {
     pub media: MediaDescriptor,
     pub position: Duration,
     pub duration: Option<Duration>,
+    start: Start,
     unseekable: bool,
     buffered_seek_ranges: Vec<BufferedRange>,
     buffered_seek_pending: Option<BufferedSeek>,
@@ -165,6 +178,12 @@ pub enum PhaseView<'a> {
         position_secs: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         duration_secs: Option<f64>,
+        /// Playback continued from a stored point: offer to start over.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resumed_from_secs: Option<f64>,
+        /// What to remember about this video now; absent this early in it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stopping_point: Option<StoppingPoint>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         unseekable: bool,
         #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -517,11 +536,12 @@ pub struct Session {
     last_gen: u64,
     owner: Option<SenderOwner>,
     route_retry_cancelled: bool,
+    resume_points: Vec<ResumePoint>,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self { phase: Phase::Idle, last_gen: 0, owner: None, route_retry_cancelled: false }
+        Self { phase: Phase::Idle, last_gen: 0, owner: None, route_retry_cancelled: false, resume_points: Vec::new() }
     }
 }
 
@@ -536,6 +556,12 @@ impl Session {
 
     pub fn cast(&self) -> Option<&Cast> {
         self.phase.cast()
+    }
+
+    /// Replaces the unfinished videos the screen remembers; empty while it
+    /// keeps no history.
+    pub fn set_resume_points(&mut self, points: Vec<ResumePoint>) {
+        self.resume_points = points;
     }
 
     /// Who owns the current cast, or `None` when there is no owner: the cast
@@ -566,6 +592,15 @@ impl Session {
                 playback: *playback,
                 position_secs: cast.position.as_secs_f64(),
                 duration_secs: cast.duration.map(|d| d.as_secs_f64()),
+                resumed_from_secs: match cast.start {
+                    Start::Resumed(at) => Some(at.as_secs_f64()),
+                    Start::Open | Start::Chosen => None,
+                },
+                // A stopped video is rewound, which says nothing about how far it got.
+                stopping_point: cast
+                    .duration
+                    .filter(|_| *playback != Playback::Stopped)
+                    .and_then(|duration| StoppingPoint::at(cast.position, duration)),
                 unseekable: cast.unseekable,
                 buffered_seek_ranges: cast.buffered_ranges(),
                 buffered_seek_pending: cast.buffered_seek_pending.is_some(),
@@ -673,6 +708,7 @@ impl Session {
         let (mut phase, mut commands) = Phase::load_generation(cast.media.clone(), then, gen);
         if let Phase::Loading { cast: next, .. } = &mut phase {
             next.position = cast.position;
+            next.start = cast.start;
             next.rate = cast.rate;
             next.unseekable = cast.unseekable;
         }
@@ -713,7 +749,7 @@ impl Session {
             Input::Screen(press) if phase.cast().map(|c| c.gen) != Some(press.gen) => (phase, Ok(vec![])),
             Input::Screen(press) => phase.on_screen(press.command, &mut self.last_gen),
             Input::Player(ev) => {
-                let (phase, commands) = phase.on_player(ev);
+                let (phase, commands) = phase.on_player(ev, &self.resume_points);
                 (phase, Ok(commands))
             }
         };
@@ -751,6 +787,7 @@ impl Phase {
             media: media.clone(),
             position: Duration::ZERO,
             duration: None,
+            start: Start::Open,
             unseekable: false,
             buffered_seek_ranges: Vec::new(),
             buffered_seek_pending: None,
@@ -795,6 +832,7 @@ impl Phase {
                 let (mut phase, commands) = Phase::load(cast.media, AfterLoad::Play, last_gen);
                 if let (Phase::Loading { cast, restore_tracks, .. }, Some((at, rate, tracks))) = (&mut phase, resume) {
                     cast.position = at;
+                    cast.start = Start::Chosen;
                     cast.rate = rate;
                     for kind in [TrackKind::Audio, TrackKind::Video, TrackKind::Subtitle] {
                         let mut of_kind = tracks.iter().filter(|track| track.kind == kind).peekable();
@@ -826,6 +864,7 @@ impl Phase {
             }
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
                 cast.position = Duration::ZERO;
+                cast.start = Start::Chosen;
                 cast.buffered_seek_pending = None;
                 cast.download_bps = None;
                 let commands = if playback == Playback::Stopped { vec![] } else { vec![P::Stop] };
@@ -847,10 +886,12 @@ impl Phase {
             }
             (Phase::Loaded { mut cast, playback }, S::Seek { to }) => {
                 cast.position = to;
+                cast.start = Start::Chosen;
                 ok((Phase::Loaded { cast, playback }, vec![P::Seek { to }]))
             }
             (Phase::Loading { mut cast, then, restore_tracks }, S::Seek { to }) => {
                 cast.position = to;
+                cast.start = Start::Chosen;
                 ok((Phase::Loading { cast, then, restore_tracks }, vec![]))
             }
             (phase @ Phase::Unloaded { .. }, S::Seek { .. }) => refuse(phase),
@@ -909,7 +950,7 @@ impl Phase {
         }
     }
 
-    fn on_player(self, ev: PlayerEvent) -> (Phase, Vec<PlayerCommand>) {
+    fn on_player(self, ev: PlayerEvent, resume_points: &[ResumePoint]) -> (Phase, Vec<PlayerCommand>) {
         // Events from an older load are dropped here, in one place.
         if self.cast().map(|c| c.gen) != Some(ev.gen()) {
             return (self, vec![]);
@@ -919,6 +960,13 @@ impl Phase {
                 cast.duration = duration.filter(|_| cast.can_seek());
                 if !cast.can_seek() || cast.duration.is_some_and(|d| cast.position > d) {
                     cast.position = Duration::ZERO; // a seek past the end: start at the start
+                }
+                // The length is only now known, and it is part of recognising the video.
+                if let (Start::Open, Some(length)) = (cast.start, cast.duration) {
+                    if let Some(at) = resume::find(resume_points, &cast.media, length) {
+                        cast.position = at;
+                        cast.start = Start::Resumed(at);
+                    }
                 }
                 let mut commands = Vec::new();
                 if cast.position > Duration::ZERO {

@@ -311,6 +311,11 @@ impl Handle {
         let _ = self.actor.send(actor::Msg::Screen(press));
     }
 
+    /// The unfinished videos the screen remembers: casting one again continues it.
+    pub fn set_resume_points(&self, points: Vec<castable_core::ResumePoint>) {
+        let _ = self.actor.send(actor::Msg::ResumePoints(points));
+    }
+
     /// Plays a cast again from the screen's own memory of it (see `Renderer::replay`).
     pub fn replay(&self, media: castable_core::MediaDescriptor) {
         let _ = self.actor.send(actor::Msg::Replay(Box::new(media)));

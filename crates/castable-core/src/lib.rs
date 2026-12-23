@@ -13,6 +13,7 @@ pub mod keys;
 mod media_info;
 mod playback;
 mod renderer;
+mod resume;
 pub mod routing;
 pub mod service;
 mod session;
@@ -29,6 +30,7 @@ pub use keys::PlayerKey;
 pub use media_info::{AudioInfo, MediaInfo, VideoInfo};
 pub use playback::{web_url, PlaybackError, PlaybackStatus, SenderId, SenderOwner, TransportControl};
 pub use renderer::{Action, ReceiverView, Renderer, Reply};
+pub use resume::{ResumePoint, StoppingPoint};
 pub use service::Service;
 pub use session::{
     AfterLoad, BufferedRange, Cast, Gen, Input, Outcome, Phase, PhaseView, Playback, PlayerCommand, PlayerEvent,

@@ -56,6 +56,8 @@ pub enum Msg {
         result: Result<crate::enhance::Enhanced, crate::enhance::EnhanceError>,
     },
     Screen(ScreenCommand),
+    /// The unfinished videos the screen remembers.
+    ResumePoints(Vec<castable_core::ResumePoint>),
     /// A remembered cast, played again from the screen.
     Replay(Box<castable_core::MediaDescriptor>),
     /// A shared page link from the ingestion endpoint (ME-204). The whole
@@ -211,6 +213,7 @@ impl Actor {
                 let reply = self.renderer.sender_disconnected(&id);
                 self.apply(reply);
             }
+            Msg::ResumePoints(points) => self.renderer.set_resume_points(points),
             Msg::Player(event) => {
                 let (kind, gen) = (event.kind(), event.gen().0);
                 if let PlayerEvent::Progress { position, duration, .. } = &event {

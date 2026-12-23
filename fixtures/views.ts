@@ -106,6 +106,10 @@ export const views = [
     "positionSecs": 724.0,
     "qualityLabel": "1080p",
     "rate": 1.0,
+    "stoppingPoint": {
+      "positionSecs": 720.0,
+      "type": "unfinished"
+    },
     "title": "Episode 1",
     "tracks": [
       {
@@ -190,6 +194,10 @@ export const views = [
     "positionSecs": 724.0,
     "qualityLabel": "1080p",
     "rate": 1.5,
+    "stoppingPoint": {
+      "positionSecs": 720.0,
+      "type": "unfinished"
+    },
     "title": "Episode 1",
     "tracks": [
       {
@@ -274,6 +282,10 @@ export const views = [
     "positionSecs": 724.0,
     "qualityLabel": "1080p",
     "rate": 1.5,
+    "stoppingPoint": {
+      "positionSecs": 720.0,
+      "type": "unfinished"
+    },
     "title": "Episode 1",
     "tracks": [
       {
@@ -359,6 +371,10 @@ export const views = [
     "qualityLabel": "1080p",
     "rate": 1.5,
     "sleepEndsAtMs": 1767227400000,
+    "stoppingPoint": {
+      "positionSecs": 720.0,
+      "type": "unfinished"
+    },
     "title": "Episode 1",
     "tracks": [
       {
@@ -593,6 +609,32 @@ export const views = [
     "title": "Converted stream",
     "transportState": "PLAYING",
     "unseekable": true,
+    "volume": 50
+  },
+  {
+    "durationSecs": 5400.0,
+    "format": "mp4",
+    "gen": 4,
+    "media": {
+      "delivery": {
+        "type": "onDemand"
+      },
+      "kind": "video",
+      "title": "Example Film",
+      "url": "http://192.0.2.10/film.mp4"
+    },
+    "muted": false,
+    "phase": "loaded",
+    "playback": "playing",
+    "positionSecs": 2040.0,
+    "rate": 1.0,
+    "resumedFromSecs": 2040.0,
+    "stoppingPoint": {
+      "positionSecs": 2040.0,
+      "type": "unfinished"
+    },
+    "title": "Example Film",
+    "transportState": "PLAYING",
     "volume": 50
   }
 ] as const satisfies readonly ReceiverView[];

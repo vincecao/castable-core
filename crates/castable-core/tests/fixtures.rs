@@ -95,6 +95,23 @@ fn views() -> String {
         s.handle(input).unwrap();
     }
     out.push(screen(&s, 50, false, None));
+    // A repeat cast of an unfinished video: it continues, and offers to start over.
+    let mut again = MediaDescriptor::video("http://192.0.2.10/film.mp4");
+    again.title = Some("Example Film".into());
+    s.set_resume_points(vec![ResumePoint {
+        title: "Example Film".into(),
+        url: None,
+        duration: Duration::from_secs(5400),
+        position: Duration::from_secs(2040),
+    }]);
+    for input in [
+        anonymous_sender(SenderCommand::SetUri(again)),
+        anonymous_sender(SenderCommand::Play),
+        Input::Player(PlayerEvent::Loaded { gen: Gen(4), duration: Some(Duration::from_secs(5400)) }),
+    ] {
+        s.handle(input).unwrap();
+    }
+    out.push(screen(&s, 50, false, None));
     serde_json::to_string_pretty(&out).unwrap()
 }
 
