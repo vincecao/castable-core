@@ -63,16 +63,18 @@ impl StoppingPoint {
 
 /// Where to start `media`, if it is one of the unfinished videos. A sender's
 /// address can expire and change between casts, so the title stands in for it;
-/// the length must agree either way.
+/// the length must agree either way. Only a title the sender gave counts: a
+/// file name such as `index` is shared by unrelated streams.
 pub(crate) fn find(points: &[ResumePoint], media: &MediaDescriptor, duration: Duration) -> Option<Duration> {
     // A sender that names a start position has already chosen.
     if !matches!(media.delivery, Delivery::OnDemand { start_at_secs: None }) {
         return None;
     }
-    let title = media.display_title();
+    let title = media.title.as_deref().map(str::trim).filter(|title| !title.is_empty());
     let same_length = |point: &&ResumePoint| point.duration.abs_diff(duration) <= SAME_LENGTH;
     let by_url = points.iter().filter(same_length).find(|point| point.url.as_deref() == Some(media.url.as_str()));
-    let point = by_url.or_else(|| points.iter().filter(same_length).find(|point| point.title == title))?;
+    let point =
+        by_url.or_else(|| points.iter().filter(same_length).find(|point| Some(point.title.as_str()) == title))?;
     match StoppingPoint::at(point.position, duration)? {
         StoppingPoint::Unfinished { position } => Some(position),
         StoppingPoint::Finished => None,
@@ -150,6 +152,13 @@ mod tests {
 
         let mut session = cast(vec![point(None, 200)], same_name);
         sender(&mut session, SenderCommand::Seek { to: Duration::ZERO });
+        assert_eq!(loaded(&mut session, 1, 600), [PlayerCommand::Play]);
+    }
+
+    #[test]
+    fn unrelated_streams_sharing_a_file_name_are_not_one_video() {
+        let stored = ResumePoint { title: "index".into(), ..point(None, 200) };
+        let mut session = cast(vec![stored], MediaDescriptor::video("http://192.0.2.10/other/index.mp4"));
         assert_eq!(loaded(&mut session, 1, 600), [PlayerCommand::Play]);
     }
 

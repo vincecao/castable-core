@@ -278,8 +278,8 @@ The screen keeps stopping points on the device; the session decides what they me
   within the last 30 s or twentieth of the video, absent before that and while stopped. The screen
   stores it as told.
 - **Recognising the video:** the screen hands the points back (`set_resume_points`; empty while it
-  keeps no history). A cast matches on its address, or failing that its title, since addresses
-  expire; the lengths must agree within 2 s.
+  keeps no history). A cast matches on its address, or failing that the title its sender
+  gave (never a file name), since addresses expire; the lengths must agree within 2 s.
 - **Continuing:** once loaded, a matching cast seeks to its point and the view carries
   `resumedFromSecs`, so the screen can offer to start over. A sender's seek or start position, a
   reopened player, and unseekable media are left alone; the next seek, Stop or the
