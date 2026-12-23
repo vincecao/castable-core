@@ -58,7 +58,7 @@ enum Start {
     Open,
     /// The position is already chosen: a seek, or a reopened player.
     Chosen,
-    /// Continued from a stored point, until the next seek or Stop.
+    /// Continued from a stored point, until the next seek, Stop or the end.
     Resumed(Duration),
 }
 
@@ -1059,6 +1059,7 @@ impl Phase {
             // after it, and a browser restarts an ended video on play().
             (Phase::Loaded { mut cast, playback: Playback::Playing }, PlayerEvent::Ended { .. }) => {
                 cast.position = Duration::ZERO;
+                cast.start = Start::Chosen;
                 cast.buffered_seek_pending = None;
                 cast.download_bps = None;
                 (Phase::Loaded { cast, playback: Playback::Stopped }, vec![PlayerCommand::Stop])

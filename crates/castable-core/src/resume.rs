@@ -133,6 +133,16 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_after_the_end_no_longer_offers_to_start_over() {
+        let mut session = cast(vec![point(None, 200)], film("http://192.0.2.10/a.mp4", "Example Film"));
+        loaded(&mut session, 1, 600);
+        session.handle(Input::Player(PlayerEvent::Ended { gen: Gen(1) })).unwrap();
+        assert!(view(&session).get("resumedFromSecs").is_none());
+        sender(&mut session, SenderCommand::Play);
+        assert!(view(&session).get("resumedFromSecs").is_none());
+    }
+
+    #[test]
     fn another_video_and_a_senders_own_position_are_left_alone() {
         let same_name = film("http://192.0.2.10/a.mp4", "Example Film");
         let mut session = cast(vec![point(None, 200)], same_name.clone());

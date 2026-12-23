@@ -282,7 +282,8 @@ The screen keeps stopping points on the device; the session decides what they me
   expire; the lengths must agree within 2 s.
 - **Continuing:** once loaded, a matching cast seeks to its point and the view carries
   `resumedFromSecs`, so the screen can offer to start over. A sender's seek or start position, a
-  reopened player, and unseekable media are left alone; the next seek or Stop clears the offer.
+  reopened player, and unseekable media are left alone; the next seek, Stop or the
+  video's end clears the offer.
 
 ## 4. One cast, end to end
 
