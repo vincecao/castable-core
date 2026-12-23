@@ -89,6 +89,10 @@ export type ReceiverView = {
       playback: "stopped" | "playing" | "paused";
       positionSecs: number;
       durationSecs?: number;
+      /** Playback continued from a stored point: offer to start over. */
+      resumedFromSecs?: number;
+      /** What to remember about this video now; absent this early in it. */
+      stoppingPoint?: StoppingPoint;
       /** True for a sequential stream or one the player can seek only within its cache. */
       unseekable?: boolean;
       /** Local buffered seeks only; does not imply a full timeline. */
@@ -257,6 +261,12 @@ export interface CastError extends ErrorReport {
   id: string;
   category: ErrorCategory;
 }
+
+/** What the screen should remember about the playing video. Mirrors `StoppingPoint`. */
+export type StoppingPoint = { type: "unfinished"; positionSecs: number } | { type: "finished" };
+
+/** A video left unfinished, as the screen stored it; the host hands these to the core. Mirrors `ResumePoint`. */
+export type ResumePoint = { title: string; url?: string; durationSecs: number; positionSecs: number };
 
 /** What a player found out about the media. Every field is optional: players fill what they know. Mirrors `MediaInfo`. */
 export interface MediaInfo {

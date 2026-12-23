@@ -7,6 +7,7 @@ use crate::descriptor::MediaDescriptor;
 use crate::didl::descriptor_from;
 use crate::error::UpnpError;
 use crate::playback::{web_url, PlaybackError, SenderId, SenderOwner};
+use crate::resume::ResumePoint;
 use crate::service::{sink_protocol_info, Service};
 use crate::session::{Input, PlayerCommand, PlayerEvent, ScreenAction, ScreenCommand, SenderCommand, Session, View};
 use crate::soap::RawCall;
@@ -190,6 +191,11 @@ impl Renderer {
             muted: self.muted,
             sleep_ends_at_ms: self.sleep_ends_at_ms,
         }
+    }
+
+    /// See [`Session::set_resume_points`].
+    pub fn set_resume_points(&mut self, points: Vec<ResumePoint>) {
+        self.session.set_resume_points(points);
     }
 
     /// The receiver keeps the clock: it says when the sleep timer ends, or that it's off.

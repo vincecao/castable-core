@@ -270,6 +270,22 @@ the `gen` of the view it was made on (views carry `gen`), and a stale one is dro
 
 These last three were found by the end-to-end model (§11).
 
+### Continuing an unfinished video
+
+The screen keeps stopping points on the device; the session decides what they mean (`resume.rs`).
+
+- **What to keep:** a loaded view carries `stoppingPoint`: `unfinished` from 30 s in, `finished`
+  within the last 30 s or twentieth of the video, absent before that and while stopped. The screen
+  stores it as told.
+- **Recognising the video:** the screen hands the points back (`set_resume_points`; empty while it
+  keeps no history). A cast matches on its address, or failing that the title its sender
+  gave (never a file name), since addresses expire; the lengths must agree within 2 s.
+- **Continuing:** once its length is known, a matching cast seeks to its point and the view carries
+  `resumedFromSecs`, so the screen can offer to start over. The length usually comes with loading; one
+  that comes later still counts in the first 30 s of playback. A sender's seek or start position, a
+  player reopened after it loaded, and unseekable media are left alone; the next seek, Stop, the
+  video's end, or finding the media unseekable clears the offer.
+
 ## 4. One cast, end to end
 
 ```mermaid
