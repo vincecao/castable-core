@@ -10,13 +10,14 @@
 //!    time, no shell);
 //! 2. select a format by player capability, never by site (H.264+AAC first,
 //!    HEVC/AV1 only where the player says it decodes them);
-//! 3. fetch the stream head, parse its `sidx` index (ME-201) and emit a
-//!    complete byte-range HLS playlist;
-//! 4. hand the actor that generated playlist; only the still-current actor
-//!    registers it with the loopback stream proxy (ME-202) and loads its URL.
+//! 3. pick the best playable shape: an indexed file becomes a generated
+//!    byte-range HLS playlist (`sidx`, ME-201); an HLS manifest or a file
+//!    without an index passes through the proxy like a direct cast;
+//! 4. hand the actor that answer; only the still-current actor registers it
+//!    with the loopback stream proxy (ME-202) and loads its URL.
 //!
 //! Any failure — no extractor, a timeout, unparsable output, no supported
-//! format, an unindexed stream or a rejected registration — makes the actor
+//! format or a rejected registration — makes the actor
 //! play the sender's original load untouched. Nothing here
 //! knows a site's name, API, signing or cookies; cookies reach the extractor
 //! only as user-supplied arguments, which this module passes through.
@@ -212,8 +213,8 @@ impl ExtractedFormat {
 
     /// Whether this URL passes the same http(s) host rule a cast URL passes.
     /// Indexed shapes need the stream bytes themselves; an HLS manifest is
-    /// still a direct URL, just not a file.
-    fn is_direct(&self) -> bool {
+    /// still a web URL, just not a file.
+    fn is_web_url(&self) -> bool {
         castable_core::web_url(&self.url).is_some()
     }
 
@@ -285,13 +286,15 @@ pub fn select(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Opt
     // Indexed shapes only consider direct files: a playlist URL is not stream
     // bytes, and `is_mp4` describes the file container.
     let eligible =
-        |format: &ExtractedFormat| format.delivery == StreamDelivery::File && format.is_direct() && format.is_mp4();
-    let video_eligible = |format: &ExtractedFormat| {
-        eligible(format)
-            && format.has_video()
+        |format: &ExtractedFormat| format.delivery == StreamDelivery::File && format.is_web_url() && format.is_mp4();
+    // The codec and height limits every video candidate shares, file or
+    // manifest, so the two selection paths cannot drift apart.
+    let video_capable = |format: &ExtractedFormat| {
+        format.has_video()
             && format.height.map_or(capabilities.max_height == u32::MAX, |height| height <= capabilities.max_height)
             && capabilities.supports(format.video_family())
     };
+    let video_eligible = |format: &ExtractedFormat| eligible(format) && video_capable(format);
     let combined = extraction
         .formats
         .iter()
@@ -321,15 +324,7 @@ pub fn select(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Opt
         (None, None) => extraction
             .formats
             .iter()
-            .filter(|format| {
-                format.delivery == StreamDelivery::Hls
-                    && format.is_direct()
-                    && format.has_video()
-                    && format
-                        .height
-                        .map_or(capabilities.max_height == u32::MAX, |height| height <= capabilities.max_height)
-                    && capabilities.supports(format.video_family())
-            })
+            .filter(|format| format.delivery == StreamDelivery::Hls && format.is_web_url() && video_capable(format))
             .max_by(|a, b| video_order(a, b))
             .map(|format| Selection::Hls(format.clone())),
     }
