@@ -117,7 +117,7 @@ mod imp {
     use hyper::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN, VARY};
     use hyper::{Method, Request, Response, StatusCode};
     use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::fmt;
     use std::io;
     use std::net::{IpAddr, SocketAddr};
@@ -212,6 +212,32 @@ mod imp {
         filtered_headers(headers)
     }
 
+    /// The default header set an upstream fetch carries: the allowlisted
+    /// `extra` headers — extractor-reported for an enhancement, empty for a
+    /// sender cast — with the descriptor's Referer/User-Agent filling any
+    /// name `extra` did not report. Enhancement head checks send the same
+    /// set, so a probe never verifies headers playback would not send.
+    pub(crate) fn session_headers(
+        extra: &[(String, String)],
+        descriptor: &BTreeMap<String, String>,
+    ) -> Vec<(String, String)> {
+        let mut headers = filtered_headers(extra);
+        for name in ["referer", "user-agent"] {
+            if headers.iter().any(|(seen, _)| seen == name) {
+                continue;
+            }
+            let value = descriptor
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+                .filter(|value| !value.trim().is_empty());
+            if let Some(value) = value {
+                headers.push((name.to_owned(), value.clone()));
+            }
+        }
+        headers
+    }
+
     fn filtered_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         for (name, value) in headers {
@@ -264,21 +290,7 @@ mod imp {
             main_url: reqwest::Url,
             extra: &[(String, String)],
         ) -> Self {
-            let mut headers = filtered_headers(extra);
-            for name in ["referer", "user-agent"] {
-                if headers.iter().any(|(seen, _)| seen == name) {
-                    continue;
-                }
-                let value = media
-                    .headers
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .map(|(_, value)| value)
-                    .filter(|value| !value.trim().is_empty());
-                if let Some(value) = value {
-                    headers.push((name.to_owned(), value.clone()));
-                }
-            }
+            let headers = session_headers(extra, &media.headers);
             Self::with_headers(
                 token,
                 gen,
@@ -2348,12 +2360,33 @@ mod imp {
                 ]
             );
         }
+
+        #[test]
+        fn session_headers_merge_extras_with_descriptor_referer_and_user_agent() {
+            let headers = session_headers(
+                &[("Referer".into(), "https://cdn.example.com/".into()), ("Cookie".into(), "x=1".into())],
+                &BTreeMap::from([
+                    ("referer".to_owned(), "https://media.example.com/".to_owned()),
+                    ("User-Agent".to_owned(), "Agent/1.0".to_owned()),
+                ]),
+            );
+            // The extractor's referer wins; the descriptor fills only the gap.
+            assert_eq!(
+                headers,
+                vec![
+                    ("referer".to_owned(), "https://cdn.example.com/".to_owned()),
+                    ("user-agent".to_owned(), "Agent/1.0".to_owned()),
+                ]
+            );
+        }
     }
 }
 
 pub(crate) use imp::Proxy;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(crate) use imp::{injection_headers, redirect_location, serve_listener, RedirectLocation, MAX_REDIRECTS};
+pub(crate) use imp::{
+    injection_headers, redirect_location, serve_listener, session_headers, RedirectLocation, MAX_REDIRECTS,
+};
 
 /// Mobile stub: the proxy is a desktop/WebView facility (ME-117) and
 /// mobile hosts never enable it, so loads pass through untouched and no

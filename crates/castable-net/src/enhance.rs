@@ -26,6 +26,7 @@
 //! `ExtractorUnavailable` there.
 
 use castable_core::MediaDescriptor;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -35,6 +36,10 @@ use std::time::Duration;
 /// a phone-supplied bundle's indexing gets when the host configured nothing.
 /// The process runner uses the same default so the two do not drift apart.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The MIME every playlist-shaped enhancement answer plays under: generated
+/// byte-range documents and an upstream HLS manifest are both HLS to the player.
+pub(crate) const PLAYLIST_MIME: &str = "application/vnd.apple.mpegurl";
 
 /// A future returned by [`Extractor::extract`]; boxed so the seam stays
 /// dyn-safe for hosts that inject their own implementation.
@@ -170,7 +175,7 @@ pub struct ExtractedFormat {
     /// The container extension (`mp4`, `m4v`, `webm`, ...), when known.
     pub extension: Option<String>,
     /// How the URL delivers the stream: a direct file or an HLS manifest.
-    pub delivery: Delivery,
+    pub delivery: StreamDelivery,
     /// The multivariant playlist a variant format belongs to, when the
     /// extractor names one; preferred over the variant's own URL.
     pub manifest_url: Option<String>,
@@ -179,7 +184,7 @@ pub struct ExtractedFormat {
 /// How an extracted stream URL delivers bytes. DASH manifests are dropped at
 /// parse time: the proxy rewrites HLS playlists but has no DASH player path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Delivery {
+pub enum StreamDelivery {
     /// Stream bytes at the URL itself.
     File,
     /// An HLS playlist the proxy serves like a directly-cast `.m3u8`.
@@ -280,7 +285,7 @@ pub fn select(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Opt
     // Indexed shapes only consider direct files: a playlist URL is not stream
     // bytes, and `is_mp4` describes the file container.
     let eligible =
-        |format: &ExtractedFormat| format.delivery == Delivery::File && format.is_direct() && format.is_mp4();
+        |format: &ExtractedFormat| format.delivery == StreamDelivery::File && format.is_direct() && format.is_mp4();
     let video_eligible = |format: &ExtractedFormat| {
         eligible(format)
             && format.has_video()
@@ -317,9 +322,8 @@ pub fn select(extraction: &Extraction, capabilities: &PlayerCapabilities) -> Opt
             .formats
             .iter()
             .filter(|format| {
-                format.delivery == Delivery::Hls
+                format.delivery == StreamDelivery::Hls
                     && format.is_direct()
-                    && format.manifest_url.as_deref().is_none_or(|url| castable_core::web_url(url).is_some())
                     && format.has_video()
                     && format
                         .height
@@ -429,11 +433,16 @@ fn format_from(value: &serde_json::Value) -> Option<ExtractedFormat> {
         return None;
     }
     let protocol = object.get("protocol").and_then(serde_json::Value::as_str).unwrap_or("").to_ascii_lowercase();
-    let hls_url = protocol.contains("m3u8") || url_path_ends(&url, "m3u8");
-    if !hls_url && !protocol.is_empty() && !matches!(protocol.as_str(), "http" | "https") {
+    // An m3u8 protocol names a playlist outright; for http(s) (or no
+    // protocol) the canonical extension rule also catches a manifest named
+    // at the query's end. Any other protocol is dropped, playlist suffix or
+    // not — there is no delivery path for it.
+    let http = protocol.is_empty() || matches!(protocol.as_str(), "http" | "https");
+    let hls = protocol.contains("m3u8") || (http && castable_core::extension(&url) == "m3u8");
+    if !hls && !http {
         return None;
     }
-    let delivery = if hls_url { Delivery::Hls } else { Delivery::File };
+    let delivery = if hls { StreamDelivery::Hls } else { StreamDelivery::File };
     let text = |key: &str| {
         object
             .get(key)
@@ -461,15 +470,10 @@ fn format_from(value: &serde_json::Value) -> Option<ExtractedFormat> {
         bandwidth: object.get("tbr").and_then(serde_json::Value::as_f64).map(|tbr| (tbr * 1000.0) as u64),
         extension: text("ext"),
         delivery,
-        manifest_url: text("manifest_url"),
+        // A manifest URL that fails the cast host rule is dropped here so
+        // selection and `prepare` fall back to the variant's own URL.
+        manifest_url: text("manifest_url").filter(|url| castable_core::web_url(url).is_some()),
     })
-}
-
-/// Whether the URL's path ends in `.{suffix}` (query and fragment ignored).
-fn url_path_ends(url: &str, suffix: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url).as_bytes();
-    let needle = format!(".{suffix}").into_bytes();
-    path.len() > needle.len() && path[path.len() - needle.len()..].eq_ignore_ascii_case(&needle)
 }
 
 /// Where one enhancement's extraction comes from. A discriminated union: a
@@ -492,6 +496,7 @@ pub(crate) async fn run(
     _timeout: Duration,
     _proxy: &crate::proxy::Proxy,
     _page_url: &str,
+    _descriptor_headers: &BTreeMap<String, String>,
 ) -> Result<Enhanced, EnhanceError> {
     Err(EnhanceError::ExtractorUnavailable)
 }
@@ -606,6 +611,7 @@ mod imp {
         timeout: Duration,
         proxy: &Proxy,
         page_url: &str,
+        descriptor_headers: &BTreeMap<String, String>,
     ) -> Result<Enhanced, EnhanceError> {
         let work = async {
             let extraction = match input {
@@ -613,14 +619,11 @@ mod imp {
                 ExtractionInput::Extract(extractor) => extractor.extract(page_url).await?,
             };
             let selection = select(&extraction, &capabilities).ok_or(EnhanceError::NoFormat)?;
-            let prepared = prepare(proxy.client(), &selection).await?;
-            let title = extraction.title;
-            Ok(match prepared {
-                Prepared::Generated { playlist, playlists, sources } => {
-                    Enhanced::Generated { title, playlist, playlists, sources }
-                }
-                Prepared::Passthrough { url, mime, headers } => Enhanced::Passthrough { title, url, mime, headers },
-            })
+            // Head checks send the same header set the committed session
+            // will — extractor headers plus the descriptor's Referer/
+            // User-Agent gap-fill — so a probe never verifies headers
+            // playback would not send.
+            prepare(proxy.client(), &selection, extraction.title, descriptor_headers).await
         };
         // The host's budget covers indexing too: an extractor that answers but
         // points at a stalls-forever CDN must still return the original load.
@@ -629,27 +632,27 @@ mod imp {
         tokio::time::timeout(timeout, work).await.unwrap_or(Err(EnhanceError::Timeout))
     }
 
-    #[derive(Debug)]
-    enum Prepared {
-        Generated { playlist: String, playlists: Vec<GeneratedPlaylist>, sources: Vec<GeneratedSource> },
-        Passthrough { url: String, mime: String, headers: Vec<(String, String)> },
-    }
-
-    async fn prepare(client: &reqwest::Client, selection: &Selection) -> Result<Prepared, EnhanceError> {
+    async fn prepare(
+        client: &reqwest::Client,
+        selection: &Selection,
+        title: Option<String>,
+        descriptor_headers: &BTreeMap<String, String>,
+    ) -> Result<Enhanced, EnhanceError> {
         match selection {
             Selection::Combined(format) => {
                 let format = with_canonical_url(format)?;
-                match fetch_index(client, &format).await {
-                    Ok(index) => Ok(Prepared::Generated {
+                match fetch_index(client, &format, descriptor_headers).await {
+                    Ok(index) => Ok(Enhanced::Generated {
+                        title,
                         playlist: byterange::media_playlist(&index, &format.url),
                         playlists: Vec::new(),
-                        sources: vec![source(&format)],
+                        sources: vec![source(&format, descriptor_headers)],
                     }),
                     // A file without an `sidx` index still plays: the proxy
                     // passes it through with its headers instead of generating
                     // fragment playlists. Only "not indexed" degrades — a
                     // stream that cannot be fetched at all still falls back.
-                    Err(EnhanceError::NotIndexed) => Ok(passthrough(&format, "video/mp4")),
+                    Err(EnhanceError::NotIndexed) => Ok(passthrough(&format, title)),
                     Err(error) => Err(error),
                 }
             }
@@ -658,10 +661,11 @@ mod imp {
                 // choice; a lone variant URL is the fallback.
                 let url = format.manifest_url.as_deref().unwrap_or(&format.url);
                 let url = canonical_url(url)?;
-                fetch_playlist_head(client, &url, &format.headers).await?;
-                Ok(Prepared::Passthrough {
+                fetch_playlist_head(client, &url, &format.headers, descriptor_headers).await?;
+                Ok(Enhanced::Passthrough {
+                    title,
                     url,
-                    mime: "application/vnd.apple.mpegurl".to_owned(),
+                    mime: PLAYLIST_MIME.to_owned(),
                     headers: format.headers.clone(),
                 })
             }
@@ -678,8 +682,10 @@ mod imp {
                 }
                 // Both halves must index: half a playlist is not playable, and
                 // the original link still is.
-                let (video_index, audio_index) =
-                    tokio::try_join!(fetch_index(client, &video), fetch_index(client, &audio))?;
+                let (video_index, audio_index) = tokio::try_join!(
+                    fetch_index(client, &video, descriptor_headers),
+                    fetch_index(client, &audio, descriptor_headers)
+                )?;
                 let codecs = codecs(&video, &audio);
                 let playlist = byterange::multivariant_playlist(
                     &byterange::VideoVariant {
@@ -690,7 +696,8 @@ mod imp {
                     },
                     &byterange::AudioRendition { uri: AUDIO_PLAYLIST_URL, name: "Audio" },
                 );
-                Ok(Prepared::Generated {
+                Ok(Enhanced::Generated {
+                    title,
                     playlist,
                     playlists: vec![
                         GeneratedPlaylist {
@@ -702,7 +709,7 @@ mod imp {
                             text: byterange::media_playlist(&audio_index, &audio.url),
                         },
                     ],
-                    sources: vec![source(&video), source(&audio)],
+                    sources: vec![source(&video, descriptor_headers), source(&audio, descriptor_headers)],
                 })
             }
         }
@@ -710,8 +717,24 @@ mod imp {
 
     /// The passthrough shape for a direct file: canonical URL, container MIME
     /// and the extractor's headers, exactly what a plain proxy session needs.
-    fn passthrough(format: &ExtractedFormat, mime: &str) -> Prepared {
-        Prepared::Passthrough { url: format.url.clone(), mime: mime.to_owned(), headers: format.headers.clone() }
+    fn passthrough(format: &ExtractedFormat, title: Option<String>) -> Enhanced {
+        Enhanced::Passthrough {
+            title,
+            url: format.url.clone(),
+            mime: file_mime(format).to_owned(),
+            headers: format.headers.clone(),
+        }
+    }
+
+    /// The container MIME a passthrough file claims, from the extractor's
+    /// extension; `video/mp4` is the fMP4-family default `is_mp4` implies.
+    fn file_mime(format: &ExtractedFormat) -> &'static str {
+        match format.extension.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("m4a") => "audio/mp4",
+            Some("mov") => "video/quicktime",
+            Some("m4v") => "video/x-m4v",
+            _ => "video/mp4",
+        }
     }
 
     /// The spelling the URL parser canonically fetches and the proxy registry
@@ -729,8 +752,14 @@ mod imp {
         Ok(reqwest::Url::parse(url).map_err(|_| EnhanceError::NoFormat)?.into())
     }
 
-    fn source(format: &ExtractedFormat) -> GeneratedSource {
-        GeneratedSource { url: format.url.clone(), headers: format.headers.clone() }
+    /// A generated byte source carries the same merged header set an upstream
+    /// session sends, so generated playback never fetches with fewer headers
+    /// than the head check that admitted it.
+    fn source(format: &ExtractedFormat, descriptor_headers: &BTreeMap<String, String>) -> GeneratedSource {
+        GeneratedSource {
+            url: format.url.clone(),
+            headers: crate::proxy::session_headers(&format.headers, descriptor_headers),
+        }
     }
 
     fn bandwidth(video: &ExtractedFormat, audio: &ExtractedFormat) -> u32 {
@@ -762,10 +791,14 @@ mod imp {
     /// Fetches the head prefix until it holds the complete `sidx` box. Only a
     /// partial-content answer can back the generated fragment offsets: a server
     /// ignoring `Range` would return the whole file for every nonzero fragment.
-    async fn fetch_index(client: &reqwest::Client, format: &ExtractedFormat) -> Result<StreamIndex, EnhanceError> {
+    async fn fetch_index(
+        client: &reqwest::Client,
+        format: &ExtractedFormat,
+        descriptor_headers: &BTreeMap<String, String>,
+    ) -> Result<StreamIndex, EnhanceError> {
         let mut len = HEAD_START;
         loop {
-            let head = fetch_head(client, format, len).await?;
+            let head = fetch_head(client, format, len, descriptor_headers).await?;
             match byterange::parse_stream_index(&head) {
                 Ok(index) => return Ok(index),
                 // Only a full prefix can justify asking for more: a short
@@ -778,8 +811,16 @@ mod imp {
         }
     }
 
-    async fn fetch_head(client: &reqwest::Client, format: &ExtractedFormat, len: u64) -> Result<Vec<u8>, EnhanceError> {
-        let mut url = reqwest::Url::parse(&format.url).map_err(|_| EnhanceError::NoFormat)?;
+    /// The GET every head fetch shares: identity encoding, the merged
+    /// upstream headers, and manual redirects so each hop passes the cast
+    /// host rule. `range` asks for a byte prefix; `None` fetches a document.
+    async fn fetch_response(
+        client: &reqwest::Client,
+        url: &str,
+        headers: &[(String, String)],
+        range: Option<u64>,
+    ) -> Result<reqwest::Response, EnhanceError> {
+        let mut url = reqwest::Url::parse(url).map_err(|_| EnhanceError::NoFormat)?;
         // Redirects are followed by hand here for the same reason the proxy's
         // client disables automatic redirects: every hop gets the host rule a
         // cast URL gets, validated against the originally extracted URL.
@@ -788,14 +829,14 @@ mod imp {
         loop {
             // Byte offsets are positions in the encoded representation. Asking
             // for gzip would let transparent decompression shift every indexed byte.
-            let mut request = client
-                .get(url.clone())
-                .header(reqwest::header::RANGE, format!("bytes=0-{}", len.saturating_sub(1)))
-                .header(reqwest::header::ACCEPT_ENCODING, "identity");
-            for (name, value) in crate::proxy::injection_headers(&format.headers) {
+            let mut request = client.get(url.clone()).header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if let Some(len) = range {
+                request = request.header(reqwest::header::RANGE, format!("bytes=0-{}", len.saturating_sub(1)));
+            }
+            for (name, value) in crate::proxy::injection_headers(headers) {
                 request = request.header(name, value);
             }
-            let mut response = tokio::time::timeout(HEAD_TIMEOUT, request.send())
+            let response = tokio::time::timeout(HEAD_TIMEOUT, request.send())
                 .await
                 .map_err(|_| EnhanceError::Fetch)?
                 .map_err(|_| EnhanceError::Fetch)?;
@@ -811,24 +852,41 @@ mod imp {
                 }
                 crate::proxy::RedirectLocation::Invalid => return Err(EnhanceError::Fetch),
             }
-            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(EnhanceError::Fetch);
-            }
-            let mut out = Vec::with_capacity(len as usize);
-            while (out.len() as u64) < len {
-                let chunk = tokio::time::timeout(BODY_IDLE, response.chunk())
-                    .await
-                    .map_err(|_| EnhanceError::Fetch)?
-                    .map_err(|_| EnhanceError::Fetch)?;
-                let Some(chunk) = chunk else { break };
-                let room = (len - out.len() as u64) as usize;
-                out.extend_from_slice(&chunk[..chunk.len().min(room)]);
-            }
-            if out.is_empty() {
-                return Err(EnhanceError::Fetch);
-            }
-            return Ok(out);
+            return Ok(response);
         }
+    }
+
+    /// Reads at most `cap` bytes of a response body; each chunk is bounded by
+    /// `BODY_IDLE` so a stalled upstream cannot hang the pipeline.
+    async fn read_prefix(mut response: reqwest::Response, cap: u64) -> Result<Vec<u8>, EnhanceError> {
+        let mut out = Vec::with_capacity(cap as usize);
+        while (out.len() as u64) < cap {
+            let chunk = tokio::time::timeout(BODY_IDLE, response.chunk())
+                .await
+                .map_err(|_| EnhanceError::Fetch)?
+                .map_err(|_| EnhanceError::Fetch)?;
+            let Some(chunk) = chunk else { break };
+            let room = (cap - out.len() as u64) as usize;
+            out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        if out.is_empty() {
+            return Err(EnhanceError::Fetch);
+        }
+        Ok(out)
+    }
+
+    async fn fetch_head(
+        client: &reqwest::Client,
+        format: &ExtractedFormat,
+        len: u64,
+        descriptor_headers: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>, EnhanceError> {
+        let headers = crate::proxy::session_headers(&format.headers, descriptor_headers);
+        let response = fetch_response(client, &format.url, &headers, Some(len)).await?;
+        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(EnhanceError::Fetch);
+        }
+        read_prefix(response, len).await
     }
 
     /// Confirms an HLS candidate really serves a playlist before the actor
@@ -839,48 +897,19 @@ mod imp {
         client: &reqwest::Client,
         url: &str,
         headers: &[(String, String)],
+        descriptor_headers: &BTreeMap<String, String>,
     ) -> Result<(), EnhanceError> {
-        let mut url = reqwest::Url::parse(url).map_err(|_| EnhanceError::NoFormat)?;
-        let anchor = url.clone();
-        let mut redirects = 0;
-        loop {
-            let mut request = client.get(url.clone()).header(reqwest::header::ACCEPT_ENCODING, "identity");
-            for (name, value) in crate::proxy::injection_headers(headers) {
-                request = request.header(name, value);
-            }
-            let mut response = tokio::time::timeout(HEAD_TIMEOUT, request.send())
-                .await
-                .map_err(|_| EnhanceError::Fetch)?
-                .map_err(|_| EnhanceError::Fetch)?;
-            match crate::proxy::redirect_location(&response, &url, &anchor) {
-                crate::proxy::RedirectLocation::NotRedirect => {}
-                crate::proxy::RedirectLocation::Target(next) => {
-                    if redirects == crate::proxy::MAX_REDIRECTS {
-                        return Err(EnhanceError::Fetch);
-                    }
-                    redirects += 1;
-                    url = next;
-                    continue;
-                }
-                crate::proxy::RedirectLocation::Invalid => return Err(EnhanceError::Fetch),
-            }
-            if !response.status().is_success() {
-                return Err(EnhanceError::Fetch);
-            }
-            let mut head = Vec::with_capacity(PLAYLIST_HEAD);
-            while head.len() < PLAYLIST_HEAD {
-                let chunk = tokio::time::timeout(BODY_IDLE, response.chunk())
-                    .await
-                    .map_err(|_| EnhanceError::Fetch)?
-                    .map_err(|_| EnhanceError::Fetch)?;
-                let Some(chunk) = chunk else { break };
-                head.extend_from_slice(&chunk[..chunk.len().min(PLAYLIST_HEAD - head.len())]);
-            }
-            if String::from_utf8_lossy(&head).trim_start().starts_with("#EXTM3U") {
-                return Ok(());
-            }
-            return Err(EnhanceError::NoFormat);
+        let headers = crate::proxy::session_headers(headers, descriptor_headers);
+        let response = fetch_response(client, url, &headers, None).await?;
+        if !response.status().is_success() {
+            return Err(EnhanceError::Fetch);
         }
+        let head = read_prefix(response, PLAYLIST_HEAD as u64).await?;
+        let text = String::from_utf8_lossy(&head);
+        if text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+            return Ok(());
+        }
+        Err(EnhanceError::NoFormat)
     }
 
     #[cfg(test)]
@@ -965,6 +994,36 @@ mod imp {
             format!("http://{addr}/stream.mp4")
         }
 
+        /// Answers the first request with a redirect to `/final.m3u8`, then
+        /// serves `body` there: the head fetch must follow it by hand.
+        fn serve_redirect(body: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let mut redirected = false;
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    if !redirected {
+                        redirected = true;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 302 Found\r\nLocation: /final.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        continue;
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                }
+            });
+            format!("http://{addr}/start.m3u8")
+        }
+
         fn format(url: &str) -> ExtractedFormat {
             ExtractedFormat {
                 url: url.into(),
@@ -975,7 +1034,7 @@ mod imp {
                 height: Some(1080),
                 bandwidth: Some(2_000_000),
                 extension: Some("mp4".into()),
-                delivery: Delivery::File,
+                delivery: StreamDelivery::File,
                 manifest_url: None,
             }
         }
@@ -983,8 +1042,10 @@ mod imp {
         #[tokio::test]
         async fn fetches_the_head_and_generates_a_byte_range_playlist() {
             let url = serve(head());
-            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url))).await.unwrap();
-            let Prepared::Generated { playlist, playlists, sources } = prepared else {
+            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new())
+                .await
+                .unwrap();
+            let Enhanced::Generated { playlist, playlists, sources, .. } = prepared else {
                 panic!("an indexed stream must generate playlists");
             };
             assert!(playlist.contains("#EXT-X-BYTERANGE:1000@"));
@@ -1002,8 +1063,8 @@ mod imp {
             audio.video_codec = Some("none".into());
             audio.audio_codec = Some("mp4a.40.2".into());
             let selection = Selection::Split { video: format(&video_url), audio };
-            let prepared = prepare(&reqwest::Client::new(), &selection).await.unwrap();
-            let Prepared::Generated { playlist, playlists, sources } = prepared else {
+            let prepared = prepare(&reqwest::Client::new(), &selection, None, &BTreeMap::new()).await.unwrap();
+            let Enhanced::Generated { playlist, playlists, sources, .. } = prepared else {
                 panic!("indexed split streams must generate playlists");
             };
             assert!(playlist.contains("#EXT-X-STREAM-INF:"));
@@ -1017,8 +1078,10 @@ mod imp {
         #[tokio::test]
         async fn a_stream_without_an_index_plays_as_a_plain_file() {
             let url = serve(b"not an mp4".to_vec());
-            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url))).await.unwrap();
-            let Prepared::Passthrough { url: played, mime, headers } = prepared else {
+            let prepared = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new())
+                .await
+                .unwrap();
+            let Enhanced::Passthrough { url: played, mime, headers, .. } = prepared else {
                 panic!("an unindexed stream must pass through, not generate playlists");
             };
             assert_eq!(played, url);
@@ -1030,10 +1093,11 @@ mod imp {
         async fn an_hls_manifest_passes_through_once_it_answers_a_playlist() {
             let url = serve_unranged(b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-ENDLIST\n".to_vec());
             let mut format = format(&url);
-            format.delivery = Delivery::Hls;
+            format.delivery = StreamDelivery::Hls;
             format.extension = Some("m3u8".into());
-            let prepared = prepare(&reqwest::Client::new(), &Selection::Hls(format)).await.unwrap();
-            let Prepared::Passthrough { url: played, mime, .. } = prepared else {
+            let prepared =
+                prepare(&reqwest::Client::new(), &Selection::Hls(format), None, &BTreeMap::new()).await.unwrap();
+            let Enhanced::Passthrough { url: played, mime, .. } = prepared else {
                 panic!("an HLS selection must pass through");
             };
             assert_eq!(played, url);
@@ -1044,8 +1108,8 @@ mod imp {
         async fn an_hls_candidate_that_is_not_a_playlist_falls_back() {
             let url = serve_unranged(b"not a playlist".to_vec());
             let mut format = format(&url);
-            format.delivery = Delivery::Hls;
-            let result = prepare(&reqwest::Client::new(), &Selection::Hls(format)).await;
+            format.delivery = StreamDelivery::Hls;
+            let result = prepare(&reqwest::Client::new(), &Selection::Hls(format), None, &BTreeMap::new()).await;
             assert_eq!(result.unwrap_err(), EnhanceError::NoFormat);
         }
 
@@ -1054,19 +1118,57 @@ mod imp {
             let manifest = serve_unranged(b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec());
             let variant = serve_unranged(b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec());
             let mut format = format(&variant);
-            format.delivery = Delivery::Hls;
+            format.delivery = StreamDelivery::Hls;
             format.manifest_url = Some(manifest.clone());
-            let prepared = prepare(&reqwest::Client::new(), &Selection::Hls(format)).await.unwrap();
-            let Prepared::Passthrough { url: played, .. } = prepared else {
+            let prepared =
+                prepare(&reqwest::Client::new(), &Selection::Hls(format), None, &BTreeMap::new()).await.unwrap();
+            let Enhanced::Passthrough { url: played, .. } = prepared else {
                 panic!("an HLS selection must pass through");
             };
             assert_eq!(played, manifest, "the multivariant playlist wins over the variant URL");
         }
 
         #[tokio::test]
+        async fn an_hls_playlist_with_a_byte_order_mark_still_verifies() {
+            let url = serve_unranged("\u{feff}#EXTM3U\n#EXT-X-ENDLIST\n".as_bytes().to_vec());
+            let mut format = format(&url);
+            format.delivery = StreamDelivery::Hls;
+            let prepared =
+                prepare(&reqwest::Client::new(), &Selection::Hls(format), None, &BTreeMap::new()).await.unwrap();
+            assert!(matches!(prepared, Enhanced::Passthrough { .. }), "a BOM playlist is still a playlist");
+        }
+
+        #[tokio::test]
+        async fn an_hls_manifest_head_follows_redirects() {
+            let url = serve_redirect(b"#EXTM3U\n#EXT-X-ENDLIST\n".to_vec());
+            let mut format = format(&url);
+            format.delivery = StreamDelivery::Hls;
+            let prepared =
+                prepare(&reqwest::Client::new(), &Selection::Hls(format), None, &BTreeMap::new()).await.unwrap();
+            let Enhanced::Passthrough { url: played, .. } = prepared else {
+                panic!("a redirected manifest must still pass through");
+            };
+            assert_eq!(played, url, "the registered URL stays the extracted one; redirects resolve per fetch");
+        }
+
+        #[tokio::test]
+        async fn an_unindexed_mov_passes_through_with_its_own_container_mime() {
+            let url = serve(b"not an mp4".to_vec());
+            let mut format = format(&url);
+            format.extension = Some("mov".into());
+            let prepared =
+                prepare(&reqwest::Client::new(), &Selection::Combined(format), None, &BTreeMap::new()).await.unwrap();
+            let Enhanced::Passthrough { mime, .. } = prepared else {
+                panic!("an unindexed stream must pass through");
+            };
+            assert_eq!(mime, "video/quicktime");
+        }
+
+        #[tokio::test]
         async fn a_head_answered_without_byte_ranges_falls_back() {
             let url = serve_unranged(head());
-            let result = prepare(&reqwest::Client::new(), &Selection::Combined(format(&url))).await;
+            let result =
+                prepare(&reqwest::Client::new(), &Selection::Combined(format(&url)), None, &BTreeMap::new()).await;
             assert_eq!(result.unwrap_err(), EnhanceError::Fetch);
         }
 
@@ -1077,7 +1179,8 @@ mod imp {
             let mut audio = format("https://cdn.example.com/audio.mp4");
             audio.video_codec = None;
             audio.audio_codec = Some("mp4a.40.2".into());
-            let result = prepare(&reqwest::Client::new(), &Selection::Split { video, audio }).await;
+            let result =
+                prepare(&reqwest::Client::new(), &Selection::Split { video, audio }, None, &BTreeMap::new()).await;
             assert_eq!(result.unwrap_err(), EnhanceError::NoFormat);
         }
 
@@ -1088,7 +1191,8 @@ mod imp {
             let mut audio = format("https://cdn.example.com/audio.mp4");
             audio.video_codec = None;
             audio.audio_codec = Some("mp4a.40.2".into());
-            let result = prepare(&reqwest::Client::new(), &Selection::Split { video, audio }).await;
+            let result =
+                prepare(&reqwest::Client::new(), &Selection::Split { video, audio }, None, &BTreeMap::new()).await;
             assert_eq!(result.unwrap_err(), EnhanceError::NoFormat);
         }
 
@@ -1209,13 +1313,62 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.title.as_deref(), Some("Sample Title"));
         assert_eq!(parsed.formats.len(), 2);
-        assert_eq!(parsed.formats[1].delivery, Delivery::Hls);
+        assert_eq!(parsed.formats[1].delivery, StreamDelivery::Hls);
         let format = &parsed.formats[0];
         assert_eq!(format.url, "https://cdn.example.com/a.mp4");
-        assert_eq!(format.delivery, Delivery::File);
+        assert_eq!(format.delivery, StreamDelivery::File);
         assert_eq!(format.height, Some(1080));
         assert_eq!(format.bandwidth, Some(2_500_500));
         assert_eq!(format.headers.len(), 2);
+    }
+
+    #[test]
+    fn an_http_protocol_m3u8_url_is_an_hls_candidate() {
+        // The canonical extension rule also names a manifest at the query's
+        // end, the same rule `MediaDescriptor::format` applies to cast URLs.
+        let parsed = parse(json!({
+            "formats": [{
+                "url": "https://cdn.example.com/get.php?f=stream.m3u8",
+                "protocol": "https",
+                "vcodec": "avc1.640028",
+                "acodec": "mp4a.40.2",
+                "height": 1080
+            }]
+        }))
+        .unwrap();
+        assert_eq!(parsed.formats[0].delivery, StreamDelivery::Hls);
+        assert!(matches!(select(&parsed, &PlayerCapabilities::default()), Some(Selection::Hls(_))));
+    }
+
+    #[test]
+    fn a_non_http_protocol_is_dropped_even_with_a_playlist_suffix() {
+        let parsed = parse(json!({
+            "formats": [{
+                "url": "https://cdn.example.com/adaptive.m3u8",
+                "protocol": "http_dash_segments",
+                "vcodec": "avc1.640028",
+                "height": 1080
+            }]
+        }))
+        .unwrap();
+        assert!(parsed.formats.is_empty());
+    }
+
+    #[test]
+    fn a_manifest_url_that_is_not_a_direct_url_is_dropped() {
+        let parsed = parse(json!({
+            "formats": [{
+                "url": "https://cdn.example.com/v.m3u8",
+                "protocol": "m3u8_native",
+                "manifest_url": "/master.m3u8",
+                "vcodec": "avc1.640028",
+                "height": 1080
+            }]
+        }))
+        .unwrap();
+        assert_eq!(parsed.formats[0].manifest_url, None);
+        // The variant's own URL still plays: a bad manifest_url never sinks it.
+        assert!(matches!(select(&parsed, &PlayerCapabilities::default()), Some(Selection::Hls(_))));
     }
 
     #[test]

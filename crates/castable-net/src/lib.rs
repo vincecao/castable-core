@@ -46,7 +46,7 @@ pub use castable_core::{
     SenderCommand, TrackKind, TransportControl, TransportState, VideoInfo,
 };
 pub use enhance::{
-    Delivery, EnhanceConfig, EnhanceError, ExtractedFormat, Extraction, Extractor, PlayerCapabilities, Selection,
+    EnhanceConfig, EnhanceError, ExtractedFormat, Extraction, Extractor, PlayerCapabilities, Selection, StreamDelivery,
 };
 pub use player::{run, Control, Player};
 pub use proxy::{GeneratedPlaylist, GeneratedRejection, GeneratedSource};

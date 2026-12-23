@@ -542,9 +542,13 @@ phone-supplied extraction bundle — ME-204 below): extractor JSON (`Extraction:
 capability selection (`select`: direct http(s) format URLs passing the cast host rule,
 with an enabled video codec family and height inside `PlayerCapabilities`
 (an unknown height qualifies only when the host sets no limit); highest `(height,
-bandwidth)`, H.264 winning ties. Each format carries a `Delivery`: a direct file, or an
-HLS manifest kept when its protocol says `m3u8` or its URL path ends `.m3u8` — DASH
-manifests are still dropped at parse, there is no player path for them. File candidates
+bandwidth)`, H.264 winning ties. Each format carries a `StreamDelivery`: a direct file, or an
+HLS manifest kept when its protocol says `m3u8` or the canonical extension rule names `.m3u8`
+(path or query end, the same rule `MediaDescriptor::format` applies) — DASH
+manifests are still dropped at parse, there is no player path for them, and a
+non-http(s) protocol is dropped even when its URL ends `.m3u8`. A `manifest_url`
+that fails the cast host rule is discarded at parse so the variant's own URL
+plays instead. File candidates
 must also name an MP4-family container (`mp4`, `m4v`, `mov`, `m4a` — `m4a` is the
 audio-only MP4 extractors report for AAC tracks). Combined audio must be AAC, and a
 video-only candidate may pair with the best AAC-only audio as a split stream; a higher
@@ -553,20 +557,24 @@ Indexed shapes (`Combined`, `Split`) are preferred; only when no file shape play
 selection fall back to the best HLS manifest under the same codec and height limits) →
 canonicalize the selected format URLs with the same `reqwest::Url` spelling the proxy
 registry keys (so generated playlist URIs are encoded and synthetic-document collision
-checks compare the keys registration will really use) → prepare the answer (`prepare`,
-a `Prepared` union): a `Combined` or `Split` file fetches its stream head through the
-proxy's loopback-shielded client with only the
-allowlisted extractor headers and `Range: bytes=0-{len-1}`, asking for identity content
+checks compare the keys registration will really use) → prepare the answer (`prepare`
+builds the `Enhanced` union directly): a `Combined` or `Split` file fetches its stream head
+through the
+proxy's loopback-shielded client with the same merged header set the committed session
+will send — allowlisted extractor headers, then the descriptor's Referer/User-Agent
+filling any gap — and `Range: bytes=0-{len-1}`, asking for identity content
 coding because byte offsets belong to the encoded representation and requiring `206
 Partial Content` because a range-ignoring upstream cannot serve nonzero fragment offsets,
 following at most five redirects by hand with the same per-hop host rule the proxy applies
 (64 KiB doubling to 4 MiB on truncation) → parse the `sidx` index → emit `byterange::media_playlist` (combined) or a
 `byterange::multivariant_playlist` naming two receiver-generated sub-playlists at
 `https://generated.invalid/video.m3u8` / `audio.m3u8`. An `Hls` selection instead fetches
-only the manifest's head — reachable, `#EXTM3U` first — and passes the upstream playlist
-URL through like a directly-cast `.m3u8`. A `Combined` file whose head parses but carries
-no `sidx` degrades the same way: plain proxy playback of the file itself, container MIME
-`video/mp4`, rather than a failure — only "not indexed" degrades; a stream that cannot be
+only the manifest's head — the `manifest_url` an extractor names wins over the variant's
+own URL — reachable, `#EXTM3U` first with a byte-order mark tolerated, and passes the
+upstream playlist URL through like a directly-cast `.m3u8`. A `Combined` file whose head
+parses but carries
+no `sidx` degrades the same way: plain proxy playback of the file itself, with the
+container MIME its extension names, rather than a failure — only "not indexed" degrades; a stream that cannot be
 fetched at all, or a `Split` with either leg unindexed (half a playlist is not playable),
 still fails. The pipeline stops there: it is
 concurrent with the session and must not commit side effects. Only the actor, after
