@@ -61,7 +61,7 @@ async fn next_command(rx: &mut tokio::sync::mpsc::UnboundedReceiver<PlayerComman
 }
 
 fn local_config() -> Config {
-    Config { http: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), ssdp_port: None, ..Config::named("Test receiver") }
+    Config { http: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), ssdp: castable_net::SsdpMode::Disabled, ..Config::named("Test receiver") }
 }
 
 #[tokio::test]
@@ -552,7 +552,7 @@ async fn discovery_recovers_when_the_port_becomes_available() {
     // This socket is exclusive; the receiver cannot bind until it goes away.
     let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = occupied.local_addr().unwrap().port();
-    let mut rx = castable_net::start(Config { ssdp_port: Some(port), ..local_config() }).await.unwrap();
+    let mut rx = castable_net::start(Config { ssdp: castable_net::SsdpMode::Active(port), ..local_config() }).await.unwrap();
     let failed = tokio::time::timeout(
         Duration::from_secs(2),
         rx.discovery.wait_for(|d| d.status == DiscoveryStatus::BindFailed),
@@ -582,7 +582,7 @@ async fn answers_m_search() {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         probe.local_addr().unwrap().port()
     };
-    let rx = castable_net::start(Config { ssdp_port: Some(port), ..local_config() }).await.unwrap();
+    let rx = castable_net::start(Config { ssdp: castable_net::SsdpMode::Active(port), ..local_config() }).await.unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
@@ -604,7 +604,7 @@ async fn restart_keeps_the_http_port_and_rebinds_ssdp_without_replacing_the_rece
     let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let ssdp = probe.local_addr().unwrap().port();
     drop(probe);
-    let mut rx = castable_net::start(Config { ssdp_port: Some(ssdp), ..local_config() }).await.unwrap();
+    let mut rx = castable_net::start(Config { ssdp: castable_net::SsdpMode::Active(ssdp), ..local_config() }).await.unwrap();
     let id = rx.handle.device().udn;
     assert_eq!(http(rx.http_addr, "GET", "/desc.xml", &[], "").await.status, 200);
     let mut existing = TcpStream::connect(rx.http_addr).await.unwrap();
@@ -682,7 +682,7 @@ async fn ipv4_search_can_reach_a_dual_stack_http_listener() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let mut rx =
-        castable_net::start(Config { http: "[::]:0".parse().unwrap(), ssdp_port: Some(port), ..local_config() })
+        castable_net::start(Config { http: "[::]:0".parse().unwrap(), ssdp: castable_net::SsdpMode::Active(port), ..local_config() })
             .await
             .unwrap();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, rx.http_addr.port()));
@@ -756,7 +756,7 @@ async fn a_rename_shows_at_once_and_keeps_the_identity() {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         probe.local_addr().unwrap().port()
     };
-    let rx = castable_net::start(Config { ssdp_port: Some(port), ..local_config() }).await.unwrap();
+    let rx = castable_net::start(Config { ssdp: castable_net::SsdpMode::Active(port), ..local_config() }).await.unwrap();
     let udn = rx.handle.device().udn;
     assert_eq!(rx.handle.rename("  Bedroom \n"), Ok("Bedroom".to_owned()));
     assert_eq!(rx.handle.rename(" "), Err(castable_net::NameError::Empty));
@@ -776,6 +776,68 @@ async fn a_rename_shows_at_once_and_keeps_the_identity() {
         .unwrap();
     assert!(String::from_utf8_lossy(&buf[..n]).contains("CONFIGID.UPNP.ORG: 2\r\n"));
     rx.handle.shutdown().await;
+}
+
+/// Paused SSDP keeps HTTP serving while holding UDP bind and announcements
+/// until `enable_discovery` releases it, folds renames/refreshes made while
+/// paused into the first announcement, survives restarts, and shuts down cleanly.
+#[tokio::test]
+async fn paused_ssdp_waits_for_enable_discovery_before_binding() {
+    let port = {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let mut rx = castable_net::start(Config { ssdp: castable_net::SsdpMode::Paused(port), ..local_config() })
+        .await
+        .unwrap();
+    let desc = http(rx.http_addr, "GET", "/desc.xml", &[], "").await;
+    assert_eq!(desc.status, 200);
+    assert_eq!(rx.discovery.borrow().status, castable_net::DiscoveryStatus::Checking);
+
+    // Renames, refreshes, and network restarts while paused must not release SSDP.
+    assert_eq!(rx.handle.rename("Renamed while paused"), Ok("Renamed while paused".to_owned()));
+    rx.handle.refresh_discovery();
+    let _ = rx.handle.restart_network(None).await.unwrap();
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: upnp:rootdevice\r\n\r\n";
+    client.send_to(search.as_bytes(), ("127.0.0.1", port)).await.unwrap();
+    let mut buf = [0u8; 2048];
+    // Wait past SSDP's 500 ms max M-SEARCH jitter; on Windows, sending to an
+    // unbound loopback UDP port delivers WSAECONNRESET (ConnectionReset).
+    match tokio::time::timeout(Duration::from_millis(600), client.recv_from(&mut buf)).await {
+        Err(_) => {}
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Ok(Ok((n, _))) => panic!("paused SSDP answered before enable_discovery: {}", String::from_utf8_lossy(&buf[..n])),
+        Ok(Err(error)) => panic!("unexpected UDP error while paused: {error}"),
+    }
+
+    rx.handle.enable_discovery();
+    rx.handle.enable_discovery();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        rx.discovery.wait_for(|d| d.status != castable_net::DiscoveryStatus::Checking),
+    )
+    .await
+    .expect("discovery stayed Checking after enable_discovery")
+    .unwrap();
+
+    client.send_to(search.as_bytes(), ("127.0.0.1", port)).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .expect("no SSDP answer after enable_discovery")
+        .unwrap();
+    let reply = String::from_utf8_lossy(&buf[..n]);
+    assert!(reply.contains("upnp:rootdevice"), "{reply}");
+    assert!(reply.contains("CONFIGID.UPNP.ORG: 2\r\n"), "stale pre-rename config id: {reply}");
+    rx.handle.shutdown().await;
+
+    // A receiver whose discovery is never enabled still shuts down cleanly.
+    let never_enabled =
+        castable_net::start(Config { ssdp: castable_net::SsdpMode::Paused(port), ..local_config() }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), never_enabled.handle.shutdown())
+        .await
+        .expect("paused receiver hung on shutdown");
 }
 
 /// A taken port falls back to a free one, so a second receiver still starts.

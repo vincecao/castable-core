@@ -64,7 +64,7 @@ async fn next_command(rx: &mut tokio::sync::mpsc::UnboundedReceiver<PlayerComman
 }
 
 fn local_config() -> Config {
-    Config { http: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), ssdp_port: None, ..Config::named("Test receiver") }
+    Config { http: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), ssdp: castable_net::SsdpMode::Disabled, ..Config::named("Test receiver") }
 }
 
 fn enhanced_config(extractor: Arc<dyn Extractor>, timeout: Duration) -> Config {
