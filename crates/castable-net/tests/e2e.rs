@@ -778,6 +778,47 @@ async fn a_rename_shows_at_once_and_keeps_the_identity() {
     rx.handle.shutdown().await;
 }
 
+/// Paused SSDP keeps HTTP serving while holding UDP bind and announcements
+/// until `enable_discovery` releases it, and shuts down cleanly if never enabled.
+#[tokio::test]
+async fn paused_ssdp_waits_for_enable_discovery_before_binding() {
+    let port = {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let rx = castable_net::start(Config { ssdp_port: Some(port), ssdp_paused: true, ..local_config() }).await.unwrap();
+    let desc = http(rx.http_addr, "GET", "/desc.xml", &[], "").await;
+    assert_eq!(desc.status, 200);
+    assert_eq!(rx.discovery.borrow().status, castable_net::DiscoveryStatus::Checking);
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: upnp:rootdevice\r\n\r\n";
+    client.send_to(search.as_bytes(), ("127.0.0.1", port)).await.unwrap();
+    let mut buf = [0u8; 2048];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), client.recv_from(&mut buf)).await.is_err(),
+        "paused SSDP must not bind or answer before enable_discovery"
+    );
+
+    rx.handle.enable_discovery();
+    rx.handle.enable_discovery();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.send_to(search.as_bytes(), ("127.0.0.1", port)).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .expect("no SSDP answer after enable_discovery")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).contains("upnp:rootdevice"));
+    rx.handle.shutdown().await;
+
+    // A receiver whose discovery is never enabled still shuts down cleanly.
+    let never_enabled =
+        castable_net::start(Config { ssdp_port: Some(port), ssdp_paused: true, ..local_config() }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), never_enabled.handle.shutdown())
+        .await
+        .expect("paused receiver hung on shutdown");
+}
+
 /// A taken port falls back to a free one, so a second receiver still starts.
 #[tokio::test]
 async fn a_taken_port_falls_back_to_a_free_one() {

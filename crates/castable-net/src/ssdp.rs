@@ -226,12 +226,31 @@ pub async fn run(
     port: Option<u16>,
     mut shutdown: watch::Receiver<bool>,
     mut refresh: watch::Receiver<()>,
+    mut enabled: watch::Receiver<bool>,
     discovery: watch::Sender<Discovery>,
 ) {
     let mut rescan = tokio::time::interval(RESCAN_EVERY);
     let http_port = http.port;
     let mut device = devices.borrow_and_update().clone();
     'socket: loop {
+        if port.is_some() && !*enabled.borrow_and_update() {
+            Discovery::update(&discovery, DiscoveryStatus::Checking, Some(http.port), Vec::new());
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => return,
+                    changed = enabled.changed() => match changed {
+                        Ok(()) if *enabled.borrow_and_update() => break,
+                        Ok(()) => {}
+                        Err(_) => return,
+                    },
+                }
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+            rescan.reset_immediately();
+        }
         let (mut socket, port) = loop {
             tokio::select! {
                 _ = shutdown.changed() => return,

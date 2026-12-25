@@ -94,6 +94,11 @@ pub struct Config {
     pub http: SocketAddr,
     /// SSDP port; `None` turns discovery off (tests, or IP-only use).
     pub ssdp_port: Option<u16>,
+    /// Hold SSDP socket binding and multicast announcements until
+    /// [`Handle::enable_discovery`] is called. Hosts that must show an in-app
+    /// local-network permission primer before touching multicast (iOS) set this
+    /// on a fresh install so the OS alert never fires before the primer.
+    pub ssdp_paused: bool,
     /// Which labelled sender loads are rewritten to loopback proxy URLs
     /// instead of the sender URL. Disabled by default: native players fetch
     /// sender URLs directly. This governs sender loads only — on desktop the
@@ -118,6 +123,7 @@ impl Config {
             uuid: None,
             http: SocketAddr::from((Ipv4Addr::UNSPECIFIED, PREFERRED_PORT)),
             ssdp_port: Some(ssdp::PORT),
+            ssdp_paused: false,
             stream_proxy: StreamProxyMode::Disabled,
             enhance: None,
         }
@@ -187,6 +193,7 @@ pub struct Handle {
     shutdown: Arc<watch::Sender<bool>>,
     device: Arc<watch::Sender<DeviceInfo>>,
     refresh: Arc<watch::Sender<()>>,
+    discovery_enabled: Arc<watch::Sender<bool>>,
     restart: mpsc::Sender<network::Restart>,
 }
 
@@ -353,6 +360,18 @@ impl Handle {
         self.refresh.send_replace(());
     }
 
+    /// Release a paused SSDP task (see [`Config::ssdp_paused`]) to bind and announce.
+    /// Idempotent: calling it once discovery is already enabled is a no-op.
+    pub fn enable_discovery(&self) {
+        self.discovery_enabled.send_if_modified(|enabled| {
+            if *enabled {
+                return false;
+            }
+            *enabled = true;
+            true
+        });
+    }
+
     /// Restart the HTTP serving task and SSDP without replacing the playback session or device ID.
     /// `None` retains the HTTP port while the socket is healthy. If the socket was lost,
     /// it tries the previous port first, then a free one if that port is occupied.
@@ -427,12 +446,14 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
     let (discovery_tx, discovery) =
         watch::channel(Discovery { status, revision: 0, http_port: Some(http_addr.port()), addresses: Vec::new() });
     let (refresh, refresh_rx) = watch::channel(());
+    let (discovery_enabled, discovery_enabled_rx) = watch::channel(!config.ssdp_paused);
     let (restart, requests) = mpsc::channel(1);
     let network = network::Network {
         ctx,
         ssdp_port: config.ssdp_port,
         discovery: discovery_tx,
         refresh: refresh_rx,
+        discovery_enabled: discovery_enabled_rx,
         shutdown: shutdown_rx,
         restart: requests,
     };
@@ -447,6 +468,7 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
             shutdown: Arc::new(shutdown_tx),
             device: Arc::new(device_tx),
             refresh: Arc::new(refresh),
+            discovery_enabled: Arc::new(discovery_enabled),
             restart,
         },
         http_addr,

@@ -22,6 +22,7 @@ pub(crate) struct Network {
     pub ssdp_port: Option<u16>,
     pub discovery: watch::Sender<Discovery>,
     pub refresh: watch::Receiver<()>,
+    pub discovery_enabled: watch::Receiver<bool>,
     pub shutdown: watch::Receiver<bool>,
     pub restart: mpsc::Receiver<Restart>,
 }
@@ -133,6 +134,7 @@ impl Network {
             self.ssdp_port,
             stopped,
             self.refresh.clone(),
+            self.discovery_enabled.clone(),
             self.discovery.clone(),
         ));
         Listeners { stop, http, ssdp }
