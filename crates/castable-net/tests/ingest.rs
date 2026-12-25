@@ -71,7 +71,7 @@ async fn next_load(
 }
 
 fn local_config() -> Config {
-    Config { http: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), ssdp_port: None, ..Config::named("Test receiver") }
+    Config { http: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), ssdp: castable_net::SsdpMode::Disabled, ..Config::named("Test receiver") }
 }
 
 /// This host's LAN address: generated sources must pass the cast host rule,

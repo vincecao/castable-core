@@ -325,7 +325,10 @@ listener serves that address. What senders need open: UDP 1900 and the receiver'
 `castable help` lists the firewall and network steps for each OS (`packages/cli/src/help.ts`).
 `Receiver::discovery` separately watches the current LAN addresses and local SSDP health, including
 bind and multicast failures. `Handle::refresh_discovery` rejoins and announces after resume or a
-permission change without restarting HTTP or playback. Listening means the OS accepted an
+permission change without restarting HTTP or playback. Hosts that must show a local-network
+permission primer before touching multicast can start with `Config::ssdp = SsdpMode::Paused(port)`
+(keeping discovery in `Checking` without binding UDP) and call `Handle::enable_discovery` once
+consented. Listening means the OS accepted an
 announcement on a joined interface; it does not prove another device received it or reached HTTP.
 `Handle::restart_network(None)` closes HTTP connections and rebinds SSDP, keeping the device and
 playback session. It restarts HTTP serving on the existing socket so platform TCP cleanup cannot

@@ -126,7 +126,7 @@ can reach the receiver's HTTP port can control playback and choose what the play
 Do not forward either port, use a public network, or disable your firewall to make it work.
 For Rust embedding, `castable_net::start` and its restart API do not modify firewall rules,
 network profiles, or routers. `Config::named` accepts HTTP on all IPv4 interfaces; for local-only
-embedding, bind `Config::http` to `127.0.0.1` and set `Config::ssdp_port` to `None`.
+embedding, bind `Config::http` to `127.0.0.1` and set `Config::ssdp` to `SsdpMode::Disabled`.
 Disabling discovery alone does not restrict HTTP. Media URL checks are not a fetch sandbox.
 
 A phone finds the receiver by asking the network "who's there?" (SSDP, UDP port 1900), then plays

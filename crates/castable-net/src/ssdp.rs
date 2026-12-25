@@ -229,28 +229,26 @@ pub async fn run(
     mut enabled: watch::Receiver<bool>,
     discovery: watch::Sender<Discovery>,
 ) {
-    let mut rescan = tokio::time::interval(RESCAN_EVERY);
     let http_port = http.port;
-    let mut device = devices.borrow_and_update().clone();
-    'socket: loop {
-        if port.is_some() && !*enabled.borrow_and_update() {
-            Discovery::update(&discovery, DiscoveryStatus::Checking, Some(http.port), Vec::new());
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => return,
-                    changed = enabled.changed() => match changed {
-                        Ok(()) if *enabled.borrow_and_update() => break,
-                        Ok(()) => {}
-                        Err(_) => return,
-                    },
-                }
-            }
-            if *shutdown.borrow() {
-                return;
-            }
-            rescan.reset_immediately();
+    // One-way startup gate: hold UDP bind and multicast announcements until
+    // `Handle::enable_discovery` releases them.
+    if port.is_some() && !*enabled.borrow_and_update() {
+        Discovery::update(&discovery, DiscoveryStatus::Checking, Some(http_port), Vec::new());
+        let woke = tokio::select! {
+            biased;
+            _ = shutdown.changed() => false,
+            ready = enabled.wait_for(|&on| on) => ready.is_ok(),
+        };
+        if !woke || *shutdown.borrow() {
+            return;
         }
+    }
+    // Sync watches after the gate so renames and refreshes that occurred while
+    // paused are folded into the first announcement instead of replaying stale state.
+    let mut device = devices.borrow_and_update().clone();
+    refresh.borrow_and_update();
+    let mut rescan = tokio::time::interval(RESCAN_EVERY);
+    'socket: loop {
         let (mut socket, port) = loop {
             tokio::select! {
                 _ = shutdown.changed() => return,

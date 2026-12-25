@@ -12,7 +12,7 @@
 //! connections on all IPv4 interfaces; disabling SSDP does not restrict HTTP.
 //! The optional `fcast` adapter is likewise unauthenticated when a host opts
 //! into it. For local-only embedding, bind `Config::http` to loopback and set
-//! `Config::ssdp_port` to `None`. Start, refresh and restart do not change the
+//! `Config::ssdp` to [`SsdpMode::Disabled`]. Start, refresh and restart do not change the
 //! firewall, network profile or router. Only give the player media sources
 //! from senders you trust: URL admission is not an outbound network sandbox.
 //!
@@ -82,6 +82,43 @@ pub enum StreamProxyMode {
     MpegTsOnly,
 }
 
+/// How SSDP discovery starts on a receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsdpMode {
+    /// Discovery off (tests, IP-only use, or builds without multicast entitlement).
+    Disabled,
+    /// Bind and announce on `port` right away.
+    Active(u16),
+    /// Hold UDP bind and multicast announcements on `port` until
+    /// [`Handle::enable_discovery`] is called, so hosts that show a local-network
+    /// permission primer (iOS) never trigger the OS alert ahead of it.
+    Paused(u16),
+}
+
+impl Default for SsdpMode {
+    fn default() -> Self {
+        Self::Active(ssdp::PORT)
+    }
+}
+
+impl SsdpMode {
+    /// Pause discovery on the standard UPnP SSDP port (1900) until [`Handle::enable_discovery`].
+    pub const fn paused() -> Self {
+        Self::Paused(ssdp::PORT)
+    }
+
+    pub(crate) const fn port(self) -> Option<u16> {
+        match self {
+            Self::Disabled => None,
+            Self::Active(port) | Self::Paused(port) => Some(port),
+        }
+    }
+
+    pub(crate) const fn starts_enabled(self) -> bool {
+        !matches!(self, Self::Paused(_))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub name: String,
@@ -92,13 +129,8 @@ pub struct Config {
     /// Where the HTTP server listens. Port 0 picks a free port; any other port
     /// falls back to a free one when it's taken.
     pub http: SocketAddr,
-    /// SSDP port; `None` turns discovery off (tests, or IP-only use).
-    pub ssdp_port: Option<u16>,
-    /// Hold SSDP socket binding and multicast announcements until
-    /// [`Handle::enable_discovery`] is called. Hosts that must show an in-app
-    /// local-network permission primer before touching multicast (iOS) set this
-    /// on a fresh install so the OS alert never fires before the primer.
-    pub ssdp_paused: bool,
+    /// How SSDP discovery starts (`Active(1900)` by default).
+    pub ssdp: SsdpMode,
     /// Which labelled sender loads are rewritten to loopback proxy URLs
     /// instead of the sender URL. Disabled by default: native players fetch
     /// sender URLs directly. This governs sender loads only — on desktop the
@@ -122,8 +154,7 @@ impl Config {
             name: name.into(),
             uuid: None,
             http: SocketAddr::from((Ipv4Addr::UNSPECIFIED, PREFERRED_PORT)),
-            ssdp_port: Some(ssdp::PORT),
-            ssdp_paused: false,
+            ssdp: SsdpMode::default(),
             stream_proxy: StreamProxyMode::Disabled,
             enhance: None,
         }
@@ -360,7 +391,7 @@ impl Handle {
         self.refresh.send_replace(());
     }
 
-    /// Release a paused SSDP task (see [`Config::ssdp_paused`]) to bind and announce.
+    /// Release a paused SSDP task (see [`SsdpMode::Paused`]) to bind and announce.
     /// Idempotent: calling it once discovery is already enabled is a no-op.
     pub fn enable_discovery(&self) {
         self.discovery_enabled.send_if_modified(|enabled| {
@@ -442,15 +473,16 @@ pub async fn start(config: Config) -> std::io::Result<Receiver> {
 
     let http_addr = bound.addr;
     let ctx = Arc::new(http::Ctx { device: device_rx, actor: actor.clone() });
-    let status = if config.ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };
+    let ssdp_port = config.ssdp.port();
+    let status = if ssdp_port.is_some() { DiscoveryStatus::Checking } else { DiscoveryStatus::Disabled };
     let (discovery_tx, discovery) =
         watch::channel(Discovery { status, revision: 0, http_port: Some(http_addr.port()), addresses: Vec::new() });
     let (refresh, refresh_rx) = watch::channel(());
-    let (discovery_enabled, discovery_enabled_rx) = watch::channel(!config.ssdp_paused);
+    let (discovery_enabled, discovery_enabled_rx) = watch::channel(config.ssdp.starts_enabled());
     let (restart, requests) = mpsc::channel(1);
     let network = network::Network {
         ctx,
-        ssdp_port: config.ssdp_port,
+        ssdp_port,
         discovery: discovery_tx,
         refresh: refresh_rx,
         discovery_enabled: discovery_enabled_rx,
