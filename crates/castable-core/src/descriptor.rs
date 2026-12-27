@@ -54,6 +54,15 @@ pub struct MediaDescriptor {
     /// Artwork supplied by the sender, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork_url: Option<String>,
+    /// A taller poster the sender named, when it has one over the artwork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
+    /// The series or show a sender names for an episode, when the title is the episode's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_title: Option<String>,
+    /// The episode's own number in its series, when the sender says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<u32>,
     /// The source duration declared by the sender, if it knows one. This is
     /// display metadata, not proof that the stream exposes that timeline.
     #[serde(default, rename = "durationSecs", with = "crate::time::opt_secs", skip_serializing_if = "Option::is_none")]
@@ -76,6 +85,9 @@ impl MediaDescriptor {
             mime: None,
             title: None,
             artwork_url: None,
+            poster_url: None,
+            series_title: None,
+            episode_number: None,
             duration: None,
             headers: BTreeMap::new(),
             subtitles: Vec::new(),

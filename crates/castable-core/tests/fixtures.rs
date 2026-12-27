@@ -98,6 +98,9 @@ fn views() -> String {
     // A repeat cast of an unfinished video: it continues, and offers to start over.
     let mut again = MediaDescriptor::video("http://192.0.2.10/film.mp4");
     again.title = Some("Example Film".into());
+    again.poster_url = Some("http://192.0.2.10/film-poster.webp".into());
+    again.series_title = Some("Example Series".into());
+    again.episode_number = Some(2);
     s.set_resume_points(vec![ResumePoint {
         title: "Example Film".into(),
         url: None,

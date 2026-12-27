@@ -19,13 +19,23 @@ pub fn descriptor_from(uri: &str, metadata: Option<&str>) -> MediaDescriptor {
     let text = |name| item.child_text(name).map(str::trim).filter(|text| !text.is_empty());
     let title = text("title");
     let program_title = text("programTitle");
+    let series_title = text("seriesTitle");
     // Some senders put the series name in dc:title and the episode in upnp:programTitle.
-    let title = if title == text("seriesTitle") { program_title.or(title) } else { title.or(program_title) };
+    let title = if title == series_title { program_title.or(title) } else { title.or(program_title) };
     media.title = title.map(str::to_owned);
-    media.artwork_url = text("albumArtURI")
-        .and_then(|art| url::Url::options().base_url(url::Url::parse(uri).ok().as_ref()).parse(art).ok())
-        .filter(|art| art.username().is_empty() && art.password().is_none())
-        .map(Into::into);
+    media.series_title = series_title.filter(|series| Some(*series) != title).map(str::to_owned);
+    media.episode_number = text("episodeNumber").and_then(|n| n.parse().ok());
+    let base = url::Url::parse(uri).ok();
+    let image_url = |tag| {
+        text(tag)
+            .and_then(|value| url::Url::options().base_url(base.as_ref()).parse(value).ok())
+            .filter(|url| url.username().is_empty() && url.password().is_none())
+            .map(String::from)
+    };
+    media.artwork_url = image_url("albumArtURI");
+    media.poster_url = image_url("posterURI")
+        .or_else(|| image_url("poster"))
+        .filter(|poster| Some(poster) != media.artwork_url.as_ref());
     // protocolInfo is "http-get:*:<mime>:<dlna flags>"
     let res = item
         .children
@@ -122,6 +132,22 @@ mod tests {
             );
             let media = descriptor_from("https://media.example.com/e2.mp4", Some(&didl));
             assert_eq!(media.display_title(), expected);
+        }
+    }
+
+    #[test]
+    fn keeps_poster_artwork_and_episode_separate() {
+        let uri = "https://media.example.com/e2.mp4";
+        let metadata = "<item><title>Example Series</title><seriesTitle>Example Series</seriesTitle><programTitle>Episode 2</programTitle><episodeNumber>2</episodeNumber><albumArtURI>/still.webp</albumArtURI><posterURI>/poster.webp</posterURI></item>";
+        let media = descriptor_from(uri, Some(metadata));
+        assert_eq!(media.display_title(), "Episode 2");
+        assert_eq!(media.series_title.as_deref(), Some("Example Series"));
+        assert_eq!(media.episode_number, Some(2));
+        assert_eq!(media.artwork_url.as_deref(), Some("https://media.example.com/still.webp"));
+        assert_eq!(media.poster_url.as_deref(), Some("https://media.example.com/poster.webp"));
+        for poster in ["https://media.example.com/still.webp", "https://user:password@media.example.com/poster.webp"] {
+            let metadata = metadata.replace("/poster.webp", poster);
+            assert_eq!(descriptor_from(uri, Some(&metadata)).poster_url, None);
         }
     }
 

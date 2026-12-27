@@ -619,7 +619,10 @@ export const views = [
       "delivery": {
         "type": "onDemand"
       },
+      "episodeNumber": 2,
       "kind": "video",
+      "posterUrl": "http://192.0.2.10/film-poster.webp",
+      "seriesTitle": "Example Series",
       "title": "Example Film",
       "url": "http://192.0.2.10/film.mp4"
     },
