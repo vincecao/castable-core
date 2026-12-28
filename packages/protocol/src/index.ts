@@ -28,6 +28,12 @@ export interface MediaDescriptor {
   title?: string;
   /** Artwork supplied by the sender, if available. */
   artworkUrl?: string;
+  /** A taller poster the sender named, when it has one over the artwork. */
+  posterUrl?: string;
+  /** The series or show a sender names for an episode, when the title is the episode's own. */
+  seriesTitle?: string;
+  /** The episode's own number in its series, when the sender says it. */
+  episodeNumber?: number;
   /** The source duration declared by the sender; display metadata, not proof of a seekable timeline. */
   durationSecs?: number;
   headers?: Record<string, string>;
