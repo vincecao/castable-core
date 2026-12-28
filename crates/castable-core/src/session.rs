@@ -249,6 +249,7 @@ impl TransportState {
 /// Transport commands from a sender or the receiver’s own screen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
+#[allow(clippy::large_enum_variant)]
 pub enum SenderCommand {
     SetUri(MediaDescriptor),
     Play,
@@ -488,6 +489,7 @@ pub enum Input {
 /// JSON: `{"type":"load","gen":1,"media":{...}}`, `{"type":"seek","toSecs":30}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
+#[allow(clippy::large_enum_variant)]
 pub enum PlayerCommand {
     Load {
         gen: Gen,
