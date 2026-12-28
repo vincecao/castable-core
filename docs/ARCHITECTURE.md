@@ -135,7 +135,7 @@ available transport controls and player failure. The network actor orders these 
 DLNA, player events and local controls. A command reply confirms the actor accepted the command
 and queued its effects. The player reports load completion or failure later. SOAP and DIDL-Lite
 parsing, GENA notifications, SSDP and UPnP faults stay in the DLNA adapter. Both paths admit only
-supported web URLs, discard sender-supplied request headers and drop invalid artwork or subtitle URLs.
+supported web URLs, discard sender-supplied request headers and drop invalid artwork, poster or subtitle URLs.
 Inside the core, sender identity is part of `Input::Sender`, so `Session::handle` enforces the
 same boundary for every reducer input. `Session::sender_command` is the narrow convenience entry
 point sender adapters use for transport commands.
@@ -346,7 +346,7 @@ messages over channels; it applies them in order, so there are no locks and no r
 
 The app can submit a remembered descriptor through `Handle::replay`. The actor applies SetURI
 and Play together, so playback starts once loading completes. Replay follows the web-only URL
-rule, discards invalid artwork and subtitle URLs, and drops request headers and sender DIDL-Lite.
+rule, discards invalid artwork, poster and subtitle URLs, and drops request headers and sender DIDL-Lite.
 
 **What a sender may ask** (anyone on the network can, unauthenticated):
 - `SetAVTransportURI` takes only `http://` and `https://` URLs (any case, trimmed) with a host

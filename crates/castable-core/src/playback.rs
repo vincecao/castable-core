@@ -63,7 +63,7 @@ pub struct PlaybackStatus {
 
 /// Validates media a sender asks to load, in place: the main URL must be a web
 /// URL and is canonicalized to its accepted spelling, sender-supplied headers
-/// are discarded, and nested URLs (subtitles, artwork) are canonicalized the
+/// are discarded, and nested URLs (subtitles, artwork, posters) are canonicalized the
 /// same way or dropped when invalid.
 pub(crate) fn admit_media(media: &mut MediaDescriptor) -> Result<(), PlaybackError> {
     media.url = web_url(&media.url).ok_or(PlaybackError::InvalidArgs)?.to_owned();
@@ -76,6 +76,7 @@ pub(crate) fn admit_media(media: &mut MediaDescriptor) -> Result<(), PlaybackErr
         None => false,
     });
     media.artwork_url = media.artwork_url.take().and_then(|url| web_url(&url).map(str::to_owned));
+    media.poster_url = media.poster_url.take().and_then(|url| web_url(&url).map(str::to_owned));
     Ok(())
 }
 
@@ -160,4 +161,23 @@ fn legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     }
     let addr = head.iter().enumerate().fold(*last, |acc, (i, &p)| acc | (p << (8 * (3 - i))));
     Some(std::net::Ipv4Addr::from(addr as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_validates_and_trims_poster_urls() {
+        let mut media = MediaDescriptor::video("https://media.example.com/video.mp4");
+        for invalid in ["file:///poster.png", "http://127.0.0.1/poster.png", "http://localhost/poster.png"] {
+            media.poster_url = Some(invalid.into());
+            assert_eq!(admit_media(&mut media), Ok(()));
+            assert_eq!(media.poster_url, None, "{invalid}");
+        }
+
+        media.poster_url = Some("  https://cdn.example.com/poster.png  ".into());
+        assert_eq!(admit_media(&mut media), Ok(()));
+        assert_eq!(media.poster_url.as_deref(), Some("https://cdn.example.com/poster.png"));
+    }
 }

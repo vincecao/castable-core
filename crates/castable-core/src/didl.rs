@@ -33,9 +33,8 @@ pub fn descriptor_from(uri: &str, metadata: Option<&str>) -> MediaDescriptor {
             .map(String::from)
     };
     media.artwork_url = image_url("albumArtURI");
-    media.poster_url = image_url("posterURI")
-        .or_else(|| image_url("poster"))
-        .filter(|poster| Some(poster) != media.artwork_url.as_ref());
+    let distinct_poster = |tag| image_url(tag).filter(|poster| Some(poster) != media.artwork_url.as_ref());
+    media.poster_url = distinct_poster("posterURI").or_else(|| distinct_poster("poster"));
     // protocolInfo is "http-get:*:<mime>:<dlna flags>"
     let res = item
         .children
@@ -149,6 +148,18 @@ mod tests {
             let metadata = metadata.replace("/poster.webp", poster);
             assert_eq!(descriptor_from(uri, Some(&metadata)).poster_url, None);
         }
+    }
+
+    #[test]
+    fn falls_back_to_a_distinct_poster_when_poster_uri_matches_artwork() {
+        let uri = "https://media.example.com/e2.mp4";
+        let metadata = "<item><albumArtURI>/still.webp</albumArtURI><posterURI>/still.webp</posterURI><poster>/poster.webp</poster></item>";
+        let media = descriptor_from(uri, Some(metadata));
+        assert_eq!(media.artwork_url.as_deref(), Some("https://media.example.com/still.webp"));
+        assert_eq!(media.poster_url.as_deref(), Some("https://media.example.com/poster.webp"));
+
+        let duplicate = metadata.replace("<poster>/poster.webp</poster>", "<poster>/still.webp</poster>");
+        assert_eq!(descriptor_from(uri, Some(&duplicate)).poster_url, None);
     }
 
     #[test]
