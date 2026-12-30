@@ -422,7 +422,10 @@ async fn run(
                     }
                     return;
                 };
-                let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                let Ok(mut msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                if missed_load(&msg, on_replace, loaded) {
+                    msg = serde_json::json!({ "event": "file-loaded" });
+                }
                 let event = msg["event"].as_str();
                 if matches!(event, Some("start-file" | "end-file")) {
                     position = None;
@@ -679,6 +682,19 @@ fn buffered_ranges(value: &serde_json::Value) -> Vec<BufferedRange> {
         .collect()
 }
 
+/// An external mpv gets the URL on its command line, so the file can load
+/// before we connect, and mpv replays no `file-loaded` to a late client. It
+/// still reports the properties we observe, and a position exists only once a
+/// file has loaded. Not for an embedded mpv: its position may be the previous
+/// cast's, and its load is sent after we observe.
+fn missed_load(msg: &serde_json::Value, on_replace: OnReplace, loaded: bool) -> bool {
+    !loaded
+        && on_replace == OnReplace::Quit
+        && msg["event"] == "property-change"
+        && msg["name"] == "time-pos"
+        && msg["data"].is_number()
+}
+
 /// Turns one mpv message into an event, if it is one.
 fn read_event(
     gen: Gen,
@@ -865,6 +881,44 @@ mod tests {
                 error: CastError::with_detail(ErrorCode::MediaLoadFailed, "loading failed"),
             })
         );
+    }
+
+    /// An embedded mpv's first position may be the previous cast's.
+    #[test]
+    fn only_an_external_mpvs_position_counts_as_a_missed_load() {
+        let position = json!({"event": "property-change", "name": "time-pos", "data": 0.5});
+        assert!(missed_load(&position, OnReplace::Quit, false));
+        assert!(!missed_load(&position, OnReplace::KeepRunning, false));
+        assert!(!missed_load(&position, OnReplace::Quit, true), "already loaded");
+    }
+
+    /// What mpv sends a client that connects after the file loaded: the current
+    /// values, in the order observed, and no `file-loaded`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_attach_still_reports_the_load() {
+        use tokio::io::AsyncWriteExt;
+        let socket = endpoint("late-attach").unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (_controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit: EventSink = Arc::new(move |event| drop(events.send(event)));
+        let session = tokio::spawn(session_with_events(Gen(1), socket.clone(), controls_rx, emit, Tail::default()));
+        let (mut mpv, _) = listener.accept().await.unwrap();
+        for (name, data) in [
+            ("duration", json!(90.0)),
+            ("time-pos", json!(0.5)),
+            ("seekable", json!(true)),
+            ("partially-seekable", json!(false)),
+        ] {
+            let line = json!({"event": "property-change", "name": name, "data": data});
+            mpv.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+        let mut next = async || tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.unwrap().unwrap();
+        assert_eq!(next().await, PlayerEvent::Loaded { gen: Gen(1), duration: Some(Duration::from_secs(90)) });
+        assert_eq!(next().await, PlayerEvent::Seekability { gen: Gen(1), seekable: true });
+        session.abort();
+        let _ = std::fs::remove_file(socket);
     }
 
     #[cfg(unix)]

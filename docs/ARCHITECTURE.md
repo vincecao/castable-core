@@ -772,7 +772,8 @@ its socket, not its process** (`OnExit::Socket`): `iina-cli` hands the video to 
 once, and reading that exit as "closed" left the status STOPPED while IINA played. The socket
 closing, or mpv reporting `end-file` with reason `stop` or `quit` (you closed IINA's window, which
 keeps its mpv core and socket, or pressed q), is the close; a failed process exit still fails the
-load. The socket is removed when the player closes, and the folder when the receiver stops. An argument
+load. An external mpv can load the URL from its command line before the socket is connected, and
+it replays no `file-loaded`; the first `time-pos` value then counts as the load. The socket is removed when the player closes, and the folder when the receiver stops. An argument
 whose placeholder has no value is left out; a group such as `["-window_title", "{title}"]` is dropped whole. Specs are validated on load
 (unknown placeholder, missing `{url}`, a control that needs `{ipc}` or `{port}`), and errors name
 the player. Users extend or override the list in their own `players.toml` in the config folder.
