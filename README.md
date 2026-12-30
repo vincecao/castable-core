@@ -1,9 +1,13 @@
 # castable-core
 
-The open-source core of Castable: a cast receiver for your computer. Phones with a DLNA cast
-button find it on the Wi-Fi and play videos on it, in the player you choose. This repository holds
-the protocol, the session logic, the network layer, the player registry and the command-line
-setup. Castable's apps and screens are a separate product and aren't part of this repository.
+The open-source core of [Castable](https://castable.vince-amazing.com): a cast receiver (a DLNA/UPnP
+media renderer) for your computer. Phones with a DLNA cast button find it on the Wi-Fi and play
+videos on it, in the player you choose. This repository holds the protocol, the session logic, the
+network layer, the player registry and the command-line setup. Castable's apps and screens are a
+separate product and aren't part of this repository.
+
+Looking for the app? [Download Castable](https://castable.vince-amazing.com/download) for macOS,
+Android or Android TV, or read the [DLNA guides](https://castable.vince-amazing.com/guides).
 
 ## Install
 
