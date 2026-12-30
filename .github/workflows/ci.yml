@@ -2,9 +2,15 @@ name: CI
 
 on:
   push:
-    # Feature branches too, so a branch is checked before its PR is opened.
-    branches: [main, "feat/**", "fix/**"]
+    branches: [main]
   pull_request:
+  # Checks a branch before its PR is opened.
+  workflow_dispatch:
+
+# A new push replaces the branch's unfinished run. Every commit on main keeps its own.
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
 
 # Checks only read the code.
 permissions:
