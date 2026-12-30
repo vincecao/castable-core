@@ -62,12 +62,15 @@ pub struct PlaybackStatus {
 }
 
 /// Validates media a sender asks to load, in place: the main URL must be a web
-/// URL and is canonicalized to its accepted spelling, sender-supplied headers
-/// are discarded, and nested URLs (subtitles, artwork, posters) are canonicalized the
+/// URL and is canonicalized to its accepted spelling, only the headers
+/// [`admitted_header`] names are kept, and nested URLs (subtitles, artwork, posters) are canonicalized the
 /// same way or dropped when invalid.
 pub(crate) fn admit_media(media: &mut MediaDescriptor) -> Result<(), PlaybackError> {
     media.url = web_url(&media.url).ok_or(PlaybackError::InvalidArgs)?.to_owned();
-    media.headers.clear();
+    media.headers = std::mem::take(&mut media.headers)
+        .into_iter()
+        .filter_map(|(name, value)| admitted_header(&name, &value).map(|name| (name.to_owned(), value)))
+        .collect();
     media.subtitles.retain_mut(|subtitle| match web_url(&subtitle.url).map(str::to_owned) {
         Some(url) => {
             subtitle.url = url;
@@ -78,6 +81,16 @@ pub(crate) fn admit_media(media: &mut MediaDescriptor) -> Result<(), PlaybackErr
     media.artwork_url = media.artwork_url.take().and_then(|url| web_url(&url).map(str::to_owned));
     media.poster_url = media.poster_url.take().and_then(|url| web_url(&url).map(str::to_owned));
     Ok(())
+}
+
+/// The canonical name of a request header a sender may set, or `None` when the
+/// header is refused. Some servers only answer a known `Referer` or
+/// `User-Agent`; anything else (cookies and credentials among them) never
+/// reaches a player. A value must be printable ASCII, so it can't break out of
+/// its header line.
+pub fn admitted_header(name: &str, value: &str) -> Option<&'static str> {
+    let printable = !value.trim().is_empty() && value.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+    ["Referer", "User-Agent"].into_iter().find(|admitted| printable && name.eq_ignore_ascii_case(admitted))
 }
 
 /// The URL to cast, trimmed, if it's web media a phone may send: `http` or
@@ -166,6 +179,26 @@ fn legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_keeps_only_safe_referer_and_user_agent_headers() {
+        let mut media = MediaDescriptor::video("https://media.example.com/video.mp4");
+        media.headers = [
+            ("referer", "https://media.example.com/"),
+            ("USER-AGENT", "Sample/1.0"),
+            ("Cookie", "example"),
+            ("Authorization", "example"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into();
+        assert_eq!(admit_media(&mut media), Ok(()));
+        let kept: Vec<_> = media.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        assert_eq!(kept, [("Referer", "https://media.example.com/"), ("User-Agent", "Sample/1.0")]);
+
+        for unsafe_value in ["", "  ", "a\r\nCookie: example", "a\0", "caf\u{e9}"] {
+            assert_eq!(admitted_header("Referer", unsafe_value), None, "{unsafe_value:?}");
+        }
+    }
 
     #[test]
     fn admission_validates_and_trims_poster_urls() {

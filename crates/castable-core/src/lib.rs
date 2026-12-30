@@ -28,7 +28,7 @@ pub use error::UpnpError;
 pub use errors::{CastError, ErrorCategory, ErrorCode};
 pub use keys::PlayerKey;
 pub use media_info::{AudioInfo, MediaInfo, VideoInfo};
-pub use playback::{web_url, PlaybackError, PlaybackStatus, SenderId, SenderOwner, TransportControl};
+pub use playback::{admitted_header, web_url, PlaybackError, PlaybackStatus, SenderId, SenderOwner, TransportControl};
 pub use renderer::{Action, ReceiverView, Renderer, Reply};
 pub use resume::{ResumePoint, StoppingPoint};
 pub use service::Service;

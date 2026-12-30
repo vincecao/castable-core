@@ -265,6 +265,23 @@ impl Sender {
         self.actor.send(actor::Msg::PlaybackStatus { reply }).map_err(|_| SenderError::ReceiverUnavailable)?;
         result.await.map_err(|_| SenderError::ReceiverUnavailable)
     }
+
+    /// Sets the volume (0 to 100). It belongs to the receiver, not the cast, so
+    /// any sender may change it, as over DLNA.
+    pub async fn set_volume(&self, volume: u8) -> Result<(), SenderError> {
+        let (reply, result) = oneshot::channel();
+        self.actor
+            .send(actor::Msg::SetVolume { volume: volume.min(100), reply })
+            .map_err(|_| SenderError::ReceiverUnavailable)?;
+        result.await.map_err(|_| SenderError::ReceiverUnavailable)
+    }
+
+    /// Reads the receiver's volume (0 to 100).
+    pub async fn volume(&self) -> Result<u8, SenderError> {
+        let (reply, result) = oneshot::channel();
+        self.actor.send(actor::Msg::Volume { reply }).map_err(|_| SenderError::ReceiverUnavailable)?;
+        result.await.map_err(|_| SenderError::ReceiverUnavailable)
+    }
 }
 
 impl Drop for Sender {

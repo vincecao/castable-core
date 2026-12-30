@@ -364,16 +364,16 @@ impl World {
 }
 
 /// The admission invariant: the player may only see canonical web media, with
-/// sender-supplied headers discarded and nested URLs canonicalized or dropped.
+/// no sender header but an admitted one and nested URLs canonicalized or dropped.
 fn media_was_admitted(media: &MediaDescriptor) -> bool {
     web_url(&media.url) == Some(media.url.as_str())
-        && media.headers.is_empty()
+        && media.headers.iter().all(|(name, value)| admitted_header(name, value) == Some(name.as_str()))
         && media.subtitles.iter().all(|subtitle| web_url(&subtitle.url) == Some(subtitle.url.as_str()))
         && media.artwork_url.as_ref().is_none_or(|url| web_url(url) == Some(url.as_str()))
 }
 
 /// The second valid cast exercises admission instead of only acceptance: its
-/// spelling is padded, it carries a sender header, and its artwork and one
+/// spelling is padded, it carries an admitted and a refused header, and its artwork and one
 /// subtitle need the same canonicalization as the main URL. A loopback subtitle
 /// must be dropped.
 fn media_for_cast(index: usize) -> MediaDescriptor {
@@ -381,7 +381,8 @@ fn media_for_cast(index: usize) -> MediaDescriptor {
         return MediaDescriptor::video("https://media.example.com/1.mp4");
     }
     let mut media = MediaDescriptor::video("  https://media.example.com/2.mp4  ");
-    media.headers.insert("Referer".into(), "https://media.example.com/".into());
+    media.headers.insert("referer".into(), "https://media.example.com/".into());
+    media.headers.insert("Cookie".into(), "example".into());
     media.artwork_url = Some("  https://media.example.com/artwork.png  ".into());
     media.subtitles = vec![
         Subtitle { url: "  https://media.example.com/en.vtt  ".into(), lang: Some("en".into()), label: None },
@@ -581,7 +582,8 @@ fn direct_sender_input_enforces_the_same_boundary() {
 fn admission_canonicalizes_media_before_it_reaches_the_player() {
     let mut w = World::new();
     let mut media = MediaDescriptor::video("  https://media.example.com/admitted.mp4  ");
-    media.headers.insert("Referer".into(), "https://media.example.com/".into());
+    media.headers.insert("referer".into(), "https://media.example.com/".into());
+    media.headers.insert("Cookie".into(), "example".into());
     media.artwork_url = Some("  https://media.example.com/artwork.png  ".into());
     media.subtitles = vec![
         Subtitle { url: "  https://media.example.com/en.vtt  ".into(), lang: Some("en".into()), label: None },
@@ -590,7 +592,7 @@ fn admission_canonicalizes_media_before_it_reaches_the_player() {
     w.send(sender_as(SenderKey::First, SenderCommand::SetUri(media))).unwrap();
     let media = &w.session.cast().unwrap().media;
     assert_eq!(media.url, "https://media.example.com/admitted.mp4");
-    assert!(media.headers.is_empty());
+    assert_eq!(media.headers.keys().collect::<Vec<_>>(), ["Referer"], "other headers must be dropped");
     assert_eq!(media.artwork_url.as_deref(), Some("https://media.example.com/artwork.png"));
     assert_eq!(media.subtitles.len(), 1, "the loopback subtitle must be dropped");
     assert_eq!(media.subtitles[0].url, "https://media.example.com/en.vtt");

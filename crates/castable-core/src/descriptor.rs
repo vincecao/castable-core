@@ -147,15 +147,34 @@ impl MediaDescriptor {
         })
     }
 
+    /// Whether the sender named video or audio a player could try, by format or
+    /// by MIME type. False for images, documents and links that say nothing.
+    pub fn names_playable_media(&self) -> bool {
+        let playable_mime = || {
+            let mime = self.mime.as_deref().unwrap_or_default().trim_start().to_ascii_lowercase();
+            mime.starts_with("video/") || mime.starts_with("audio/")
+        };
+        self.kind != MediaKind::Image && (self.format().is_some() || playable_mime())
+    }
+
     /// The canonical MIME type for a proxied stream format, when the proxy
     /// hides the sender's original suffix and the player still needs the same
     /// container label the direct URL carried.
     pub fn canonical_format_mime(&self) -> Option<&'static str> {
-        match self.format() {
-            Some("hls") => Some("application/vnd.apple.mpegurl"),
-            Some("mpegts") => Some("video/mp2t"),
-            _ => None,
-        }
+        let audio = self.kind == MediaKind::Audio;
+        Some(match self.format()? {
+            "hls" => "application/vnd.apple.mpegurl",
+            "dash" => "application/dash+xml",
+            "mpegts" => "video/mp2t",
+            "mp4" if audio => "audio/mp4",
+            "mp4" => "video/mp4",
+            "webm" if audio => "audio/webm",
+            "webm" => "video/webm",
+            "matroska" => "video/x-matroska",
+            "mp3" => "audio/mpeg",
+            "flac" => "audio/flac",
+            _ => return None,
+        })
     }
 
     /// What to call the media on screen: the sender's title, else the URL's
@@ -227,6 +246,19 @@ mod title_tests {
             Some("application/vnd.apple.mpegurl".into()),
         );
         assert_eq!(hls.format(), Some("hls"));
+    }
+
+    #[test]
+    fn playable_media_is_named_by_format_or_mime() {
+        let named = |url: &str, mime: Option<&str>| {
+            MediaDescriptor::from_url_and_mime(url, mime.map(Into::into)).names_playable_media()
+        };
+        assert!(named("https://media.example.com/a.mkv", None));
+        assert!(named("https://media.example.com/a", Some("Video/X-MSVideo")));
+        assert!(named("https://media.example.com/a", Some("audio/ogg")));
+        assert!(!named("https://media.example.com/a", None));
+        assert!(!named("https://media.example.com/a.json", Some("application/json")));
+        assert!(!named("https://media.example.com/a.png", Some("image/png")));
     }
 
     #[test]

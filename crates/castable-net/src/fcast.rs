@@ -1,8 +1,9 @@
-//! Optional FCast v2 receiver for direct MP4 playback.
+//! Optional FCast v2 receiver: plays what the DLNA side plays.
 //!
 //! The host opts in by binding a listener and owns its lifetime and discovery.
 
 use crate::{Handle, MediaDescriptor, PlaybackStatus, Sender, SenderCommand, TransportState};
+use castable_core::admitted_header;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io;
@@ -28,6 +29,7 @@ mod opcode {
     pub const STOP: u8 = 4;
     pub const SEEK: u8 = 5;
     pub const PLAYBACK_UPDATE: u8 = 6;
+    pub const VOLUME_UPDATE: u8 = 7;
     pub const SET_VOLUME: u8 = 8;
     pub const PLAYBACK_ERROR: u8 = 9;
     pub const SET_SPEED: u8 = 10;
@@ -63,6 +65,7 @@ async fn session(stream: TcpStream, sender: Sender) -> io::Result<()> {
     let mut ticks = interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut previous: Option<PlaybackStatus> = None;
+    let mut previous_volume: Option<u8> = None;
     let mut last_incoming = Instant::now();
     let mut pinged = false;
 
@@ -99,6 +102,12 @@ async fn session(stream: TcpStream, sender: Sender) -> io::Result<()> {
                 if previous.as_ref() != Some(&status) {
                     send(&mut writer, opcode::PLAYBACK_UPDATE, Some(update(&status))).await?;
                     previous = Some(status);
+                }
+                let volume = sender.volume().await.map_err(io::Error::other)?;
+                if previous_volume != Some(volume) {
+                    let body = json!({ "generationTime": now_ms(), "volume": f64::from(volume) / 100.0 });
+                    send(&mut writer, opcode::VOLUME_UPDATE, Some(body)).await?;
+                    previous_volume = Some(volume);
                 }
             }
         }
@@ -142,6 +151,11 @@ struct Seek {
 }
 
 #[derive(Deserialize)]
+struct SetVolume {
+    volume: f64,
+}
+
+#[derive(Deserialize)]
 struct Version {
     version: u32,
 }
@@ -150,8 +164,36 @@ fn position(seconds: f64) -> Result<Duration, String> {
     Duration::try_from_secs_f64(seconds).map_err(|_| "invalid playback position".into())
 }
 
-fn direct_mp4(container: &str) -> bool {
-    container.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("video/mp4"))
+/// FCast's 0 to 1 as the receiver's 0 to 100. Louder than full is full.
+fn volume_percent(volume: f64) -> Result<u8, String> {
+    if !volume.is_finite() || volume < 0.0 {
+        return Err("invalid volume".into());
+    }
+    Ok((volume.min(1.0) * 100.0).round() as u8)
+}
+
+/// The media a Play message names, or why it can't be played. Refusals never
+/// quote a header's value.
+fn media(play: Play) -> Result<MediaDescriptor, String> {
+    if play.speed.is_some_and(|rate| rate != 1.0) {
+        return Err("only normal playback speed is supported".into());
+    }
+    if play.content.is_some() {
+        return Err("inline media is not supported; send a URL".into());
+    }
+    let Some(url) = play.url.filter(|url| !url.trim().is_empty()) else {
+        return Err("playback needs a URL".into());
+    };
+    let headers = play.headers.unwrap_or_default();
+    if headers.iter().any(|(name, value)| admitted_header(name, value).is_none()) {
+        return Err("only valid Referer and User-Agent request headers are supported".into());
+    }
+    let mut media = MediaDescriptor::from_url_and_mime(url.trim(), Some(play.container.trim().to_owned()));
+    if !media.names_playable_media() {
+        return Err("only video and audio are supported".into());
+    }
+    media.headers = headers;
+    Ok(media)
 }
 
 async fn command(sender: &Sender, frame_opcode: u8, body: &[u8]) -> Result<(), String> {
@@ -159,20 +201,8 @@ async fn command(sender: &Sender, frame_opcode: u8, body: &[u8]) -> Result<(), S
     let command = match frame_opcode {
         opcode::PLAY => {
             let play: Play = serde_json::from_slice(body).map_err(invalid)?;
-            if !direct_mp4(&play.container) || play.content.is_some() || play.speed.is_some_and(|rate| rate != 1.0) {
-                return Err("only direct MP4 playback at normal speed is supported".into());
-            }
-            if play.headers.as_ref().is_some_and(|headers| !headers.is_empty()) {
-                return Err("sender request headers are not supported".into());
-            }
-            let Some(url) = play.url.filter(|url| !url.trim().is_empty()) else {
-                return Err("direct MP4 playback needs a URL".into());
-            };
             let start = play.time.map(position).transpose()?.filter(|time| !time.is_zero());
-            let media = MediaDescriptor::from_url_and_mime(url.trim(), Some(play.container));
-            if media.format() != Some("mp4") {
-                return Err("only direct MP4 playback at normal speed is supported".into());
-            }
+            let media = media(play)?;
             sender.command(SenderCommand::SetUri(media)).await.map_err(|error| error.to_string())?;
             if let Some(to) = start {
                 sender.command(SenderCommand::Seek { to }).await.map_err(|error| error.to_string())?;
@@ -186,7 +216,12 @@ async fn command(sender: &Sender, frame_opcode: u8, body: &[u8]) -> Result<(), S
             let seek: Seek = serde_json::from_slice(body).map_err(invalid)?;
             SenderCommand::Seek { to: position(seek.time)? }
         }
-        opcode::SET_VOLUME | opcode::SET_SPEED => return Err("FCast volume and speed control are not supported".into()),
+        opcode::SET_VOLUME => {
+            let request: SetVolume = serde_json::from_slice(body).map_err(invalid)?;
+            let volume = volume_percent(request.volume)?;
+            return sender.set_volume(volume).await.map_err(|error| error.to_string());
+        }
+        opcode::SET_SPEED => return Err("only normal playback speed is supported".into()),
         opcode::VERSION => {
             let version: Version = serde_json::from_slice(body).map_err(invalid)?;
             return if version.version >= 2 { Ok(()) } else { Err("FCast version 2 is required".into()) };
@@ -197,6 +232,10 @@ async fn command(sender: &Sender, frame_opcode: u8, body: &[u8]) -> Result<(), S
     sender.command(command).await.map_err(|error| error.to_string())
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
 fn update(status: &PlaybackStatus) -> Value {
     let state = match status.state {
         TransportState::Playing => 1,
@@ -204,7 +243,7 @@ fn update(status: &PlaybackStatus) -> Value {
         TransportState::NoMediaPresent | TransportState::Stopped | TransportState::Transitioning => 0,
     };
     json!({
-        "generationTime": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+        "generationTime": now_ms(),
         "time": status.position.as_secs_f64(),
         "duration": status.duration.unwrap_or_default().as_secs_f64(),
         "state": state,

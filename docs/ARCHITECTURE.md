@@ -34,8 +34,8 @@ flowchart LR
 | **castable-core** (this repo) | Everything a receiver *decides*: the session, the DLNA/UPnP protocol, discovery and control over the network, desktop players, the setup CLI, and the wire types for TypeScript. No UI. |
 | **The apps** (closed source) | Everything a receiver *shows*: shared React screens, the web video player, and one folder per platform. It includes this repo as the `core/` submodule. |
 
-Today the core implements the **DLNA receiver** and an optional **FCast v2** sender adapter for
-direct MP4 playback. The other cast protocols and the sources are roadmap; they plug in at the same
+Today the core implements the **DLNA receiver** and an optional **FCast v2** sender adapter
+for the same media. The other cast protocols and the sources are roadmap; they plug in at the same
 seams (§4).
 
 ## 2. Layers
@@ -135,7 +135,10 @@ available transport controls and player failure. The network actor orders these 
 DLNA, player events and local controls. A command reply confirms the actor accepted the command
 and queued its effects. The player reports load completion or failure later. SOAP and DIDL-Lite
 parsing, GENA notifications, SSDP and UPnP faults stay in the DLNA adapter. Both paths admit only
-supported web URLs, discard sender-supplied request headers and drop invalid artwork, poster or subtitle URLs.
+supported web URLs, keep no sender-supplied request header but a printable `Referer` or `User-Agent`
+(`playback::admitted_header`), and drop invalid artwork, poster or subtitle URLs. The volume is the
+receiver's, not the cast's, so `Sender::set_volume` and `Sender::volume` need no ownership, like
+DLNA's `RenderingControl`.
 Inside the core, sender identity is part of `Input::Sender`, so `Session::handle` enforces the
 same boundary for every reducer input. `Session::sender_command` is the narrow convenience entry
 point sender adapters use for transport commands.
@@ -164,20 +167,24 @@ source is unseekable.
 
 `fcast.rs` is a second sender adapter at the same `Handle::sender()` seam. It adds no session input,
 player behavior or ownership exception: it only translates FCast frames into `SenderCommand` and
-`PlaybackStatus` into FCast updates. A host binds the listener, chooses the network interfaces and
+volume changes, and `PlaybackStatus` and the volume into FCast updates. A host binds the listener, chooses the network interfaces and
 owns service discovery and the adapter lifetime; the module exposes the standard port `46899` and
 service name `_fcast._tcp` as constants. TCP control is unauthenticated, like DLNA, so a host that
 enables it must use a trusted LAN.
 
 The adapter speaks the FCast v2 JSON subset: little-endian size, opcode and UTF-8 JSON body, with
 the spec's 32,000-byte total frame cap and at most eight connections. It announces version 2 on
-connect, answers Ping, drops a connection that stops answering, reports PlaybackUpdate and
-PlaybackError, and closes on an invalid frame size. Malformed JSON, negative or non-finite positions,
-inline `content`, volume or speed control, non-MP4 containers, non-1× speed and sender-provided
-request headers are rejected with a PlaybackError rather than reaching the player; this prototype
-does not silently drop credentials or other fetch-changing headers. Play accepts only a direct
-`video/mp4` URL at normal speed; the shared admission rule still allows only non-loopback HTTP(S)
-and trims the URL. A nonzero start time becomes the session's ordinary loading seek, then Play. A
+connect, answers Ping, drops a connection that stops answering, reports PlaybackUpdate, VolumeUpdate
+(once on connect, then on change) and PlaybackError, and closes on an invalid frame size.
+
+Play accepts any URL whose container or suffix names video or audio
+(`MediaDescriptor::names_playable_media`) and, as with DLNA, leaves it to the platform's player to
+play it or report why not. The shared admission rule still allows only non-loopback HTTP(S) and trims
+the URL. Images, JSON playlists, inline `content`, speeds other than 1×, malformed JSON, and negative
+or non-finite positions and volumes are rejected with a PlaybackError rather than reaching the player.
+So is a Play with any request header `admitted_header` refuses, such as `Cookie` or `Authorization`:
+playing without it would only fail later and less clearly. Header values are never logged or quoted
+in an error. A nonzero start time becomes the session's ordinary loading seek, then Play. A
 sender that accepts the receiver's version-2 announcement can use the connection; v3 playlists,
 events and track control and the v4 transport are outside this subset.
 
@@ -256,7 +263,7 @@ Each holds by construction:
 
 The same model and harness cover the sender boundary: ownership follows valid-load takeover,
 exact-owner disconnect release and ownerless communal control (`OwnershipMatchesModel`), and only
-canonical web media without sender headers can reach the player (`OnlyAdmittedMedia`). The search
+canonical web media with no sender header but an admitted one can reach the player (`OnlyAdmittedMedia`). The search
 uses the anonymous owner plus two identified connections; non-owner commands are checked as
 refusals without becoming new search states, which keeps depth 14 practical.
 
@@ -346,7 +353,8 @@ messages over channels; it applies them in order, so there are no locks and no r
 
 The app can submit a remembered descriptor through `Handle::replay`. The actor applies SetURI
 and Play together, so playback starts once loading completes. Replay follows the web-only URL
-rule, discards invalid artwork, poster and subtitle URLs, and drops request headers and sender DIDL-Lite.
+rule, discards invalid artwork, poster and subtitle URLs, keeps only admitted request headers
+and drops sender DIDL-Lite.
 
 **What a sender may ask** (anyone on the network can, unauthenticated):
 - `SetAVTransportURI` takes only `http://` and `https://` URLs (any case, trimmed) with a host
@@ -453,8 +461,14 @@ no TLS client, loads pass through). HLS `EXT-X-DEFINE`
 variables are resolved per playlist load, including valid `QUERYPARAM` and multivariant
 `IMPORT` forms, then re-emitted as concrete `NAME`/`VALUE` definitions the player can parse;
 they do not persist across playlist reloads. The session itself is unchanged: the same
-generation, the same commands, only the URL in a `Load` differs, so a proxied load also keeps
+generation, the same commands; only the URL in a `Load` differs, plus the MIME type and title the
+URL implied, so a proxied load also keeps
 signed sender URLs out of player-side logs and diagnostics.
+
+While the mode isn't `Disabled`, a load with sender headers also goes through the proxy whatever its
+format, because these players can't send them (AVFoundation refuses such a load outright). The proxy
+sends them, so the rewritten `Load` carries none. DASH is the exception: the proxy doesn't rewrite its
+manifests, so their relative links would break; it goes to the player as it came, headers included.
 
 Security review (recorded with ME-117):
 
