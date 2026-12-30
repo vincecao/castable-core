@@ -552,15 +552,21 @@ mod imp {
     const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Whether a load goes through the proxy in `mode`: a labelled web URL
-    /// (the same labelling `MediaDescriptor::format` gives the logs), never an
-    /// image. Everything else plays exactly as before.
+    /// (the same labelling `MediaDescriptor::format` gives the logs), or any
+    /// media whose server needs headers these players can't send themselves.
+    /// Never an image, and never DASH, whose relative links the proxy doesn't
+    /// rewrite. Everything else plays exactly as before.
     pub(crate) fn eligible(media: &MediaDescriptor, mode: StreamProxyMode) -> bool {
         let labelled = match mode {
             StreamProxyMode::Disabled => false,
             StreamProxyMode::HlsAndMpegTs => matches!(media.format(), Some("hls" | "mpegts")),
             StreamProxyMode::MpegTsOnly => media.format() == Some("mpegts"),
         };
-        media.kind != MediaKind::Image && labelled && web_url(&media.url).is_some()
+        let needs_headers = mode != StreamProxyMode::Disabled
+            && !media.headers.is_empty()
+            && media.names_playable_media()
+            && media.format() != Some("dash");
+        media.kind != MediaKind::Image && (labelled || needs_headers) && web_url(&media.url).is_some()
     }
 
     impl Proxy {
@@ -1743,6 +1749,22 @@ mod imp {
             let mut image = MediaDescriptor::video("https://media.example.com/a.ts");
             image.kind = MediaKind::Image;
             assert!(!eligible(&image, StreamProxyMode::HlsAndMpegTs));
+        }
+
+        #[test]
+        fn media_that_needs_headers_is_eligible_unless_the_proxy_cannot_serve_it() {
+            let with_referer = |url: &str| {
+                let mut media = MediaDescriptor::video(url);
+                media.headers.insert("Referer".into(), "https://media.example.com/".into());
+                media
+            };
+            for url in ["https://media.example.com/a.mp4", "https://media.example.com/a.m3u8"] {
+                assert!(eligible(&with_referer(url), StreamProxyMode::MpegTsOnly), "{url}");
+                assert!(!eligible(&with_referer(url), StreamProxyMode::Disabled), "{url}");
+            }
+            for url in ["https://media.example.com/a.mpd", "https://media.example.com/watch"] {
+                assert!(!eligible(&with_referer(url), StreamProxyMode::HlsAndMpegTs), "{url}");
+            }
         }
 
         #[tokio::test]

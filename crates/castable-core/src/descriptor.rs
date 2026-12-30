@@ -104,9 +104,9 @@ impl MediaDescriptor {
     /// reports otherwise.
     pub fn from_url_and_mime(url: impl Into<String>, mime: Option<String>) -> Self {
         let url = url.into();
-        let kind = match mime.as_deref() {
-            Some(m) if m.starts_with("audio/") => MediaKind::Audio,
-            Some(m) if m.starts_with("image/") => MediaKind::Image,
+        let kind = match mime_essence(mime.as_deref()).split_once('/') {
+            Some(("audio", _)) => MediaKind::Audio,
+            Some(("image", _)) => MediaKind::Image,
             _ => MediaKind::Video,
         };
         Self { kind, mime, ..Self::video(url) }
@@ -127,7 +127,7 @@ impl MediaDescriptor {
     /// "mp4", "webm", "matroska", "mpegts", "mp3"... `None` if unclear.
     /// MIME parameters (`video/mp2t; codecs=...`) do not alter the container.
     pub fn format(&self) -> Option<&'static str> {
-        let mime = self.mime.as_deref().unwrap_or("").split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        let mime = mime_essence(self.mime.as_deref());
         let ext = extension(&self.url);
         Some(match (mime.as_str(), ext.as_str()) {
             (m, _) if m.contains("mpegurl") => "hls",
@@ -147,15 +147,31 @@ impl MediaDescriptor {
         })
     }
 
+    /// Whether the sender named video or audio a player could try, by format or
+    /// by MIME type. False for images, documents and links that say nothing, a
+    /// wildcard type (`video/*`) included.
+    pub fn names_playable_media(&self) -> bool {
+        let playable_mime = || matches!(mime_essence(self.mime.as_deref()).split_once('/'), Some(("video" | "audio", subtype)) if subtype != "*");
+        self.kind != MediaKind::Image && (self.format().is_some() || playable_mime())
+    }
+
     /// The canonical MIME type for a proxied stream format, when the proxy
     /// hides the sender's original suffix and the player still needs the same
-    /// container label the direct URL carried.
+    /// container label the direct URL carried. DASH has none: it is never proxied.
     pub fn canonical_format_mime(&self) -> Option<&'static str> {
-        match self.format() {
-            Some("hls") => Some("application/vnd.apple.mpegurl"),
-            Some("mpegts") => Some("video/mp2t"),
-            _ => None,
-        }
+        let audio = self.kind == MediaKind::Audio;
+        Some(match self.format()? {
+            "hls" => "application/vnd.apple.mpegurl",
+            "mpegts" => "video/mp2t",
+            "mp4" if audio => "audio/mp4",
+            "mp4" => "video/mp4",
+            "webm" if audio => "audio/webm",
+            "webm" => "video/webm",
+            "matroska" => "video/x-matroska",
+            "mp3" => "audio/mpeg",
+            "flac" => "audio/flac",
+            _ => return None,
+        })
     }
 
     /// What to call the media on screen: the sender's title, else the URL's
@@ -186,6 +202,12 @@ impl MediaDescriptor {
             stem.to_owned()
         }
     }
+}
+
+/// A MIME type without its parameters, lower case: `Video/MP4; codecs=…` is
+/// `video/mp4`. "" if there's none.
+fn mime_essence(mime: Option<&str>) -> String {
+    mime.and_then(|mime| mime.split(';').next()).unwrap_or_default().trim().to_ascii_lowercase()
 }
 
 /// A URL's file extension, lower case: the path's, or the query's end when a
@@ -227,6 +249,42 @@ mod title_tests {
             Some("application/vnd.apple.mpegurl".into()),
         );
         assert_eq!(hls.format(), Some("hls"));
+    }
+
+    #[test]
+    fn playable_media_is_named_by_format_or_mime() {
+        let named = |url: &str, mime: Option<&str>| {
+            MediaDescriptor::from_url_and_mime(url, mime.map(Into::into)).names_playable_media()
+        };
+        assert!(named("https://media.example.com/a.mkv", None));
+        assert!(named("https://media.example.com/a", Some("Video/X-MSVideo")));
+        assert!(named("https://media.example.com/a", Some("audio/ogg")));
+        assert!(!named("https://media.example.com/a", None));
+        assert!(!named("https://media.example.com/a", Some("video/*")));
+        assert!(!named("https://media.example.com/a.mp4", Some("IMAGE/PNG")));
+        assert!(!named("https://media.example.com/a.json", Some("application/json")));
+        assert!(!named("https://media.example.com/a.png", Some("image/png")));
+    }
+
+    #[test]
+    fn a_proxied_format_keeps_its_mime_type() {
+        for (file, mime, canonical) in [
+            ("a.m3u8", None, Some("application/vnd.apple.mpegurl")),
+            ("a.ts", None, Some("video/mp2t")),
+            ("a.mp4", None, Some("video/mp4")),
+            ("a", Some("Audio/MP4"), Some("audio/mp4")),
+            ("a.webm", None, Some("video/webm")),
+            ("a", Some("audio/webm"), Some("audio/webm")),
+            ("a.mkv", None, Some("video/x-matroska")),
+            ("a.mp3", None, Some("audio/mpeg")),
+            ("a.flac", None, Some("audio/flac")),
+            ("a.mpd", None, None),
+            ("a.ogv", Some("video/ogg"), None),
+        ] {
+            let media =
+                MediaDescriptor::from_url_and_mime(format!("https://media.example.com/{file}"), mime.map(Into::into));
+            assert_eq!(media.canonical_format_mime(), canonical, "{file} {mime:?}");
+        }
     }
 
     #[test]

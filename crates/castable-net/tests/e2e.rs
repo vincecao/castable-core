@@ -864,6 +864,34 @@ async fn a_taken_port_falls_back_to_a_free_one() {
     assert_ne!(rx.http_addr.port(), 0);
 }
 
+/// A player behind the proxy gets no headers, since the proxy sends them. DASH and
+/// hosts without the proxy keep the sender's URL and headers.
+#[tokio::test]
+async fn media_with_headers_goes_through_an_enabled_stream_proxy() {
+    use castable_net::StreamProxyMode::{Disabled, HlsAndMpegTs, MpegTsOnly};
+    for (mode, file, proxied) in [
+        (MpegTsOnly, "a.mp4", true),
+        (MpegTsOnly, "a.m3u8", true),
+        (HlsAndMpegTs, "a.mp3", true),
+        (HlsAndMpegTs, "a.mpd", false),
+        (Disabled, "a.mp4", false),
+    ] {
+        let mut config = local_config();
+        config.stream_proxy = mode;
+        let mut rx = castable_net::start(config).await.unwrap();
+        let url = format!("https://media.example.com/{file}");
+        let mut media = castable_net::MediaDescriptor::video(url.as_str());
+        media.headers.insert("Referer".into(), "https://media.example.com/".into());
+        rx.handle.replay(media);
+        let PlayerCommand::Load { media, .. } = next_command(&mut rx.commands).await else {
+            panic!("a replay loads its media");
+        };
+        assert_eq!(media.url != url, proxied, "{mode:?} {file}");
+        assert_eq!(media.headers.is_empty(), proxied, "{mode:?} {file}");
+        rx.handle.shutdown().await;
+    }
+}
+
 /// With the stream proxy on, a labelled TS cast reaches the player as a
 /// loopback URL that answers CORS preflight, and Close revokes its token.
 /// An MP4 cast is handed over untouched.
@@ -1114,7 +1142,10 @@ mod fcast {
     const STOP: u8 = 4;
     const SEEK: u8 = 5;
     const PLAYBACK_UPDATE: u8 = 6;
+    const VOLUME_UPDATE: u8 = 7;
+    const SET_VOLUME: u8 = 8;
     const PLAYBACK_ERROR: u8 = 9;
+    const SET_SPEED: u8 = 10;
     const VERSION: u8 = 11;
     const PING: u8 = 12;
     const PONG: u8 = 13;
@@ -1239,6 +1270,10 @@ mod fcast {
                 PLAY,
                 r#"{"container":"video/mp4","url":"https://media.example.com/sample.mp4","headers":{"Authorization":"example"}}"#,
             ),
+            (PLAY, r#"{"container":"image/png","url":"https://media.example.com/sample.png"}"#),
+            (PLAY, r#"{"container":"application/json","url":"https://media.example.com/playlist.json"}"#),
+            (SET_SPEED, r#"{"speed":2}"#),
+            (SET_VOLUME, r#"{"volume":-0.5}"#),
             (SEEK, "malformed"),
             (SEEK, r#"{"time":-1}"#),
         ] {
@@ -1282,22 +1317,73 @@ mod fcast {
         assert_eq!(status["duration"], 90.0);
         assert_eq!(status["speed"], 1.0);
 
-        for extension in ["m3u8", "mpd", "ts"] {
-            let play = json!({
-                "container": "video/mp4",
-                "url": format!("https://media.example.com/stream.{extension}"),
-            });
-            send(&mut client, PLAY, &play.to_string()).await;
-            assert!(receive(&mut client, PLAYBACK_ERROR).await["message"].is_string());
-            assert!(receiver.commands.try_recv().is_err());
-        }
-
         send(&mut client, PAUSE, "").await;
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Pause);
         send(&mut client, SEEK, r#"{"time":25}"#).await;
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Seek { to: Duration::from_secs(25) });
         send(&mut client, STOP, "").await;
         assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::Stop);
+        shutdown(receiver, server).await;
+    }
+
+    #[tokio::test]
+    async fn plays_the_formats_dlna_plays() {
+        let (mut receiver, addr, server) = start().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        for (container, file, format) in [
+            ("application/vnd.apple.mpegurl", "a", Some("hls")),
+            ("video/mp4", "a.m3u8", Some("hls")),
+            ("application/dash+xml", "a.mpd", Some("dash")),
+            ("video/x-matroska", "a.mkv", Some("matroska")),
+            ("video/webm", "a.webm", Some("webm")),
+            ("video/mp2t", "a.ts", Some("mpegts")),
+            ("audio/mpeg", "a.mp3", Some("mp3")),
+            ("video/x-msvideo", "a.avi", None),
+        ] {
+            let url = format!("https://media.example.com/{file}");
+            send(&mut client, PLAY, &json!({ "container": container, "url": url }).to_string()).await;
+            let media = loop {
+                if let PlayerCommand::Load { media, .. } = next_command(&mut receiver.commands).await {
+                    break media;
+                }
+            };
+            assert_eq!((media.url.as_str(), media.mime.as_deref()), (url.as_str(), Some(container)));
+            assert_eq!(media.format(), format, "{container}");
+        }
+        shutdown(receiver, server).await;
+    }
+
+    #[tokio::test]
+    async fn referer_and_user_agent_reach_the_player() {
+        let (mut receiver, addr, server) = start().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let play = json!({
+            "container": "video/mp4",
+            "url": "https://media.example.com/sample.mp4",
+            "headers": { "referer": "https://media.example.com/", "User-Agent": "Sample/1.0" },
+        });
+        send(&mut client, PLAY, &play.to_string()).await;
+        let PlayerCommand::Load { media, .. } = next_command(&mut receiver.commands).await else {
+            panic!("FCast must load through the shared player");
+        };
+        let headers: Vec<_> = media.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        assert_eq!(headers, [("Referer", "https://media.example.com/"), ("User-Agent", "Sample/1.0")]);
+        shutdown(receiver, server).await;
+    }
+
+    #[tokio::test]
+    async fn volume_is_shared_by_every_sender() {
+        let (mut receiver, addr, server) = start().await;
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        assert!(receive(&mut first, VOLUME_UPDATE).await["volume"].is_number(), "a new sender learns the volume");
+        receive(&mut second, VOLUME_UPDATE).await;
+
+        for (asked, set) in [(0.25, 25), (1.5, 100)] {
+            send(&mut first, SET_VOLUME, &json!({ "volume": asked }).to_string()).await;
+            assert_eq!(next_command(&mut receiver.commands).await, PlayerCommand::SetVolume { volume: set });
+            assert_eq!(receive(&mut second, VOLUME_UPDATE).await["volume"], f64::from(set) / 100.0);
+        }
         shutdown(receiver, server).await;
     }
 

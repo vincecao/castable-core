@@ -183,6 +183,12 @@ impl Renderer {
         (self.volume, self.muted)
     }
 
+    /// Sets the receiver's volume, whoever asks and whatever is shown.
+    pub fn set_volume(&mut self, volume: u8) -> Reply {
+        let volume = volume.min(100);
+        self.mixer(PlayerCommand::SetVolume { volume }, volume != self.volume, |r| r.volume = volume)
+    }
+
     /// The screen's view (see [`ReceiverView`]).
     pub fn view(&self) -> ReceiverView<'_> {
         ReceiverView {
@@ -221,9 +227,7 @@ impl Renderer {
             A::Pause => sender(self, SenderCommand::Pause)?,
             A::Stop => sender(self, SenderCommand::Stop)?,
             A::Seek(to) => sender(self, SenderCommand::Seek { to })?,
-            A::SetVolume(volume) => {
-                self.mixer(PlayerCommand::SetVolume { volume }, volume != self.volume, |r| r.volume = volume)
-            }
+            A::SetVolume(volume) => self.set_volume(volume),
             A::SetMute(muted) => {
                 self.mixer(PlayerCommand::SetMuted { muted }, muted != self.muted, |r| r.muted = muted)
             }
@@ -262,10 +266,7 @@ impl Renderer {
     pub fn on_screen(&mut self, press: ScreenCommand) -> Result<Reply, PlaybackError> {
         // The volume is the receiver's, not the cast's: it applies whatever is shown.
         match press.command {
-            ScreenAction::SetVolume { volume } => {
-                let volume = volume.min(100);
-                Ok(self.mixer(PlayerCommand::SetVolume { volume }, volume != self.volume, |r| r.volume = volume))
-            }
+            ScreenAction::SetVolume { volume } => Ok(self.set_volume(volume)),
             ScreenAction::SetMuted { muted } => {
                 Ok(self.mixer(PlayerCommand::SetMuted { muted }, muted != self.muted, |r| r.muted = muted))
             }
@@ -463,6 +464,7 @@ mod tests {
         let mut renderer = Renderer::default();
         let mut media = MediaDescriptor::video("  https://media.example.com/a.mp4  ");
         media.headers.insert("Authorization".into(), "example".into());
+        media.headers.insert("Referer".into(), "https://media.example.com/".into());
         media.artwork_url = Some("file:///example.png".into());
         media.subtitles = ["file:///example.vtt", "https://media.example.com/subs.vtt"]
             .map(|url| Subtitle { url: url.into(), lang: None, label: None })
@@ -472,7 +474,7 @@ mod tests {
             panic!("replay should load the remembered media");
         };
         assert_eq!(media.url, "https://media.example.com/a.mp4");
-        assert!(media.headers.is_empty());
+        assert_eq!(media.headers.keys().collect::<Vec<_>>(), ["Referer"], "credentials are dropped");
         assert_eq!(media.artwork_url, None);
         assert_eq!(media.subtitles.len(), 1);
         assert_eq!(media.subtitles[0].url, "https://media.example.com/subs.vtt");

@@ -68,7 +68,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// between runs (people type it into senders that can add a receiver by hand).
 pub const PREFERRED_PORT: u16 = 49494;
 
-/// Which labelled media loads the loopback stream proxy serves.
+/// Which media loads the loopback stream proxy serves. Whenever it is on, it also
+/// serves any load with sender headers except DASH, since these hosts' players
+/// can't send them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StreamProxyMode {
     /// Loads keep their sender URLs.
@@ -240,6 +242,22 @@ pub enum SenderError {
     ReceiverUnavailable,
 }
 
+/// Sends the actor a message that carries its own reply channel and waits for
+/// the answer. `None` once the actor has stopped.
+async fn ask<T>(
+    actor: &mpsc::UnboundedSender<actor::Msg>,
+    message: impl FnOnce(oneshot::Sender<T>) -> actor::Msg,
+) -> Option<T> {
+    let (reply, answer) = oneshot::channel();
+    actor.send(message(reply)).ok()?;
+    answer.await.ok()
+}
+
+/// Milliseconds since the Unix epoch, as clients count time; 0 before it.
+pub(crate) fn epoch_ms(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
 /// A connection from an identified sender adapter. Dropping it releases
 /// its control of the current cast while playback continues.
 pub struct Sender {
@@ -251,19 +269,28 @@ impl Sender {
     /// Applies a transport command and queues its player effects before replying.
     /// Dropping the returned future does not retract a command already queued.
     pub async fn command(&self, command: SenderCommand) -> Result<(), SenderError> {
-        let (reply, result) = oneshot::channel();
-        self.actor
-            .send(actor::Msg::SenderCommand { id: self.id.clone(), command, reply })
-            .map_err(|_| SenderError::ReceiverUnavailable)?;
-        Ok(result.await.map_err(|_| SenderError::ReceiverUnavailable)??)
+        Ok(self.ask(|reply| actor::Msg::SenderCommand { id: self.id.clone(), command, reply }).await??)
     }
 
     /// Reads the shared player state. Sender discovery and wire encoding
     /// belong to each adapter.
     pub async fn status(&self) -> Result<PlaybackStatus, SenderError> {
-        let (reply, result) = oneshot::channel();
-        self.actor.send(actor::Msg::PlaybackStatus { reply }).map_err(|_| SenderError::ReceiverUnavailable)?;
-        result.await.map_err(|_| SenderError::ReceiverUnavailable)
+        self.ask(|reply| actor::Msg::PlaybackStatus { reply }).await
+    }
+
+    /// Sets the volume (0 to 100, capped). It belongs to the receiver, not the
+    /// cast, so any sender may change it, as over DLNA.
+    pub async fn set_volume(&self, volume: u8) -> Result<(), SenderError> {
+        self.ask(|reply| actor::Msg::SetVolume { volume, reply }).await
+    }
+
+    /// Reads the receiver's volume (0 to 100).
+    pub async fn volume(&self) -> Result<u8, SenderError> {
+        self.ask(|reply| actor::Msg::Volume { reply }).await
+    }
+
+    async fn ask<T>(&self, message: impl FnOnce(oneshot::Sender<T>) -> actor::Msg) -> Result<T, SenderError> {
+        ask(&self.actor, message).await.ok_or(SenderError::ReceiverUnavailable)
     }
 }
 
@@ -288,8 +315,7 @@ impl Handle {
     /// selected route. Keep dropping events from the old attempt.
     /// Returns false if the cast was stopped, replaced or closed first.
     pub async fn retry_route(&self, permit: castable_core::routing::RouteRetry) -> bool {
-        let (accepted, result) = oneshot::channel();
-        self.actor.send(actor::Msg::RetryRoute { permit, accepted }).is_ok() && result.await.unwrap_or(false)
+        ask(&self.actor, |accepted| actor::Msg::RetryRoute { permit, accepted }).await.unwrap_or(false)
     }
 
     /// Registers a playlist the receiver generated itself (ME-202) as the
@@ -332,16 +358,14 @@ impl Handle {
         playlists: &[GeneratedPlaylist],
         sources: &[GeneratedSource],
     ) -> Result<String, GeneratedRejection> {
-        let (reply, result) = oneshot::channel();
-        self.actor
-            .send(actor::Msg::ActivateGenerated {
-                playlist: playlist.to_owned(),
-                playlists: playlists.to_vec(),
-                sources: sources.to_vec(),
-                reply,
-            })
-            .map_err(|_| GeneratedRejection::Unavailable)?;
-        result.await.map_err(|_| GeneratedRejection::Unavailable)?
+        ask(&self.actor, |reply| actor::Msg::ActivateGenerated {
+            playlist: playlist.to_owned(),
+            playlists: playlists.to_vec(),
+            sources: sources.to_vec(),
+            reply,
+        })
+        .await
+        .unwrap_or(Err(GeneratedRejection::Unavailable))
     }
 
     /// A press on the receiver's own screen (a button, a TV remote, a key).

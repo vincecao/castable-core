@@ -31,6 +31,13 @@ pub enum Msg {
     PlaybackStatus {
         reply: oneshot::Sender<PlaybackStatus>,
     },
+    SetVolume {
+        volume: u8,
+        reply: oneshot::Sender<()>,
+    },
+    Volume {
+        reply: oneshot::Sender<u8>,
+    },
     SenderDisconnected {
         id: SenderId,
     },
@@ -208,6 +215,15 @@ impl Actor {
             }
             Msg::PlaybackStatus { reply } => {
                 let _ = reply.send(self.renderer.session().playback_status());
+            }
+            Msg::SetVolume { volume, reply } => {
+                tracing::info!(command = "volume", "sender control");
+                let changed = self.renderer.set_volume(volume);
+                self.apply(changed);
+                let _ = reply.send(());
+            }
+            Msg::Volume { reply } => {
+                let _ = reply.send(self.renderer.volume().0);
             }
             Msg::SenderDisconnected { id } => {
                 let reply = self.renderer.sender_disconnected(&id);
@@ -623,8 +639,7 @@ impl Actor {
         self.sleep_timer = Some(self.timers);
         let after = Duration::from_secs(u64::from(minutes) * 60);
         let ends = std::time::SystemTime::now() + after;
-        let ends_ms = ends.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        self.renderer.set_sleep_timer(Some(ends_ms));
+        self.renderer.set_sleep_timer(Some(crate::epoch_ms(ends)));
         let (timer, me) = (self.timers, self.me.clone());
         tokio::spawn(async move {
             tokio::time::sleep(after).await;
@@ -693,7 +708,8 @@ fn log_info(gen: u64, i: &castable_core::MediaInfo) {
 /// Turns the sender's page-link descriptor into the generated playlist load
 /// (ME-203): the loopback URL, the HLS MIME the player needs now that the URL
 /// has no suffix, and the extractor's title when the cast arrived without one.
-/// Everything else the sender said (artwork, subtitles, duration) is kept.
+/// Everything else the sender said (artwork, subtitles, duration) is kept, but
+/// for the headers: the proxy sends those.
 /// The replacement load: sender metadata, artwork, subtitles, timing and
 /// headers survive; only the URL/MIME become the generated playlist. The
 /// extractor's title fills an empty title rather than replacing the sender's;
@@ -702,6 +718,7 @@ fn enhanced_media(mut media: MediaDescriptor, url: String, mime: &str, title: Op
     let untitled = !has_usable_title(&media);
     let display_title = untitled.then(|| media.display_title());
     media.url = url;
+    media.headers.clear();
     media.mime = Some(mime.to_owned());
     if untitled {
         media.title = title.or(display_title);
@@ -716,11 +733,13 @@ fn has_usable_title(media: &MediaDescriptor) -> bool {
 /// Rewrites a proxied load without losing the metadata the direct URL
 /// implied. The fallback display title is materialized before the opaque
 /// bearer-token path replaces the sender URL, and the container MIME survives
-/// the loss of the original filename suffix.
+/// the loss of the original filename suffix. The proxy session already holds the
+/// headers, and some players refuse a load that carries any.
 fn rewrite_media_for_proxy(media: &mut castable_core::MediaDescriptor, proxy_url: String) {
     let canonical_mime = media.canonical_format_mime();
     let display_title = media.display_title();
     media.url = proxy_url;
+    media.headers.clear();
     if !has_usable_title(media) {
         media.title = Some(display_title);
     }
@@ -935,8 +954,10 @@ mod tests {
 
         let mut titled = castable_core::MediaDescriptor::video("https://media.example.com/other.mts");
         titled.title = Some("Sender Title".into());
+        titled.headers.insert("Referer".into(), "https://media.example.com/".into());
         rewrite_media_for_proxy(&mut titled, "http://127.0.0.1:49152/p/fedcba9876543210fedcba9876543210".into());
         assert_eq!(titled.title.as_deref(), Some("Sender Title"));
+        assert!(titled.headers.is_empty(), "the proxy sends the headers");
     }
 
     #[test]
@@ -1085,12 +1106,10 @@ mod tests {
             timers: 0,
             sleep_timer: None,
         };
-        actor.pending = Some(PendingLoad {
-            id: 1,
-            gen: castable_core::Gen(1),
-            media: castable_core::MediaDescriptor::video("https://media.example.com/watch/episode"),
-            task: tokio::spawn(async {}),
-        });
+        let mut page = castable_core::MediaDescriptor::video("https://media.example.com/watch/episode");
+        page.headers.insert("User-Agent".into(), "Sample/1.0".into());
+        actor.pending =
+            Some(PendingLoad { id: 1, gen: castable_core::Gen(1), media: page, task: tokio::spawn(async {}) });
 
         let enhanced = crate::enhance::Enhanced::Passthrough {
             title: None,
@@ -1107,6 +1126,7 @@ mod tests {
         assert!(proxy.owns(&media.url), "passthrough did not register an upstream session");
         assert_eq!(media.mime.as_deref(), Some("video/mp4"), "the file's own MIME, not the playlist one");
         assert_eq!(media.format(), Some("mp4"));
+        assert!(media.headers.is_empty(), "the proxy sends the headers");
     }
 
     #[tokio::test]
