@@ -2,12 +2,12 @@
 //!
 //! The host opts in by binding a listener and owns its lifetime and discovery.
 
-use crate::{Handle, MediaDescriptor, PlaybackStatus, Sender, SenderCommand, TransportState};
+use crate::{epoch_ms, Handle, MediaDescriptor, PlaybackStatus, Sender, SenderCommand, TransportState};
 use castable_core::admitted_header;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -105,7 +105,7 @@ async fn session(stream: TcpStream, sender: Sender) -> io::Result<()> {
                 }
                 let volume = sender.volume().await.map_err(io::Error::other)?;
                 if previous_volume != Some(volume) {
-                    let body = json!({ "generationTime": now_ms(), "volume": f64::from(volume) / 100.0 });
+                    let body = json!({ "generationTime": epoch_ms(SystemTime::now()), "volume": f64::from(volume) / 100.0 });
                     send(&mut writer, opcode::VOLUME_UPDATE, Some(body)).await?;
                     previous_volume = Some(volume);
                 }
@@ -232,10 +232,6 @@ async fn command(sender: &Sender, frame_opcode: u8, body: &[u8]) -> Result<(), S
     sender.command(command).await.map_err(|error| error.to_string())
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
-
 fn update(status: &PlaybackStatus) -> Value {
     let state = match status.state {
         TransportState::Playing => 1,
@@ -243,7 +239,7 @@ fn update(status: &PlaybackStatus) -> Value {
         TransportState::NoMediaPresent | TransportState::Stopped | TransportState::Transitioning => 0,
     };
     json!({
-        "generationTime": now_ms(),
+        "generationTime": epoch_ms(SystemTime::now()),
         "time": status.position.as_secs_f64(),
         "duration": status.duration.unwrap_or_default().as_secs_f64(),
         "state": state,

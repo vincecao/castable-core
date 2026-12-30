@@ -864,6 +864,34 @@ async fn a_taken_port_falls_back_to_a_free_one() {
     assert_ne!(rx.http_addr.port(), 0);
 }
 
+/// A player behind the proxy gets no headers, since the proxy sends them. DASH and
+/// hosts without the proxy keep the sender's URL and headers.
+#[tokio::test]
+async fn media_with_headers_goes_through_an_enabled_stream_proxy() {
+    use castable_net::StreamProxyMode::{Disabled, HlsAndMpegTs, MpegTsOnly};
+    for (mode, file, proxied) in [
+        (MpegTsOnly, "a.mp4", true),
+        (MpegTsOnly, "a.m3u8", true),
+        (HlsAndMpegTs, "a.mp3", true),
+        (HlsAndMpegTs, "a.mpd", false),
+        (Disabled, "a.mp4", false),
+    ] {
+        let mut config = local_config();
+        config.stream_proxy = mode;
+        let mut rx = castable_net::start(config).await.unwrap();
+        let url = format!("https://media.example.com/{file}");
+        let mut media = castable_net::MediaDescriptor::video(url.as_str());
+        media.headers.insert("Referer".into(), "https://media.example.com/".into());
+        rx.handle.replay(media);
+        let PlayerCommand::Load { media, .. } = next_command(&mut rx.commands).await else {
+            panic!("a replay loads its media");
+        };
+        assert_eq!(media.url != url, proxied, "{mode:?} {file}");
+        assert_eq!(media.headers.is_empty(), proxied, "{mode:?} {file}");
+        rx.handle.shutdown().await;
+    }
+}
+
 /// With the stream proxy on, a labelled TS cast reaches the player as a
 /// loopback URL that answers CORS preflight, and Close revokes its token.
 /// An MP4 cast is handed over untouched.

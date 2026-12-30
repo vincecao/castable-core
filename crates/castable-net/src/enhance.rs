@@ -379,7 +379,7 @@ fn codec_rank(family: CodecFamily) -> u8 {
 /// identity, and the enhancement applies only to links explicitly given as
 /// pages.
 pub fn is_page_link(media: &MediaDescriptor) -> bool {
-    media.kind == castable_core::MediaKind::Video && !media.is_live() && media.format().is_none()
+    media.kind == castable_core::MediaKind::Video && !media.is_live() && !media.names_playable_media()
 }
 
 /// What a successful enhancement hands the actor. Registration is deliberately
@@ -1975,6 +1975,11 @@ mod tests {
             "https://media.example.com/watch/episode",
             Some("video/mp4".into())
         )));
+        let labelled = |mime: &str| {
+            MediaDescriptor::from_url_and_mime("https://media.example.com/watch/episode", Some(mime.into()))
+        };
+        assert!(!is_page_link(&labelled("video/ogg")), "a format without a name here is still a file");
+        assert!(is_page_link(&labelled("video/*")), "a wildcard says nothing about the link");
         let mut live = MediaDescriptor::video("https://media.example.com/watch/live");
         live.delivery = Delivery::Live;
         assert!(!is_page_link(&live));

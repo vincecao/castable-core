@@ -465,8 +465,8 @@ generation, the same commands; only the URL in a `Load` differs, plus the MIME t
 URL implied, so a proxied load also keeps
 signed sender URLs out of player-side logs and diagnostics.
 
-While the mode isn't `Disabled`, a load with sender headers also goes through the proxy whatever its
-format, because these players can't send them (AVFoundation refuses such a load outright). The proxy
+While the mode isn't `Disabled`, a load with sender headers that names video or audio also goes
+through the proxy, even in a format the mode leaves alone, because these players can't send them (AVFoundation refuses such a load outright). The proxy
 sends them, so the rewritten `Load` carries none. DASH is the exception: the proxy doesn't rewrite its
 manifests, so their relative links would break; it goes to the player as it came, headers included.
 

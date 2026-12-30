@@ -639,8 +639,7 @@ impl Actor {
         self.sleep_timer = Some(self.timers);
         let after = Duration::from_secs(u64::from(minutes) * 60);
         let ends = std::time::SystemTime::now() + after;
-        let ends_ms = ends.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        self.renderer.set_sleep_timer(Some(ends_ms));
+        self.renderer.set_sleep_timer(Some(crate::epoch_ms(ends)));
         let (timer, me) = (self.timers, self.me.clone());
         tokio::spawn(async move {
             tokio::time::sleep(after).await;
@@ -1107,12 +1106,10 @@ mod tests {
             timers: 0,
             sleep_timer: None,
         };
-        actor.pending = Some(PendingLoad {
-            id: 1,
-            gen: castable_core::Gen(1),
-            media: castable_core::MediaDescriptor::video("https://media.example.com/watch/episode"),
-            task: tokio::spawn(async {}),
-        });
+        let mut page = castable_core::MediaDescriptor::video("https://media.example.com/watch/episode");
+        page.headers.insert("User-Agent".into(), "Sample/1.0".into());
+        actor.pending =
+            Some(PendingLoad { id: 1, gen: castable_core::Gen(1), media: page, task: tokio::spawn(async {}) });
 
         let enhanced = crate::enhance::Enhanced::Passthrough {
             title: None,
@@ -1129,6 +1126,7 @@ mod tests {
         assert!(proxy.owns(&media.url), "passthrough did not register an upstream session");
         assert_eq!(media.mime.as_deref(), Some("video/mp4"), "the file's own MIME, not the playlist one");
         assert_eq!(media.format(), Some("mp4"));
+        assert!(media.headers.is_empty(), "the proxy sends the headers");
     }
 
     #[tokio::test]
