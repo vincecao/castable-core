@@ -883,6 +883,15 @@ mod tests {
         );
     }
 
+    /// An embedded mpv's first position may be the previous cast's.
+    #[test]
+    fn only_an_external_mpvs_position_counts_as_a_missed_load() {
+        let position = json!({"event": "property-change", "name": "time-pos", "data": 0.5});
+        assert!(missed_load(&position, OnReplace::Quit, false));
+        assert!(!missed_load(&position, OnReplace::KeepRunning, false));
+        assert!(!missed_load(&position, OnReplace::Quit, true), "already loaded");
+    }
+
     /// What mpv sends a client that connects after the file loaded: the current
     /// values, in the order observed, and no `file-loaded`.
     #[cfg(unix)]
