@@ -39,21 +39,26 @@ pub fn descriptor_from(uri: &str, metadata: Option<&str>) -> MediaDescriptor {
     };
     media.poster_url = distinct_poster("posterURI").or_else(|| distinct_poster("poster"));
     // protocolInfo is "http-get:*:<mime>:<dlna flags>"
-    let res = item
-        .children
-        .iter()
-        .find(|c| c.name.eq_ignore_ascii_case("res") && c.text.trim() == uri)
-        .or_else(|| item.child("res"));
+    let resources = || item.children.iter().filter(|c| c.name.eq_ignore_ascii_case("res"));
+    let same_url = |text: &str| base.is_some() && url::Url::parse(text).ok() == base;
+    let cast_resource =
+        resources().find(|c| c.text.trim() == uri).or_else(|| resources().find(|c| same_url(c.text.trim())));
+    let res = cast_resource.or_else(|| item.child("res"));
     if let Some(mime) = res.and_then(|r| r.attr("protocolInfo")).and_then(|p| p.split(':').nth(2)).filter(|m| *m != "*")
     {
         media.mime = Some(mime.to_string());
     }
-    // The sender declares this: keep only a plausible length.
-    if let Some(duration) =
-        res.and_then(|r| r.attr("duration")).and_then(parse_hms).filter(|d| *d <= MAX_DECLARED_DURATION)
-    {
-        media.duration = Some(duration);
-    }
+    // The sender declares this: keep only a plausible length. Where no resource is the one cast,
+    // the first may be a preview of it: believe a length only if none says otherwise.
+    let declared =
+        |r: &crate::xml::Element| r.attr("duration").and_then(parse_hms).filter(|d| *d <= MAX_DECLARED_DURATION);
+    media.duration = match cast_resource {
+        Some(resource) => declared(resource),
+        None => {
+            let mut lengths = resources().filter_map(declared);
+            lengths.next().filter(|first| lengths.all(|length| length == *first))
+        }
+    };
     let class = item.child_text("class").unwrap_or_default();
     media.kind = if class.contains("audioItem") {
         MediaKind::Audio
@@ -187,6 +192,21 @@ mod tests {
         assert_eq!(m.mime.as_deref(), Some("application/vnd.apple.mpegurl"));
         let m = descriptor_from("https://media.example.com/song.mp3", Some("<not xml"));
         assert_eq!(m.kind, MediaKind::Audio);
+    }
+
+    #[test]
+    fn the_duration_is_the_cast_resources_own() {
+        let secs = |s| Some(std::time::Duration::from_secs(s));
+        let didl = r#"<DIDL-Lite><item><res duration="0:00:30">http://media.example.com/preview.mp4</res><res duration="0:25:00">http://media.example.com/e1.mp4</res></item></DIDL-Lite>"#;
+        for uri in
+            ["http://media.example.com/e1.mp4", "http://media.example.com:80/e1.mp4", "HTTP://MEDIA.example.com/e1.mp4"]
+        {
+            assert_eq!(descriptor_from(uri, Some(didl)).duration, secs(1500), "{uri}");
+        }
+        // None of them is what was cast, and they disagree.
+        assert_eq!(descriptor_from("http://media.example.com/other.mp4", Some(didl)).duration, None);
+        let agree = didl.replace("0:00:30", "0:25:00");
+        assert_eq!(descriptor_from("http://media.example.com/other.mp4", Some(&agree)).duration, secs(1500));
     }
 
     #[test]
