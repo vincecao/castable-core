@@ -436,6 +436,13 @@ async fn run(
                 if event == Some("property-change") && msg["name"] == "time-pos" {
                     position = seconds(&msg["data"]);
                 }
+                if event == Some("file-loaded") {
+                    // mpv may have reported these before the load and doesn't repeat an unchanged value.
+                    for (request, name) in SEEKABILITY_QUERIES {
+                        let query = format!(r#"{{"command":["get_property","{name}"],"request_id":{request}}}"#);
+                        let _ = write.write_all(format!("{query}\n").as_bytes()).await;
+                    }
+                }
                 if let Some(seekable) = seeking.observe(&msg) {
                     emit(PlayerEvent::Seekability { gen, seekable });
                 }
@@ -629,11 +636,14 @@ fn tracks(list: &[serde_json::Value]) -> Vec<MediaTrack> {
         .collect()
 }
 
+/// Asked once a file has loaded, by request ID; the answers feed [`Seekability`].
+const SEEKABILITY_QUERIES: [(i64, &str); 2] = [(7, "seekable"), (8, "partially-seekable")];
+
 /// Whether the loaded file supports an absolute seek, from mpv's `seekable` and `partially-seekable`.
 #[derive(Default)]
 struct Seekability {
     /// A shared mpv replays the previous file's values when we start observing, so
-    /// only property changes after this file's `file-loaded` describe this cast.
+    /// only what it says after this file's `file-loaded` describes this cast.
     loaded: bool,
     seekable: Option<bool>,
     cache_only: Option<bool>,
@@ -642,19 +652,22 @@ struct Seekability {
 
 impl Seekability {
     fn observe(&mut self, msg: &serde_json::Value) -> Option<bool> {
-        match msg["event"].as_str()? {
-            "file-loaded" => {
+        let name = match msg["event"].as_str() {
+            Some("file-loaded") => {
                 *self = Self { loaded: true, ..Self::default() };
                 return None;
             }
-            "end-file" => {
+            Some("end-file") => {
                 *self = Self::default();
                 return None;
             }
-            "property-change" if self.loaded => {}
+            Some("property-change") if self.loaded => msg["name"].as_str()?,
+            None if self.loaded && msg["error"] == "success" => {
+                SEEKABILITY_QUERIES.iter().find(|(request, _)| msg["request_id"] == *request)?.1
+            }
             _ => return None,
-        }
-        match msg["name"].as_str()? {
+        };
+        match name {
             "seekable" => self.seekable = msg["data"].as_bool(),
             "partially-seekable" => self.cache_only = msg["data"].as_bool(),
             _ => return None,
@@ -919,6 +932,47 @@ mod tests {
         assert_eq!(next().await, PlayerEvent::Seekability { gen: Gen(1), seekable: true });
         session.abort();
         let _ = std::fs::remove_file(socket);
+    }
+
+    /// mpv can report what it knows of a file before `file-loaded`, and doesn't repeat it after.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn seekability_reported_before_the_load_is_kept() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for (seekable, cache_only, full) in [(false, false, false), (true, true, false), (true, false, true)] {
+            let socket = endpoint(&format!("early-{seekable}-{cache_only}")).unwrap();
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let (_controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+            let emit: EventSink = Arc::new(move |event| drop(events.send(event)));
+            let session = tokio::spawn(session_with_events(Gen(1), socket.clone(), controls_rx, emit, Tail::default()));
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut mpv) = stream.into_split();
+            tokio::spawn(async move {
+                for (name, data) in [("seekable", seekable), ("partially-seekable", cache_only)] {
+                    let line = json!({"event": "property-change", "name": name, "data": data});
+                    mpv.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                }
+                mpv.write_all(b"{\"event\":\"file-loaded\"}\n").await.unwrap();
+                // Then only answers, as mpv does.
+                let mut asked = BufReader::new(read).lines();
+                while let Ok(Some(line)) = asked.next_line().await {
+                    let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let data = match line["command"][1].as_str() {
+                        Some("seekable") => seekable,
+                        Some("partially-seekable") => cache_only,
+                        _ => continue,
+                    };
+                    let reply = json!({"request_id": line["request_id"], "error": "success", "data": data});
+                    mpv.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+            });
+            let mut next = async || tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.unwrap().unwrap();
+            assert_eq!(next().await, PlayerEvent::Loaded { gen: Gen(1), duration: None });
+            assert_eq!(next().await, PlayerEvent::Seekability { gen: Gen(1), seekable: full });
+            session.abort();
+            let _ = std::fs::remove_file(socket);
+        }
     }
 
     #[cfg(unix)]
