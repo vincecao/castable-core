@@ -299,6 +299,8 @@ export interface MediaInfo {
     sampleRateHz?: number;
     channels?: number;
     bitrateBps?: number;
+    /** The picture plays without this sound: the device has no decoder for it. */
+    silent?: boolean;
   };
 }
 

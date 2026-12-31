@@ -639,5 +639,40 @@ export const views = [
     "title": "Example Film",
     "transportState": "PLAYING",
     "volume": 50
+  },
+  {
+    "durationSecs": 5400.0,
+    "format": "matroska",
+    "gen": 5,
+    "info": {
+      "audio": {
+        "channels": 6,
+        "codec": "dts",
+        "silent": true
+      },
+      "video": {
+        "codec": "h264",
+        "fps": 23.976,
+        "height": 1080,
+        "width": 1920
+      }
+    },
+    "media": {
+      "delivery": {
+        "type": "onDemand"
+      },
+      "kind": "video",
+      "title": "Example Concert",
+      "url": "http://192.0.2.10/concert.mkv"
+    },
+    "muted": false,
+    "phase": "loaded",
+    "playback": "playing",
+    "positionSecs": 0.0,
+    "qualityLabel": "1080p",
+    "rate": 1.0,
+    "title": "Example Concert",
+    "transportState": "PLAYING",
+    "volume": 50
   }
 ] as const satisfies readonly ReceiverView[];

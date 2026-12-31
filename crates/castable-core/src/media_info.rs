@@ -43,6 +43,11 @@ pub struct AudioInfo {
     pub channels: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_bps: Option<u64>,
+    /// Whether the picture plays without this sound, because the device has no
+    /// decoder for it. A player that can tell says so either way: a later
+    /// `false`, for another track, takes a `true` back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -84,7 +89,7 @@ impl MediaInfo {
         }
         if let Some(a) = &newer.audio {
             let old = self.audio.get_or_insert_with(AudioInfo::default);
-            take_newer!(old, a, codec, sample_rate_hz, channels, bitrate_bps);
+            take_newer!(old, a, codec, sample_rate_hz, channels, bitrate_bps, silent);
         }
     }
 
@@ -260,8 +265,22 @@ mod tests {
                 sample_rate_hz: Some(48_000),
                 channels: Some(2),
                 bitrate_bps: Some(128_000),
+                silent: None,
             }),
         }
+    }
+
+    #[test]
+    fn sound_the_device_cannot_play_is_named_until_another_track_plays() {
+        let sound = |json: &str| serde_json::from_str::<MediaInfo>(json).unwrap();
+        let mut info = sound(r#"{"audio":{"codec":"dts","silent":true}}"#);
+        let bitrate = sound(r#"{"audio":{"bitrateBps":1500000}}"#);
+        info.merge(&bitrate);
+        assert_eq!(info.audio.as_ref().unwrap().silent, Some(true), "a report about something else keeps it");
+        let before = info.clone();
+        info.merge(&sound(r#"{"audio":{"codec":"aac","silent":false}}"#));
+        assert_eq!(info.audio.as_ref().unwrap().silent, Some(false));
+        assert!(info.differs_notably(&before));
     }
 
     #[test]
