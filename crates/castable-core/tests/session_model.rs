@@ -22,11 +22,16 @@ struct FakePlayer {
     loading: Option<Gen>,
     shown: Option<Gen>,
     playing: bool,
+    /// It stands at the end, where pressing Play does nothing until it is sent elsewhere.
+    at_end: bool,
     issued: Vec<Gen>,
 }
 
 impl FakePlayer {
     fn apply(&mut self, cmd: &PlayerCommand) {
+        if !matches!(cmd, PlayerCommand::Play | PlayerCommand::Pause) {
+            self.at_end = false;
+        }
         match cmd {
             PlayerCommand::Load { gen, .. } => {
                 self.loading = Some(*gen);
@@ -36,7 +41,7 @@ impl FakePlayer {
             }
             PlayerCommand::Play => {
                 assert!(self.shown.is_some(), "Play sent with nothing loaded");
-                self.playing = true;
+                self.playing = !self.at_end;
             }
             PlayerCommand::Pause => self.playing = false,
             PlayerCommand::Close => {
@@ -71,7 +76,11 @@ impl FakePlayer {
                 self.shown = None;
                 self.playing = false;
             }
-            PlayerEvent::Ended { gen } if self.shown == Some(*gen) && self.playing => self.playing = false,
+            // Also while paused: a seek to the end, or a Pause that crossed it.
+            PlayerEvent::Ended { gen } if self.shown == Some(*gen) => {
+                self.playing = false;
+                self.at_end = true;
+            }
             PlayerEvent::Closed { gen } if self.shown == Some(*gen) || self.loading == Some(*gen) => {
                 *self = FakePlayer { issued: std::mem::take(&mut self.issued), ..FakePlayer::default() };
             }
@@ -642,6 +651,31 @@ fn the_end_of_a_video_also_stops_the_player() {
     assert_eq!(out.commands, vec![PlayerCommand::Stop]);
     assert_eq!(w.session.transport_state(), TransportState::Stopped);
     w.player.playing = false;
+}
+
+#[test]
+fn a_video_that_ends_while_paused_plays_again_from_the_start() {
+    // A Pause crosses the end of the video, or a paused video is sought to its end.
+    // The player stands at the end, where Play alone does nothing.
+    let mut w = replay(vec![
+        cast("https://media.example.com/1.mp4"),
+        sender(SenderCommand::Play),
+        loaded(1),
+        sender(SenderCommand::Pause),
+        sender(SenderCommand::Seek { to: Duration::from_secs(60) }),
+        TestInput::Player(PlayerEvent::Ended { gen: Gen(1) }),
+    ]);
+    assert_eq!(w.session.transport_state(), TransportState::PausedPlayback, "a pause stays a pause");
+    let out = w.send(sender(SenderCommand::Play)).unwrap();
+    assert_eq!(out.commands, [PlayerCommand::Seek { to: Duration::ZERO }, PlayerCommand::Play]);
+    assert_eq!(w.session.cast().unwrap().position, Duration::ZERO);
+    assert_eq!(w.broken_rule(), None);
+
+    // Sought away from the end first, it plays from there.
+    w.send(sender(SenderCommand::Pause)).unwrap();
+    w.send(TestInput::Player(PlayerEvent::Ended { gen: Gen(1) })).unwrap();
+    w.send(sender(SenderCommand::Seek { to: Duration::from_secs(5) })).unwrap();
+    assert_eq!(w.send(sender(SenderCommand::Play)).unwrap().commands, [PlayerCommand::Play]);
 }
 
 // ---- Exhaustive check, like TLC but over the real code ----

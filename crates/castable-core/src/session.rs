@@ -70,6 +70,9 @@ pub struct Cast {
     pub position: Duration,
     pub duration: Option<Duration>,
     start: Start,
+    /// The player reached the end while it wasn't playing: a Pause crossed the end,
+    /// or a seek went there. Its Play does nothing from there.
+    at_end: bool,
     unseekable: bool,
     buffered_seek_ranges: Vec<BufferedRange>,
     buffered_seek_pending: Option<BufferedSeek>,
@@ -805,6 +808,7 @@ impl Phase {
             position: Duration::ZERO,
             duration: None,
             start: Start::Open,
+            at_end: false,
             unseekable: false,
             buffered_seek_ranges: Vec::new(),
             buffered_seek_pending: None,
@@ -831,6 +835,14 @@ impl Phase {
             // Play: during loading it is remembered; after a failure it retries.
             (Phase::Loading { cast, restore_tracks, .. }, S::Play) => {
                 ok((Phase::Loading { cast, then: AfterLoad::Play, restore_tracks }, vec![]))
+            }
+            // Paused at the very end: play it again, as after an ordinary end.
+            (Phase::Loaded { mut cast, .. }, S::Play) if cast.at_end => {
+                cast.at_end = false;
+                cast.position = Duration::ZERO;
+                cast.start = Start::Chosen;
+                let commands = vec![P::Seek { to: Duration::ZERO }, P::Play];
+                ok((Phase::Loaded { cast, playback: Playback::Playing }, commands))
             }
             (Phase::Loaded { cast, playback }, S::Play) => {
                 let commands = if playback == Playback::Playing { vec![] } else { vec![P::Play] };
@@ -885,11 +897,14 @@ impl Phase {
                 ok((Phase::Unloaded { cast, why: Unloaded::StoppedWhileLoading }, vec![P::Stop]))
             }
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
+                // Sought to its end while stopped, it still has to go back.
+                let rewound = playback == Playback::Stopped && !cast.at_end;
+                cast.at_end = false;
                 cast.position = Duration::ZERO;
                 cast.start = Start::Chosen;
                 cast.buffered_seek_pending = None;
                 cast.download_bps = None;
-                let commands = if playback == Playback::Stopped { vec![] } else { vec![P::Stop] };
+                let commands = if rewound { vec![] } else { vec![P::Stop] };
                 ok((Phase::Loaded { cast, playback: Playback::Stopped }, commands))
             }
             (phase @ Phase::Unloaded { .. }, S::Stop) => ok((phase, vec![])),
@@ -907,6 +922,7 @@ impl Phase {
                 (phase, Err(PlaybackError::SeekOutOfRange))
             }
             (Phase::Loaded { mut cast, playback }, S::Seek { to }) => {
+                cast.at_end = false;
                 cast.position = to;
                 cast.start = Start::Chosen;
                 ok((Phase::Loaded { cast, playback }, vec![P::Seek { to }]))
@@ -941,6 +957,7 @@ impl Phase {
                     && from != to
                     && cast.buffered_ranges().iter().any(|range| range.contains(from) && range.contains(to))
                 {
+                    cast.at_end = false;
                     cast.start = Start::Chosen;
                     cast.buffered_seek_serial += 1;
                     let id = cast.buffered_seek_serial;
@@ -1096,6 +1113,10 @@ impl Phase {
                 cast.buffered_seek_pending = None;
                 cast.download_bps = None;
                 (Phase::Loaded { cast, playback: Playback::Stopped }, vec![PlayerCommand::Stop])
+            }
+            (Phase::Loaded { mut cast, playback }, PlayerEvent::Ended { .. }) => {
+                cast.at_end = true;
+                (Phase::Loaded { cast, playback }, vec![])
             }
             // Facts about the media: kept with the cast, no state change.
             (Phase::Loading { mut cast, then, restore_tracks }, PlayerEvent::Info { info, .. }) => {
