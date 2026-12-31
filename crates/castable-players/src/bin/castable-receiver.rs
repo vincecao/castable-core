@@ -346,9 +346,9 @@ async fn main() -> std::io::Result<()> {
         println!("\n  \"{name}\" is ready. Open a cast app on a phone on the same Wi-Fi and pick it.\n");
     }
 
-    // Ctrl-C, or with `--control stdin` the front end closing its input (how
-    // the CLI stops it on Windows, where it can't send Ctrl-C): either way the
-    // receiver says goodbye on the network and closes its player.
+    // Ctrl-C, a service manager's SIGTERM, or with `--control stdin` the front end
+    // closing its input (how the CLI stops it on Windows, where it can't send Ctrl-C):
+    // each way the receiver says goodbye on the network and closes its player.
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
     if control_stdin {
         let handle = rx.handle.clone();
@@ -360,6 +360,7 @@ async fn main() -> std::io::Result<()> {
     castable_net::run(rx, backend, async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
+            () = terminated() => {}
             Ok(()) = closed_rx => tracing::info!("control input closed: stopping"),
         }
     })
@@ -367,6 +368,16 @@ async fn main() -> std::io::Result<()> {
     // The players are closed now: their sockets' folder goes too.
     castable_players::mpv::remove_private_dir();
     Ok(())
+}
+
+/// Resolves on SIGTERM. Where there is none, or it can't be heard, never.
+async fn terminated() {
+    #[cfg(unix)]
+    if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        signal.recv().await;
+        return;
+    }
+    std::future::pending().await
 }
 
 /// `--control stdin`, for a front end such as the CLI's status screen. Each
