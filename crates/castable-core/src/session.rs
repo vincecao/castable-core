@@ -51,6 +51,9 @@ struct BufferedSeek {
     target: Option<Duration>,
 }
 
+/// Position reports that may still be on their way when the player is sent elsewhere.
+const LATE_REPORTS: u8 = 2;
+
 /// Where this load starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
@@ -73,6 +76,8 @@ pub struct Cast {
     /// The player reached the end while it wasn't playing: a Pause crossed the end,
     /// or a seek went there. Its Play does nothing from there.
     at_end: bool,
+    /// How many more reports from elsewhere count as late, after the player was sent to `position`.
+    late_reports: u8,
     unseekable: bool,
     buffered_seek_ranges: Vec<BufferedRange>,
     buffered_seek_pending: Option<BufferedSeek>,
@@ -93,12 +98,32 @@ impl Cast {
         !self.unseekable && !self.media.is_live()
     }
 
+    /// The player is being sent to `position`.
+    fn go_to(&mut self, position: Duration) {
+        self.position = position;
+        self.at_end = false;
+        self.late_reports = LATE_REPORTS;
+    }
+
+    /// Takes in where the player says it is, unless that is from before it was last sent
+    /// elsewhere. A player that couldn't go there repeats itself, and is believed.
+    fn moved_to(&mut self, position: Duration) {
+        let sent_to = self.position;
+        let arrived = position + Duration::from_secs(1) >= sent_to && position <= sent_to + Duration::from_secs(3);
+        if self.late_reports > 0 && !arrived {
+            self.late_reports -= 1;
+        } else {
+            self.late_reports = 0;
+            self.position = position;
+        }
+    }
+
     /// Continues an unfinished video once its length, part of recognising it,
     /// is known. Whether it did: the player must then seek to `position`.
     fn resume(&mut self, points: &[ResumePoint]) -> bool {
         let (Start::Open, Some(length)) = (self.start, self.duration) else { return false };
         let Some(at) = resume::find(points, &self.media, length) else { return false };
-        self.position = at;
+        self.go_to(at);
         self.start = Start::Resumed(at);
         true
     }
@@ -809,6 +834,7 @@ impl Phase {
             duration: None,
             start: Start::Open,
             at_end: false,
+            late_reports: 0,
             unseekable: false,
             buffered_seek_ranges: Vec::new(),
             buffered_seek_pending: None,
@@ -838,8 +864,7 @@ impl Phase {
             }
             // Paused at the very end: play it again, as after an ordinary end.
             (Phase::Loaded { mut cast, .. }, S::Play) if cast.at_end => {
-                cast.at_end = false;
-                cast.position = Duration::ZERO;
+                cast.go_to(Duration::ZERO);
                 cast.start = Start::Chosen;
                 let commands = vec![P::Seek { to: Duration::ZERO }, P::Play];
                 ok((Phase::Loaded { cast, playback: Playback::Playing }, commands))
@@ -899,8 +924,7 @@ impl Phase {
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
                 // Sought to its end while stopped, it still has to go back.
                 let rewound = playback == Playback::Stopped && !cast.at_end;
-                cast.at_end = false;
-                cast.position = Duration::ZERO;
+                cast.go_to(Duration::ZERO);
                 cast.start = Start::Chosen;
                 cast.buffered_seek_pending = None;
                 cast.download_bps = None;
@@ -922,8 +946,7 @@ impl Phase {
                 (phase, Err(PlaybackError::SeekOutOfRange))
             }
             (Phase::Loaded { mut cast, playback }, S::Seek { to }) => {
-                cast.at_end = false;
-                cast.position = to;
+                cast.go_to(to);
                 cast.start = Start::Chosen;
                 ok((Phase::Loaded { cast, playback }, vec![P::Seek { to }]))
             }
@@ -1004,6 +1027,7 @@ impl Phase {
                 cast.resume(resume_points);
                 let mut commands = Vec::new();
                 if cast.position > Duration::ZERO {
+                    cast.go_to(cast.position);
                     commands.push(PlayerCommand::Seek { to: cast.position });
                 }
                 // Restore the saved choices after loading. The player may have
@@ -1037,7 +1061,7 @@ impl Phase {
             }
             (Phase::Loaded { mut cast, playback }, PlayerEvent::Progress { position, duration, .. }) => {
                 let length_was_unknown = cast.duration.is_none();
-                cast.position = position;
+                cast.moved_to(position);
                 if cast.can_seek() {
                     cast.duration = known(duration).or(cast.duration);
                 }
@@ -1068,6 +1092,8 @@ impl Phase {
                     cast.buffered_seek_ranges.clear();
                     cast.buffered_seek_pending = None;
                 } else {
+                    // A seek sent before may never land: believe the next report.
+                    cast.late_reports = 0;
                     cast.duration = None;
                     // Players can report this after loading: a seek to the
                     // stored point can't be relied on, so don't claim it.
@@ -1100,6 +1126,7 @@ impl Phase {
                             range.contains(seek.from) && range.contains(target) && range.contains(position)
                         }) {
                             cast.position = position;
+                            cast.late_reports = 0;
                         }
                     }
                 }
@@ -1108,7 +1135,7 @@ impl Phase {
             // Stop too: a Play sent just before the end can reach the player
             // after it, and a browser restarts an ended video on play().
             (Phase::Loaded { mut cast, playback: Playback::Playing }, PlayerEvent::Ended { .. }) => {
-                cast.position = Duration::ZERO;
+                cast.go_to(Duration::ZERO);
                 cast.start = Start::Chosen;
                 cast.buffered_seek_pending = None;
                 cast.download_bps = None;
