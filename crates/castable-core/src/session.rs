@@ -498,9 +498,9 @@ pub enum PlayerCommand {
     Play,
     Pause,
     Stop,
-    /// The cast is over (the screen went back to waiting): release the media source, since a
-    /// sender `Stop` rewinds and keeps it loaded. Always follows a `Stop`; players with nothing
-    /// to release ignore it.
+    /// Nothing stays loaded (the screen went back to waiting, or a `Stop` cancelled the load):
+    /// release the media source, since a sender `Stop` alone rewinds and keeps it loaded. Always
+    /// follows a `Stop`; players with nothing to release ignore it.
     Close,
     Seek {
         #[serde(rename = "toSecs", with = "crate::time::secs")]
@@ -882,7 +882,9 @@ impl Phase {
             // position: a later Play reloads from the start, and so says the status.
             (Phase::Loading { mut cast, .. }, S::Stop) => {
                 cast.position = Duration::ZERO;
-                ok((Phase::Unloaded { cast, why: Unloaded::StoppedWhileLoading }, vec![P::Stop]))
+                // Close too: the player may have finished loading just before this Stop, and
+                // would then keep the media, and its download, for a cast that has none loaded.
+                ok((Phase::Unloaded { cast, why: Unloaded::StoppedWhileLoading }, vec![P::Stop, P::Close]))
             }
             (Phase::Loaded { mut cast, playback }, S::Stop) => {
                 cast.position = Duration::ZERO;

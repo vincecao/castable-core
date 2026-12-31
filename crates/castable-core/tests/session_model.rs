@@ -634,6 +634,17 @@ fn play_after_the_player_closed_loads_again() {
 }
 
 #[test]
+fn stopping_a_load_also_releases_the_player() {
+    // The player can finish loading just before the Stop reaches it. Told only to stop,
+    // it would rewind and keep the media (and its download) for a cast with nothing loaded.
+    let mut w = replay(vec![cast("https://media.example.com/1.mp4"), sender(SenderCommand::Play)]);
+    let out = w.send(sender(SenderCommand::Stop)).unwrap();
+    assert_eq!(out.commands, [PlayerCommand::Stop, PlayerCommand::Close]);
+    w.send(loaded(1)).unwrap();
+    assert_eq!(w.session.transport_state(), TransportState::Stopped);
+}
+
+#[test]
 fn the_end_of_a_video_also_stops_the_player() {
     // A Play sent just before the end can reach the player after it (and a
     // browser restarts an ended video on play()): the core sends Stop on Ended.
