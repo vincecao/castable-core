@@ -115,6 +115,22 @@ fn views() -> String {
         s.handle(input).unwrap();
     }
     out.push(screen(&s, 50, false, None));
+    // The picture plays, but the device has no decoder for the sound.
+    let mut silent = MediaDescriptor::video("http://192.0.2.10/concert.mkv");
+    silent.title = Some("Example Concert".into());
+    let sound = AudioInfo { codec: Some("dts".into()), channels: Some(6), silent: Some(true), ..Default::default() };
+    for input in [
+        anonymous_sender(SenderCommand::SetUri(silent)),
+        anonymous_sender(SenderCommand::Play),
+        Input::Player(PlayerEvent::Loaded { gen: Gen(5), duration: Some(Duration::from_secs(5400)) }),
+        Input::Player(PlayerEvent::Info {
+            gen: Gen(5),
+            info: Box::new(MediaInfo { video: sample_info().video, audio: Some(sound), ..Default::default() }),
+        }),
+    ] {
+        s.handle(input).unwrap();
+    }
+    out.push(screen(&s, 50, false, None));
     serde_json::to_string_pretty(&out).unwrap()
 }
 
