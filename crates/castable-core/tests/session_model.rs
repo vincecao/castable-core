@@ -678,6 +678,54 @@ fn a_video_that_ends_while_paused_plays_again_from_the_start() {
     assert_eq!(w.send(sender(SenderCommand::Play)).unwrap().commands, [PlayerCommand::Play]);
 }
 
+// ---- Position reports that were on their way when the position changed ----
+
+fn at(gen: u64, secs: u64) -> TestInput {
+    TestInput::Player(PlayerEvent::Progress { gen: Gen(gen), position: Duration::from_secs(secs), duration: None })
+}
+
+fn position(w: &World) -> u64 {
+    w.session.playback_status().position.as_secs()
+}
+
+#[test]
+fn a_late_report_does_not_undo_a_seek_a_stop_or_the_end() {
+    let seek = |to| sender(SenderCommand::Seek { to: Duration::from_secs(to) });
+    let mut w =
+        replay(vec![cast("https://media.example.com/1.mp4"), sender(SenderCommand::Play), loaded(1), at(1, 30)]);
+    // Scrubbing: the report of an earlier seek arrives after the next one was sent.
+    for input in [seek(7), seek(12), at(1, 7)] {
+        w.send(input).unwrap();
+    }
+    assert_eq!(position(&w), 12);
+    w.send(at(1, 13)).unwrap();
+    assert_eq!(position(&w), 13, "it landed, and reports count again");
+    w.send(at(1, 14)).unwrap();
+    assert_eq!(position(&w), 14);
+
+    w.send(sender(SenderCommand::Stop)).unwrap();
+    w.send(at(1, 15)).unwrap();
+    assert_eq!(position(&w), 0, "a stopped video is at its start");
+    w.send(sender(SenderCommand::Play)).unwrap();
+    w.send(at(1, 1)).unwrap();
+    assert_eq!(position(&w), 1);
+
+    w.send(TestInput::Player(PlayerEvent::Ended { gen: Gen(1) })).unwrap();
+    w.send(at(1, 59)).unwrap();
+    assert_eq!(position(&w), 0);
+}
+
+#[test]
+fn a_player_that_lands_elsewhere_is_believed() {
+    // Not every source can go exactly where it was sent. Two reports, and the phone hears where it is.
+    let mut w = replay(vec![cast("https://media.example.com/1.mp4"), sender(SenderCommand::Play), loaded(1)]);
+    w.send(sender(SenderCommand::Seek { to: Duration::from_secs(40) })).unwrap();
+    for (report, shown) in [(20, 40), (21, 40), (22, 22), (23, 23)] {
+        w.send(at(1, report)).unwrap();
+        assert_eq!(position(&w), shown);
+    }
+}
+
 // ---- Exhaustive check, like TLC but over the real code ----
 
 #[test]
