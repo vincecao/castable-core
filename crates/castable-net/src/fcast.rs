@@ -21,6 +21,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(500);
 const PING_AFTER: Duration = Duration::from_secs(3);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Failed accepts in a row before the listener itself counts as broken: a phone that
+/// takes the socket back while the app sleeps can report the same error forever.
+const ACCEPT_FAILURES: u32 = 10;
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
 mod opcode {
     pub const PLAY: u8 = 1;
@@ -38,14 +42,34 @@ mod opcode {
     pub const PONG: u8 = 13;
 }
 
+/// Whether the listener may still work after `error`: one connection failed, or
+/// the process is out of file descriptors for now.
+fn accepts_again(error: &io::Error, failures: u32) -> bool {
+    let out_of_files = cfg!(unix) && matches!(error.raw_os_error(), Some(23 | 24)); // ENFILE, EMFILE
+    failures < ACCEPT_FAILURES && (out_of_files || crate::network::is_transient_accept_error(error))
+}
+
 /// Runs on a host-provided listener. Dropping this future closes the listener
 /// and all FCast connections. Use only on a trusted LAN.
 pub async fn serve(listener: TcpListener, handle: Handle) -> io::Result<()> {
     let mut connections = JoinSet::new();
+    let mut failures = 0;
     loop {
         tokio::select! {
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let (stream, _) = accepted?;
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        failures += 1;
+                        if !accepts_again(&error, failures) {
+                            return Err(error);
+                        }
+                        tracing::debug!(kind = ?error.kind(), "FCast accept failed");
+                        tokio::time::sleep(ACCEPT_RETRY).await;
+                        continue;
+                    }
+                };
+                failures = 0;
                 let sender = handle.sender();
                 connections.spawn(async move {
                     if let Err(error) = session(stream, sender).await {
@@ -245,4 +269,19 @@ fn update(status: &PlaybackStatus) -> Value {
         "state": state,
         "speed": status.rate,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_failed_accept_keeps_the_listener_and_a_broken_one_ends() {
+        let aborted = || io::Error::from(io::ErrorKind::ConnectionAborted);
+        assert!(accepts_again(&aborted(), 1));
+        #[cfg(unix)]
+        assert!(accepts_again(&io::Error::from_raw_os_error(24), 1), "out of file descriptors");
+        assert!(!accepts_again(&aborted(), ACCEPT_FAILURES), "the same error again and again");
+        assert!(!accepts_again(&io::Error::from(io::ErrorKind::InvalidInput), 1));
+    }
 }
