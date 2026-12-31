@@ -813,6 +813,7 @@ async fn stop_while_enhancement_is_pending_drops_the_late_answer() {
     // Stop cancels the withheld load; its answer arriving later is ignored.
     assert_eq!(avt(rx.http_addr, "Stop", "").await.status, 200);
     assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Stop);
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Close);
     gate.add_permits(1);
     assert!(
         tokio::time::timeout(Duration::from_millis(200), rx.commands.recv()).await.is_err(),

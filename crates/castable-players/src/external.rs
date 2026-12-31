@@ -232,6 +232,8 @@ impl Player for External {
                     (self.emit)(PlayerEvent::Closed { gen });
                 }
             }
+            // This player was started for the one cast, which is over: its process and window go too.
+            PlayerCommand::Close => self.close().await,
             other => self.send(other),
         }
     }
@@ -298,6 +300,35 @@ mod tests {
             }
             player.close().await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_load_leaves_no_player_process() {
+        let pid_file = std::env::temp_dir().join(format!("castable-test-{}.pid", uuid::Uuid::new_v4().simple()));
+        let command = format!("sh -c 'echo $$ > {}; exec sleep 60' {{url}}", pid_file.display());
+        let mut spec = PlayerSpec::from_command_line(&command).unwrap();
+        spec.control = Control::VlcHttp;
+        let mut player = External::with_event_sink("ExampleCast", spec, |_| {}).unwrap();
+        let media = MediaDescriptor::video("https://media.example.com/a.mp4");
+        player.apply(PlayerCommand::Load { gen: Gen(1), media }).await;
+        let pid = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match std::fs::read_to_string(&pid_file) {
+                    Ok(pid) if pid.ends_with('\n') => break pid.trim().to_owned(),
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let running = || std::process::Command::new("kill").args(["-0", &pid]).output().unwrap().status.success();
+        assert!(running());
+        // What the session sends for a Stop while loading.
+        player.apply(PlayerCommand::Stop).await;
+        player.apply(PlayerCommand::Close).await;
+        assert!(!running(), "the player outlived the load it was started for");
+        let _ = std::fs::remove_file(pid_file);
     }
 
     #[test]

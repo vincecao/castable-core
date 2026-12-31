@@ -436,6 +436,7 @@ async fn a_cancelled_or_failed_load_reports_no_position() {
     // Cancelling the load rewinds it: a retry starts over, and the status says so.
     sender.command(SenderCommand::Stop).await.unwrap();
     assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Stop);
+    assert_eq!(next_command(&mut rx.commands).await, PlayerCommand::Close);
     let status = sender.status().await.unwrap();
     assert_eq!(status.position, Duration::ZERO);
     assert!(status.error.is_none());
