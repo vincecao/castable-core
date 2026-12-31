@@ -135,6 +135,7 @@ fn sample_info() -> MediaInfo {
             sample_rate_hz: Some(48_000),
             channels: Some(2),
             bitrate_bps: None,
+            silent: None,
         }),
     }
 }
