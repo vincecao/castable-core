@@ -259,7 +259,7 @@ const MAX_CONNECTIONS: usize = 64;
 /// trickling connection (slowloris) gives its slot back.
 const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn is_transient_accept_error(error: &io::Error) -> bool {
+pub(crate) fn is_transient_accept_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock
